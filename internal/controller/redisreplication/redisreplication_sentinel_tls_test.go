@@ -119,3 +119,12 @@ func TestQuerySentinelFailoverInProgressReachesTheEmbeddedSentinelOverTLS(t *tes
 		assert.Equal(t, secretLeafDER(t, r, "redis-tls-cert"), conn.TLSConfig.Certificates[0].Certificate[0])
 	}
 }
+
+func TestQuerySentinelCanDecideReachesTLSSentinelsOverTLS(t *testing.T) {
+	redisClient := &fakeSentinelInfoClient{}
+
+	_, err := tlsSentinelReconciler(t).querySentinelCanDecide(context.Background(), redisClient, newReplicationInstanceForTest())
+
+	require.NoError(t, err)
+	assertSentinelConnectionsUseTLS(t, redisClient.connections)
+}
