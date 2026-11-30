@@ -208,86 +208,67 @@ func (c *service) SentinelReset(ctx context.Context, masterGroupName string) err
 }
 
 func (c *service) SentinelMonitor(ctx context.Context, master *ConnectionInfo, masterGroupName, quorum string) error {
-	var (
-		cmd *rediscli.BoolCmd
-		err error
-	)
-
 	client := c.createClient()
 	if client == nil {
 		return nil
 	}
 	defer client.Close()
+	return sentinelMonitor(ctx, client, master, masterGroupName, quorum)
+}
 
-	masterExists := false
-	masterCheckCmd := rediscli.NewSliceCmd(ctx, "SENTINEL", "MASTER", masterGroupName)
-	if err = client.Process(ctx, masterCheckCmd); err == nil {
-		if err = masterCheckCmd.Err(); err == nil {
-			masterExists = true
-			result, _ := masterCheckCmd.Result()
-			var monitoredHost, monitoredPort string
-			for i := 0; i+1 < len(result); i += 2 {
-				key, ok := result[i].(string)
-				if !ok {
-					continue
-				}
-				var val string
-				switch v := result[i+1].(type) {
-				case string:
-					val = v
-				case []byte:
-					val = string(v)
-				default:
-					continue
-				}
-				switch key {
-				case "ip":
-					monitoredHost = val
-				case "port":
-					monitoredPort = val
-				}
-			}
-			if monitoredHost == master.Host && monitoredPort == master.Port {
-				return nil
-			}
-		}
-	}
-
-	// Only remove if master was already being monitored (with wrong host/port).
-	// On first-time setup, SENTINEL REMOVE would fail with "ERR No such master
-	// with that name" and prevent SENTINEL MONITOR from ever being called.
-	if masterExists {
-		cmd = rediscli.NewBoolCmd(ctx, "SENTINEL", "REMOVE", masterGroupName)
-		err = client.Process(ctx, cmd)
-		if err != nil {
-			return err
-		}
-		if err = cmd.Err(); err != nil {
-			return err
-		}
-	}
-
-	cmd = rediscli.NewBoolCmd(ctx, "SENTINEL", "MONITOR", masterGroupName, master.Host, master.Port, quorum)
-	err = client.Process(ctx, cmd)
+// sentinelMonitor points the Sentinel at master, and leaves it alone when it
+// already monitors that address. A Sentinel that cannot tell what it monitors
+// is left alone too: it may already monitor the group, and SENTINEL MONITOR
+// would then fail with "Duplicate master name" on every retry.
+func sentinelMonitor(ctx context.Context, client *rediscli.Client, master *ConnectionInfo, masterGroupName, quorum string) error {
+	monitored, err := sentinelMaster(ctx, client, masterGroupName)
 	if err != nil {
+		return fmt.Errorf("read the master sentinel monitors: %w", err)
+	}
+	if monitored != nil {
+		if monitored["ip"] == master.Host && monitored["port"] == master.Port {
+			return nil
+		}
+		if err := client.Do(ctx, "SENTINEL", "REMOVE", masterGroupName).Err(); err != nil {
+			return err
+		}
+	}
+	if err := client.Do(ctx, "SENTINEL", "MONITOR", masterGroupName, master.Host, master.Port, quorum).Err(); err != nil {
 		return err
 	}
-	if err = cmd.Err(); err != nil {
-		return err
-	}
-
 	if master.Password != "" {
-		cmd = rediscli.NewBoolCmd(ctx, "SENTINEL", "SET", masterGroupName, "auth-pass", master.Password)
-		err = client.Process(ctx, cmd)
-		if err != nil {
-			return err
-		}
-		if err = cmd.Err(); err != nil {
+		if err := client.Do(ctx, "SENTINEL", "SET", masterGroupName, "auth-pass", master.Password).Err(); err != nil {
 			return err
 		}
 	}
-
 	return nil
+}
+
+// sentinelMaster returns the fields of SENTINEL MASTER, or nil when the
+// Sentinel does not monitor masterGroupName.
+func sentinelMaster(ctx context.Context, client *rediscli.Client, masterGroupName string) (map[string]string, error) {
+	reply, err := client.Do(ctx, "SENTINEL", "MASTER", masterGroupName).Result()
+	if err != nil {
+		if strings.Contains(err.Error(), "No such master") {
+			return nil, nil
+		}
+		return nil, err
+	}
+	fields := map[string]string{}
+	// RESP3 replies with a map, RESP2 with a flat list of field/value pairs.
+	switch r := reply.(type) {
+	case map[interface{}]interface{}:
+		for k, v := range r {
+			key, _ := k.(string)
+			fields[key] = fmt.Sprint(v)
+		}
+	case []interface{}:
+		for i := 0; i+1 < len(r); i += 2 {
+			key, _ := r[i].(string)
+			fields[key] = fmt.Sprint(r[i+1])
+		}
+	}
+	return fields, nil
 }
 
 func (c *service) IsMaster(ctx context.Context) (bool, error) {
