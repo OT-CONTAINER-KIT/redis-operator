@@ -2,6 +2,7 @@ package redisreplication
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -184,9 +185,40 @@ func (r *Reconciler) ensureMasterHoldsData(ctx context.Context, instance *rrvb2.
 	if len(podsHoldingData) == 0 && len(podsUnknown) == 0 {
 		return nil
 	}
-	return fmt.Errorf("master %s holds no keys while pods %v hold data and %v could not be probed, refusing to replicate from it; "+
+	return &emptyMasterError{master: realMaster, holdingData: podsHoldingData, unknown: podsUnknown}
+}
+
+// emptyMasterError is returned when the master holds no keys while other pods
+// hold data or could not be probed.
+type emptyMasterError struct {
+	master      string
+	holdingData []string
+	unknown     []string
+}
+
+func (e *emptyMasterError) Error() string {
+	return fmt.Sprintf("master %s holds no keys while pods %v hold data and %v could not be probed, refusing to replicate from it; "+
 		"to recover, run REPLICAOF NO ONE on a pod that holds data, then REPLICAOF <its address> 6379 on %s, and the operator will attach the rest",
-		realMaster, podsHoldingData, podsUnknown, realMaster)
+		e.master, e.holdingData, e.unknown, e.master)
+}
+
+const (
+	// replicationLinkRetryInterval is how soon a failed replication link is
+	// retried, e.g. when the master was reached at the old address of a pod
+	// being recreated. The replicas stay detached until it succeeds.
+	replicationLinkRetryInterval = 10 * time.Second
+	// emptyMasterRetryInterval is how often an empty master the operator
+	// refuses to replicate from is checked again: that takes a manual fix.
+	emptyMasterRetryInterval = 60 * time.Second
+)
+
+// replicationLinkRetry returns when to retry after createRedisReplicationLink failed with err.
+func replicationLinkRetry(err error) time.Duration {
+	var empty *emptyMasterError
+	if errors.As(err, &empty) {
+		return emptyMasterRetryInterval
+	}
+	return replicationLinkRetryInterval
 }
 
 func (r *Reconciler) createRedisReplicationLink(ctx context.Context, instance *rrvb2.RedisReplication, pods []string, realMaster string) error {
@@ -534,7 +566,7 @@ func (r *Reconciler) reconcileRedis(ctx context.Context, instance *rrvb2.RedisRe
 		} else if err := r.createRedisReplicationLink(ctx, instance, masterNodes, realMaster); err != nil {
 			log.FromContext(ctx).Error(err, "Failed to create redis replication link",
 				"master", realMaster, "masters", masterNodes)
-			return intctrlutil.RequeueAfter(ctx, time.Second*60, "")
+			return intctrlutil.RequeueAfter(ctx, replicationLinkRetry(err), "")
 		}
 	} else if len(masterNodes) == 1 && len(slaveNodes) > 0 {
 		currentRealMaster := r.redisReplicationRealMaster(ctx, instance, masterNodes)
@@ -552,7 +584,7 @@ func (r *Reconciler) reconcileRedis(ctx context.Context, instance *rrvb2.RedisRe
 				if err := r.createRedisReplicationLink(ctx, instance, allPods, realMaster); err != nil {
 					log.FromContext(ctx).Error(err, "Failed to reconfigure master-slave replication",
 						"master", realMaster, "slaves", slaveNodes)
-					return intctrlutil.RequeueAfter(ctx, time.Second*60, "")
+					return intctrlutil.RequeueAfter(ctx, replicationLinkRetry(err), "")
 				}
 				log.FromContext(ctx).Info("Successfully reconfigured slave replication")
 			}
