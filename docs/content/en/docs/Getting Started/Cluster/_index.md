@@ -122,16 +122,22 @@ $ kubectl apply -f cluster.yaml
 
 ## Cluster version
 
-The `clusterVersion` field selects the cluster discovery behaviour for the
-Redis major version you are running. It defaults to `v7` and accepts **`v7` or
-any newer major** (`v7`, `v8`, ...). Any value of `v7` or newer enables the
-modern, hostname-based cluster discovery: the operator advertises
-`cluster-announce-hostname`, uses FQDN endpoints for the cluster nodes, and
-sets `cluster-preferred-endpoint-type hostname` (when TLS is enabled). Setting
-`v6` keeps the legacy Redis 6 IP-based behaviour.
+Set `spec.clusterVersion` to the major version of your Redis image. It defaults
+to `v7`. For ClusterIP deployments, the operator forms the cluster using pod IPs
+with Redis 6 and pod hostnames with Redis 7 and later.
 
-To run Redis 8, set `clusterVersion: v8` and point the image at a Redis 8 tag,
-for example:
+To enable hostname announcements with `quay.io/opstree/redis:v8.2.1`, set the
+following value on the **redis-operator** Helm release. This operator-wide
+feature gate is disabled by default. With the gate disabled, this image's
+entrypoint advertises only an IP address for `v8`, even when
+`spec.clusterVersion` is set correctly.
+
+```yaml
+featureGates:
+  GenerateConfigInInitContainer: true
+```
+
+Then configure the **RedisCluster** resource with the matching version and image.
 
 ```yaml
 spec:
@@ -140,5 +146,6 @@ spec:
     image: quay.io/opstree/redis:v8.2.1
 ```
 
-> **Note:** the chart and CRD defaults still ship `v7`/`v7.0.15`; opt into Redis
-> 8 by setting both `clusterVersion` and the image tag as shown above.
+The init container configures Redis to announce the pod hostname. For a
+TLS-enabled ClusterIP deployment, it also sets
+`cluster-preferred-endpoint-type hostname`.
