@@ -15,77 +15,75 @@ The monitoring architecture is illustrated in the diagram:
 
 ![redis_operator_architecture](../../../images/redis-operator-architecture.png)
 
-{{< alert color="info" title="Context" >}}
-This page includes both Helm values (for the ot-helm charts) and CRD manifests (for direct operator usage).
-Each example is labeled.
-{{< /alert >}}
+## Enable the Redis exporter
 
-### Helm values (charts)
+### Helm values
 
-For the helm chart installation of redis setup, we can simply enable the redis exporter by creating a custom values file for helm chart. The content of the values file will look like this:
+For the `redis` or `redis-cluster` chart, save these values in `monitoring-values.yaml`. The chart combines `image` and `tag` into the exporter image reference.
 
 ```yaml
 redisExporter:
   enabled: true
-  image: quay.io/opstree/redis-exporter:1.0
-  imagePullPolicy: Always
+  image: quay.io/opstree/redis-exporter
+  tag: v1.44.0
 ```
 
-When we have defined the redis-exporter related config in values file, we can apply or upgrade the redis setup. We need to pass the created file as an argument to the `helm` command.
+Pass the values file to the chart for your deployment.
 
 Enabling monitoring for standalone setup:
 
 ```shell
 $ helm upgrade redis ot-helm/redis -f monitoring-values.yaml \
-  --install --namespace ot-operators
+  --install --reuse-values --namespace ot-operators
 ```
 
 Enabling monitoring for cluster setup:
 
 ```shell
 $ helm upgrade redis-cluster ot-helm/redis-cluster -f monitoring-values.yaml \
-  --set redisCluster.clusterSize=3 --install --namespace ot-operators
+  --install --reuse-values --namespace ot-operators
 ```
 
-### CRD manifest (operator)
+### Redis custom resource
 
-If you apply CRDs directly (no chart), enable the exporter in your Redis or RedisCluster custom resource:
+This manifest creates a `RedisCluster` with the exporter enabled. To enable monitoring for an existing `Redis` or `RedisCluster`, add the `spec.redisExporter` block to its existing manifest.
 
 ```yaml
 apiVersion: redis.redis.opstreelabs.in/v1beta2
 kind: RedisCluster
 metadata:
   name: redis-cluster
+  namespace: ot-operators
 spec:
   clusterSize: 3
   kubernetesConfig:
-    image: quay.io/opstree/redis:v7.0.5
+    image: quay.io/opstree/redis:v7.0.15
     imagePullPolicy: Always
   redisExporter:
     enabled: true
-    image: quay.io/opstree/redis-exporter:1.0
+    image: quay.io/opstree/redis-exporter:v1.44.0
     imagePullPolicy: Always
 ```
 
-For standalone Redis, use `kind: Redis` with the same `spec.redisExporter` block.
+## ServiceMonitor
 
-## ServiceMonitor (Prometheus Operator)
+With [Prometheus Operator](https://github.com/prometheus-operator/prometheus-operator) installed, create a `ServiceMonitor` to scrape the exporter. These examples put the monitor in `monitoring` and the Redis Services in `ot-operators`. Use a monitor namespace and labels selected by your Prometheus deployment.
 
-Once the exporter is configured, we may have to update Prometheus to monitor this endpoint. For [Prometheus Operator](https://github.com/prometheus-operator/prometheus-operator), we have to create a CRD based object called ServiceMonitor. We can apply the CRD definition as well using the helm command.
+### Helm values
 
-### Helm values (charts)
+Add these values to the exporter values above and run the same Helm command.
 
 ```yaml
 serviceMonitor:
-  enabled: false
+  enabled: true
   interval: 30s
   scrapeTimeout: 10s
   namespace: monitoring
 ```
 
-For kubectl related configuration, we may have to create `ServiceMonitor` definition in a YAML manifest and apply it using `kubectl` command.
+### ServiceMonitor manifests
 
-### ServiceMonitor CRD
+Set `spec.namespaceSelector.matchNames` to the namespace containing the Redis Services.
 
 When the exporter is enabled, the operator creates a dedicated `<name>-metrics` service labelled with `app.kubernetes.io/component: metrics`. For standalone, replication and sentinel setups the regular Redis service exposes the exporter port as well, so a selector that only matches `redis_setup_type` selects both services and Prometheus scrapes the exporter twice. Match on `app.kubernetes.io/component: metrics` as well to select only the metrics service.
 
@@ -97,6 +95,7 @@ apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
   name: redis-cluster
+  namespace: monitoring
 spec:
   selector:
     matchLabels:
@@ -108,7 +107,7 @@ spec:
     scrapeTimeout: 10s
   namespaceSelector:
     matchNames:
-    - monitoring
+    - ot-operators
 ```
 
 ServiceMonitor for Redis standalone setup:
@@ -119,6 +118,7 @@ apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
   name: redis-standalone
+  namespace: monitoring
 spec:
   selector:
     matchLabels:
@@ -130,7 +130,7 @@ spec:
     scrapeTimeout: 10s
   namespaceSelector:
     matchNames:
-    - monitoring
+    - ot-operators
 ```
 
 ## Grafana Dashboards
