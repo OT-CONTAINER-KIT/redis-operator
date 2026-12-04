@@ -32,3 +32,11 @@ coverage.html
 docs/build
 kubeconfig
 CLAUDE.md
+
+# Local scratch
+GEMINI.md
+docs/tutorials/
+
+coverage.txt
+
+.claude
