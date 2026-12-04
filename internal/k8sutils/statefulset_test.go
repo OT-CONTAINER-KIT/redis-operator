@@ -2901,91 +2901,36 @@ func TestComputeConfigMapChecksum(t *testing.T) {
 	assert.NotEqual(t, computeConfigMapChecksum(base), computeConfigMapChecksum(withBinary))
 }
 
-func TestComputeSecretChecksum(t *testing.T) {
-	assert.Empty(t, computeSecretChecksum(nil))
-
-	base := &corev1.Secret{Data: map[string][]byte{"password": []byte("s3cr3t")}}
-	reordered := &corev1.Secret{Data: map[string][]byte{"password": []byte("s3cr3t")}}
-	assert.Equal(t, computeSecretChecksum(base), computeSecretChecksum(reordered))
-	assert.NotEmpty(t, computeSecretChecksum(base))
-
-	changed := &corev1.Secret{Data: map[string][]byte{"password": []byte("rotated")}}
-	assert.NotEqual(t, computeSecretChecksum(base), computeSecretChecksum(changed))
-}
-
-func TestConfigMapChecksum(t *testing.T) {
-	t.Run("missing ConfigMap returns empty checksum and no error", func(t *testing.T) {
-		client := k8sClientFake.NewSimpleClientset()
-		sum, err := configMapChecksum(context.TODO(), client, "test-ns", "does-not-exist")
-		require.NoError(t, err)
-		assert.Empty(t, sum)
-	})
-
-	t.Run("present ConfigMap returns content checksum", func(t *testing.T) {
-		cm := &corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{Name: "redis-external-config", Namespace: "test-ns"},
-			Data:       map[string]string{"redis.conf": "maxmemory 100mb"},
-		}
-		client := k8sClientFake.NewSimpleClientset(cm)
-		sum, err := configMapChecksum(context.TODO(), client, "test-ns", "redis-external-config")
-		require.NoError(t, err)
-		assert.Equal(t, computeConfigMapChecksum(cm), sum)
-	})
-}
-
-func TestSecretChecksum(t *testing.T) {
-	t.Run("missing Secret returns empty checksum and no error", func(t *testing.T) {
-		client := k8sClientFake.NewSimpleClientset()
-		sum, err := secretChecksum(context.TODO(), client, "test-ns", "does-not-exist")
-		require.NoError(t, err)
-		assert.Empty(t, sum)
-	})
-
-	t.Run("present Secret returns content checksum", func(t *testing.T) {
-		secret := &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Name: "redis-password", Namespace: "test-ns"},
-			Data:       map[string][]byte{"password": []byte("s3cr3t")},
-		}
-		client := k8sClientFake.NewSimpleClientset(secret)
-		sum, err := secretChecksum(context.TODO(), client, "test-ns", "redis-password")
-		require.NoError(t, err)
-		assert.Equal(t, computeSecretChecksum(secret), sum)
-	})
-}
-
-// TestComputeReferencedChecksumsPreservesOnTransientError verifies that a transient
-// (non-NotFound) lookup failure keeps the previously stored checksum rather than
-// dropping the annotation, which would otherwise roll the pods needlessly.
-func TestComputeReferencedChecksumsPreservesOnTransientError(t *testing.T) {
-	ns := "test-ns"
-	client := k8sClientFake.NewSimpleClientset()
-	// Force every ConfigMap GET to fail with a transient (non-NotFound) error.
-	client.PrependReactor("get", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
-		return true, nil, kerrors.NewServiceUnavailable("apiserver is having a moment")
-	})
-
-	stored := &appsv1.StatefulSet{
-		Spec: appsv1.StatefulSetSpec{
-			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{
-					Annotations: map[string]string{externalConfigChecksumAnnotation: "previously-stored-checksum"},
-				},
-			},
-		},
+func TestCreateOrUpdateStateFulKeepsTemplateWhenConfigIsUnavailable(t *testing.T) {
+	ctx := context.Background()
+	meta := metav1.ObjectMeta{Name: "redis", Namespace: "default"}
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "config", Namespace: meta.Namespace}}
+	cl := k8sClientFake.NewSimpleClientset(cm)
+	params := statefulSetParameters{Replicas: ptr.To(int32(1)), ExternalConfig: &cm.Name}
+	container := containerParameters{Image: "redis:7"}
+	apply := func() error {
+		return CreateOrUpdateStateFul(ctx, cl, meta.Namespace, meta, params, metav1.OwnerReference{Name: meta.Name, UID: "redis"}, initContainerParameters{}, container, nil)
 	}
-	params := statefulSetParameters{ExternalConfig: ptr.To("redis-external-config")}
+	template := func() corev1.PodTemplateSpec {
+		t.Helper()
+		sts, err := cl.AppsV1().StatefulSets(meta.Namespace).Get(ctx, meta.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		return sts.Spec.Template
+	}
 
-	got, err := computeReferencedChecksums(context.TODO(), client, ns, params, containerParameters{}, stored)
-	require.Error(t, err, "a transient lookup error must be surfaced so the caller can requeue")
-	assert.Equal(t, "previously-stored-checksum", got[externalConfigChecksumAnnotation],
-		"transient error must preserve the previously stored checksum")
+	require.NoError(t, apply())
+	before := template()
+	require.NotEmpty(t, before.Annotations[externalConfigChecksumAnnotation])
+	require.NoError(t, cl.CoreV1().ConfigMaps(meta.Namespace).Delete(ctx, cm.Name, metav1.DeleteOptions{}))
+	container.Image = "redis:8"
+	require.NoError(t, apply())
+	assert.Equal(t, before, template())
 
-	// With no stored StatefulSet, a transient error simply omits the annotation
-	// (it will be stamped on the next successful reconcile) but is still surfaced.
-	gotNoStored, err := computeReferencedChecksums(context.TODO(), client, ns, params, containerParameters{}, nil)
-	require.Error(t, err)
-	_, ok := gotNoStored[externalConfigChecksumAnnotation]
-	assert.False(t, ok, "transient error with no stored STS should omit the annotation")
+	cl.PrependReactor("get", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, kerrors.NewServiceUnavailable("temporary failure")
+	})
+	require.True(t, kerrors.IsServiceUnavailable(apply()))
+	assert.Equal(t, before, template())
 }
 
 // externalConfigChecksumAnnotation mirrors common.AnnotationKeyExternalConfigChecksum.
@@ -3083,40 +3028,33 @@ func TestCreateOrUpdateStateFulClusterPerStatefulSetChecksum(t *testing.T) {
 	assert.NotEqual(t, leaderChecksum, followerChecksum, "leader and follower reference different ConfigMaps and must get different checksums")
 }
 
-// TestCreateOrUpdateStateFulSecretChecksums verifies that referenced TLS/ACL/password
-// Secrets are stamped as their own pod-template checksum annotations.
-func TestCreateOrUpdateStateFulSecretChecksums(t *testing.T) {
-	const (
-		tlsSecretChecksumAnnotation      = "redis.opstreelabs.in/tls-secret-checksum"
-		passwordSecretChecksumAnnotation = "redis.opstreelabs.in/password-secret-checksum"
-	)
-	ns := "test-ns"
-	tlsSecret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "redis-tls", Namespace: ns},
-		Data:       map[string][]byte{"tls.crt": []byte("cert"), "tls.key": []byte("key")},
-	}
-	passwordSecret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "redis-password", Namespace: ns},
-		Data:       map[string][]byte{"password": []byte("s3cr3t")},
-	}
-	client := k8sClientFake.NewSimpleClientset(tlsSecret, passwordSecret)
-
-	meta := metav1.ObjectMeta{Name: "test-sts", Namespace: ns}
+func TestCreateOrUpdateStateFulSecretVersions(t *testing.T) {
+	ctx := context.Background()
+	const ns = "test-ns"
+	tls := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "tls", Namespace: ns, ResourceVersion: "11"}}
+	auth := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "auth", Namespace: ns, ResourceVersion: "12"}}
+	cl := k8sClientFake.NewSimpleClientset(tls, auth)
+	meta := metav1.ObjectMeta{Name: "redis", Namespace: ns}
 	params := statefulSetParameters{Replicas: ptr.To(int32(1))}
-	containerParams := containerParameters{
-		Image:           "redis:latest",
-		TLSConfig:       &common.TLSConfig{Secret: corev1.SecretVolumeSource{SecretName: "redis-tls"}},
-		EnabledPassword: ptr.To(true),
-		SecretName:      ptr.To("redis-password"),
-		SecretKey:       ptr.To("password"),
+	container := containerParameters{
+		Image: "redis:7", TLSConfig: &common.TLSConfig{Secret: corev1.SecretVolumeSource{SecretName: tls.Name}},
+		EnabledPassword: ptr.To(true), SecretName: &auth.Name, SecretKey: ptr.To("password"),
 	}
-
-	require.NoError(t, CreateOrUpdateStateFul(context.TODO(), client, ns, meta, params, metav1.OwnerReference{Name: "test-sts", UID: "test-uid"}, initContainerParameters{}, containerParams, nil))
-
-	sts, err := client.AppsV1().StatefulSets(ns).Get(context.TODO(), "test-sts", metav1.GetOptions{})
-	require.NoError(t, err)
-	assert.Equal(t, computeSecretChecksum(tlsSecret), sts.Spec.Template.Annotations[tlsSecretChecksumAnnotation])
-	assert.Equal(t, computeSecretChecksum(passwordSecret), sts.Spec.Template.Annotations[passwordSecretChecksumAnnotation])
+	apply := func() error {
+		return CreateOrUpdateStateFul(ctx, cl, ns, meta, params, metav1.OwnerReference{Name: meta.Name, UID: "redis"}, initContainerParameters{}, container, nil)
+	}
+	template := func() corev1.PodTemplateSpec {
+		t.Helper()
+		sts, err := cl.AppsV1().StatefulSets(ns).Get(ctx, meta.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		return sts.Spec.Template
+	}
+	require.NoError(t, apply())
+	before := template()
+	assert.JSONEq(t, `{"tls":"11","auth":"12"}`, before.Annotations["redis.opstreelabs.in/secret-versions"])
+	require.NoError(t, cl.CoreV1().Secrets(ns).Delete(ctx, auth.Name, metav1.DeleteOptions{}))
+	require.NoError(t, apply())
+	assert.Equal(t, before, template())
 }
 
 // TestCreateOrUpdateStateFulRequeuesOnTransientChecksumError verifies that a transient

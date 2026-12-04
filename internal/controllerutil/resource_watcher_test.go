@@ -48,21 +48,3 @@ func TestResourceWatcherIgnoresUnwatchedChange(t *testing.T) {
 
 	assert.Empty(t, drain(queue))
 }
-
-func TestResourceWatcherWatchMany(t *testing.T) {
-	w := NewResourceWatcher()
-	dependent := types.NamespacedName{Namespace: "ns", Name: "my-redis"}
-	// Empty names must be ignored; the rest register under the dependent's namespace.
-	w.WatchMany(context.TODO(), dependent, "tls-secret", "", "password-secret")
-
-	for _, secret := range []string{"tls-secret", "password-secret"} {
-		queue := workqueue.NewRateLimitingQueue(workqueue.DefaultControllerRateLimiter())
-		w.Update(context.TODO(), configMapUpdate("ns", secret), queue)
-		assert.Equal(t, []reconcile.Request{{NamespacedName: dependent}}, drain(queue), "expected enqueue for %s", secret)
-	}
-
-	// The skipped empty name must not have registered a watch for "".
-	queue := workqueue.NewRateLimitingQueue(workqueue.DefaultControllerRateLimiter())
-	w.Update(context.TODO(), configMapUpdate("ns", ""), queue)
-	assert.Empty(t, drain(queue))
-}

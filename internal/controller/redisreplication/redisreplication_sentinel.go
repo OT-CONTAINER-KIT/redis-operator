@@ -94,6 +94,13 @@ func newSentinelTLSConfigMap(rr *rrvb2.RedisReplication) corev1.ConfigMap {
 	}
 }
 
+func embeddedSentinelPassword(rr *rrvb2.RedisReplication) *commonapi.ExistingPasswordSecret {
+	if !rr.EnableSentinel() {
+		return nil
+	}
+	return rr.Spec.Sentinel.ExistingPasswordSecret
+}
+
 func newSentinelStatefulSet(rr *rrvb2.RedisReplication, svcName string) appsv1.StatefulSet {
 	labels := common.GetRedisLabels(
 		rr.SentinelStatefulSet(),
