@@ -273,6 +273,64 @@ e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 127.0.0.1:30001@31001,redis-cluster-lea
 	assert.Equal(t, 0, repaired)
 }
 
+func TestReplicationSyncInProgress(t *testing.T) {
+	tests := []struct {
+		name     string
+		info     string
+		expected bool
+	}{
+		{
+			name:     "full resync in progress",
+			info:     "# Replication\r\nrole:slave\r\nmaster_host:10.0.0.1\r\nmaster_port:6379\r\nmaster_link_status:down\r\nmaster_sync_in_progress:1\r\n",
+			expected: true,
+		},
+		{
+			name:     "no sync in progress",
+			info:     "# Replication\r\nrole:slave\r\nmaster_host:10.0.0.1\r\nmaster_port:6379\r\nmaster_link_status:down\r\nmaster_sync_in_progress:0\r\n",
+			expected: false,
+		},
+		{
+			name:     "master node - no master_sync_in_progress field",
+			info:     "# Replication\r\nrole:master\r\nconnected_slaves:2\r\n",
+			expected: false,
+		},
+		{
+			name:     "empty info",
+			info:     "",
+			expected: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.expected, replicationSyncInProgress(tt.info))
+		})
+	}
+}
+
+func TestRepairStaleReplication_fullResyncInProgress(t *testing.T) {
+	ctx := context.Background()
+	redisClient, mock := redismock.NewClientMock()
+
+	mock.ExpectClusterNodes().SetVal(`
+e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 127.0.0.1:30001@31001,redis-cluster-leader-0 myself,master - 0 0 1 connected 0-16383
+07c37dfeb235213a872192d90877d0cd55635b91 127.0.0.1:30002@31002,redis-cluster-follower-0 slave e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 0 1426238317239 1 connected
+`)
+
+	followerClient, followerMock := redismock.NewClientMock()
+	followerMock.ExpectInfo("replication").SetVal(
+		"# Replication\r\nrole:slave\r\nmaster_host:10.130.24.167\r\nmaster_port:6379\r\nmaster_link_status:down\r\nmaster_last_io_seconds_ago:-1\r\nmaster_sync_in_progress:1\r\n",
+	)
+
+	repaired, lastError := repairStaleReplication(ctx, redisClient, func(_ string) *redis.Client {
+		return followerClient
+	})
+	assert.NoError(t, lastError)
+	assert.Equal(t, 0, repaired)
+	// No CLUSTER REPLICATE was expected: an unexpected call would fail here.
+	assert.NoError(t, followerMock.ExpectationsWereMet(), "expected no CLUSTER REPLICATE during a full resync")
+}
+
 func TestGetRedisServerIP(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -485,13 +543,22 @@ func TestExecuteSingleLeaderAddSlots(t *testing.T) {
 			rangeCommand:  true,
 		},
 		{
+			name:         "redis v8 also uses a single ADDSLOTSRANGE command",
+			redisCluster: newCluster(ptr.To("v8"), false, false),
+			rangeCommand: true,
+		},
+		{
 			name:         "redis v6 falls back to batched ADDSLOTS",
+			redisCluster: newCluster(ptr.To("v6"), false, false),
+		},
+		{
+			name:         "unset cluster version falls back to batched ADDSLOTS",
 			redisCluster: newCluster(nil, false, false),
 		},
 		{
 			name:          "redis v6 with TLS includes TLS flags in every batch",
 			redisCluster:  newCluster(nil, false, true),
-			expectedFlags: []string{"--tls", "--cacert", "/tls/ca.crt", "--insecure"},
+			expectedFlags: []string{"--tls", "--cacert", "/tls/ca.crt", "--cert", "/tls/tls.crt", "--key", "/tls/tls.key", "--insecure"},
 		},
 	}
 
@@ -500,6 +567,16 @@ func TestExecuteSingleLeaderAddSlots(t *testing.T) {
 			var objects []runtime.Object
 			if tt.redisCluster.Spec.KubernetesConfig.ExistingPasswordSecret != nil {
 				objects = mock_utils.CreateFakeObjectWithSecret("redis-password-secret", "default", "password")
+				// The leader pod must exist so the operator can check whether
+				// REDISCLI_AUTH is already set before deciding to pass -a on the
+				// command line. This pod has no REDISCLI_AUTH, so the -a fallback
+				// applies and the password flag is still emitted.
+				objects = append(objects, &corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{Name: "redis-cluster-leader-0", Namespace: "default"},
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "redis-cluster-leader"}},
+					},
+				})
 			}
 			client := k8sClientFake.NewSimpleClientset(objects...)
 
@@ -558,6 +635,48 @@ func TestCreateMultipleLeaderRedisCommand(t *testing.T) {
 				"mycluster-leader-0.mycluster-leader-headless.default.svc.cluster.local:6379",
 				"mycluster-leader-1.mycluster-leader-headless.default.svc.cluster.local:6379",
 				"mycluster-leader-2.mycluster-leader-headless.default.svc.cluster.local:6379",
+				"--cluster-yes",
+			},
+		},
+		{
+			name: "Multiple leaders cluster version v8 keeps FQDN addressing",
+			redisCluster: &rcvb2.RedisCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "mycluster",
+					Namespace: "default",
+				},
+				Spec: rcvb2.RedisClusterSpec{
+					ClusterSize:    ptr.To(int32(3)),
+					ClusterVersion: ptr.To("v8"),
+					Port:           ptr.To(6379),
+				},
+			},
+			expectedCommands: []string{
+				"redis-cli", "--cluster", "create",
+				"mycluster-leader-0.mycluster-leader-headless.default.svc.cluster.local:6379",
+				"mycluster-leader-1.mycluster-leader-headless.default.svc.cluster.local:6379",
+				"mycluster-leader-2.mycluster-leader-headless.default.svc.cluster.local:6379",
+				"--cluster-yes",
+			},
+		},
+		{
+			name: "Multiple leaders cluster version v6 uses pod IPs",
+			redisCluster: &rcvb2.RedisCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "mycluster",
+					Namespace: "default",
+				},
+				Spec: rcvb2.RedisClusterSpec{
+					ClusterSize:    ptr.To(int32(3)),
+					ClusterVersion: ptr.To("v6"),
+					Port:           ptr.To(6379),
+				},
+			},
+			expectedCommands: []string{
+				"redis-cli", "--cluster", "create",
+				"192.168.1.1:6379",
+				"192.168.1.2:6379",
+				"192.168.1.3:6379",
 				"--cluster-yes",
 			},
 		},
@@ -630,7 +749,7 @@ func TestGetRedisTLSArgs(t *testing.T) {
 			name:       "with TLS configuration",
 			tlsConfig:  &common.TLSConfig{},
 			clientHost: "redis-host",
-			expected:   []string{"--tls", "--insecure"},
+			expected:   []string{"--tls", "--cert", "/tls/tls.crt", "--key", "/tls/tls.key", "--insecure"},
 		},
 		{
 			name: "with TLS and explicit CA configuration",
@@ -638,7 +757,17 @@ func TestGetRedisTLSArgs(t *testing.T) {
 				CaCertFile: "custom-ca.crt",
 			},
 			clientHost: "redis-host",
-			expected:   []string{"--tls", "--cacert", "/tls/custom-ca.crt", "--insecure"},
+			expected:   []string{"--tls", "--cacert", "/tls/custom-ca.crt", "--cert", "/tls/tls.crt", "--key", "/tls/tls.key", "--insecure"},
+		},
+		{
+			name: "with custom client certificate and key keys",
+			tlsConfig: &common.TLSConfig{
+				CaCertFile:  "custom-ca.crt",
+				CertKeyFile: "custom-tls.crt",
+				KeyFile:     "custom-tls.key",
+			},
+			clientHost: "redis-host",
+			expected:   []string{"--tls", "--cacert", "/tls/custom-ca.crt", "--cert", "/tls/custom-tls.crt", "--key", "/tls/custom-tls.key", "--insecure"},
 		},
 		{
 			name:       "without TLS configuration",
@@ -1001,6 +1130,55 @@ func Test_checkAttachedSlave(t *testing.T) {
 
 			slaveCount := checkAttachedSlave(ctx, client, tt.podName)
 			assert.Equal(t, tt.expectedSlaveCount, slaveCount, "Test case: "+tt.name)
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Errorf("there were unmet expectations: %s", err)
+			}
+		})
+	}
+}
+
+func Test_checkRedisOffset(t *testing.T) {
+	tests := []struct {
+		name           string
+		podName        string
+		infoReturn     string
+		infoErr        error
+		expectedOffset int64
+	}{
+		{
+			name:    "valid offset",
+			podName: "pod1",
+			infoReturn: "# Replication\r\n" +
+				"role:master\r\n" +
+				"connected_slaves:0\r\n" +
+				"master_repl_offset:12345\r\n",
+			expectedOffset: 12345,
+		},
+		{
+			name:           "error fetching offset info",
+			podName:        "pod2",
+			infoErr:        redis.ErrClosed,
+			expectedOffset: 0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.TODO()
+			client, mock := redismock.NewClientMock()
+
+			if tt.infoErr != nil {
+				mock.ExpectInfo("Replication").SetErr(tt.infoErr)
+			} else {
+				mock.ExpectInfo("Replication").SetVal(tt.infoReturn)
+			}
+
+			offset, err := checkRedisOffset(ctx, client, tt.podName)
+			if err != nil {
+				assert.Error(t, err)
+			}
+
+			assert.Equal(t, tt.expectedOffset, offset, "Test case: "+tt.name)
 			if err := mock.ExpectationsWereMet(); err != nil {
 				t.Errorf("there were unmet expectations: %s", err)
 			}

@@ -2,8 +2,13 @@ package k8sutils
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"os/exec"
 	"path"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 
 	common "github.com/OT-CONTAINER-KIT/redis-operator/api/common/v1beta2"
@@ -26,24 +31,19 @@ import (
 
 func TestGenerateAuthAndTLSArgs(t *testing.T) {
 	tests := []struct {
-		name         string
-		enableAuth   bool
-		enableTLS    bool
-		expectedAuth string
-		expectedTLS  string
+		name        string
+		enableTLS   bool
+		expectedTLS string
 	}{
-		{"NoAuthNoTLS", false, false, "", ""},
-		{"AuthOnly", true, false, " -a \"${REDIS_PASSWORD}\"", ""},
-		{"TLSOnly", false, true, "", " --tls --cert \"${REDIS_TLS_CERT}\" --key \"${REDIS_TLS_CERT_KEY}\"${REDIS_TLS_CA_CERT:+ --cacert \"${REDIS_TLS_CA_CERT}\"}"},
-		{"AuthAndTLS", true, true, " -a \"${REDIS_PASSWORD}\"", " --tls --cert \"${REDIS_TLS_CERT}\" --key \"${REDIS_TLS_CERT_KEY}\"${REDIS_TLS_CA_CERT:+ --cacert \"${REDIS_TLS_CA_CERT}\"}"},
+		{"NoAuthNoTLS", false, ""},
+		{"AuthOnly", false, ""},
+		{"TLSOnly", true, " --tls --cert \"${REDIS_TLS_CERT}\" --key \"${REDIS_TLS_CERT_KEY}\"${REDIS_TLS_CA_CERT:+ --cacert \"${REDIS_TLS_CA_CERT}\"}"},
+		{"AuthAndTLS", true, " --tls --cert \"${REDIS_TLS_CERT}\" --key \"${REDIS_TLS_CERT_KEY}\"${REDIS_TLS_CA_CERT:+ --cacert \"${REDIS_TLS_CA_CERT}\"}"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			authArgs, tlsArgs := GenerateAuthAndTLSArgs(tt.enableAuth, tt.enableTLS)
-			if authArgs != tt.expectedAuth {
-				t.Errorf("expected auth args %q, got %q", tt.expectedAuth, authArgs)
-			}
+			tlsArgs := GenerateTLSArgs(tt.enableTLS)
 			if tlsArgs != tt.expectedTLS {
 				t.Errorf("expected TLS args %q, got %q", tt.expectedTLS, tlsArgs)
 			}
@@ -110,7 +110,6 @@ func TestStorageHasVolumeClaimTemplate(t *testing.T) {
 func TestGeneratePreStopCommand(t *testing.T) {
 	sentinelCfg := PreStopConfig{
 		Role:               "replication",
-		EnableAuth:         true,
 		EnableTLS:          true,
 		SentinelService:    "my-replication-s-hl",
 		SentinelMasterName: "mymaster",
@@ -123,11 +122,11 @@ func TestGeneratePreStopCommand(t *testing.T) {
 		cfg         PreStopConfig
 		expectEmpty bool
 	}{
-		{"ClusterRole", PreStopConfig{Role: "cluster", EnableAuth: true, EnableTLS: true}, false},
+		{"ClusterRole", PreStopConfig{Role: "cluster", EnableTLS: true, WaitSeconds: 20}, false},
 		{"ReplicationWithSentinel", sentinelCfg, false},
 		// Embedded Sentinel disabled => no service => no hook, so master
 		// terminations of non-Sentinel replication never block on a missing svc.
-		{"ReplicationWithoutSentinel", PreStopConfig{Role: "replication", EnableAuth: true, EnableTLS: true}, true},
+		{"ReplicationWithoutSentinel", PreStopConfig{Role: "replication", EnableTLS: true}, true},
 		{"SentinelRole", PreStopConfig{Role: "sentinel"}, true},
 		{"StandaloneRole", PreStopConfig{Role: "standalone"}, true},
 		{"UnknownRole", PreStopConfig{Role: "unknown"}, true},
@@ -138,6 +137,12 @@ func TestGeneratePreStopCommand(t *testing.T) {
 			result := GeneratePreStopCommand(tt.cfg)
 			if (result == "") != tt.expectEmpty {
 				t.Errorf("expected empty: %v, got: %q", tt.expectEmpty, result)
+			}
+			// Every generated hook must sanitize REDISCLI_AUTH before the
+			// first redis-cli call: secrets commonly carry a trailing newline
+			// that the server-side password never has (see redisCLIAuthSanitizer).
+			if result != "" && !strings.Contains(result, redisCLIAuthSanitizer) {
+				t.Errorf("preStop script missing REDISCLI_AUTH sanitizer:\n%s", result)
 			}
 		})
 	}
@@ -175,7 +180,6 @@ func TestGenerateContainerDefAddsMaxMemoryEnv(t *testing.T) {
 func TestGenerateReplicationPreStopContent(t *testing.T) {
 	cfg := PreStopConfig{
 		Role:               "replication",
-		EnableAuth:         true,
 		EnableTLS:          false,
 		SentinelService:    "my-replication-s-hl",
 		SentinelMasterName: "customMaster",
@@ -188,9 +192,17 @@ func TestGenerateReplicationPreStopContent(t *testing.T) {
 
 	// Failover targets the injected service, port and master group rather than
 	// values derived in shell, so they stay correct across names/topologies.
-	assert.Contains(t, script, `redis-cli -h "my-replication-s-hl" -p 26379 SENTINEL FAILOVER customMaster`)
-	// The demotion wait is bounded by WaitSeconds, not a hardcoded 30.
-	assert.Contains(t, script, "seq 1 20")
+	assert.Contains(t, script, `sentinel_cli -h "my-replication-s-hl" -p 26379 SENTINEL FAILOVER customMaster`)
+	// The demotion wait is bounded by WaitSeconds, not a hardcoded 30, and by a
+	// wall-clock deadline rather than an iteration count.
+	assert.Contains(t, script, "DEADLINE=$(( $(date +%s) + 20 ))")
+	// Sentinel declining the failover (-NOGOODSLAVE, -INPROGRESS) must skip the
+	// wait instead of burning the whole grace budget on a demotion that is
+	// never coming.
+	assert.Contains(t, script, "FAILOVER_RESULT=$(")
+	assert.Contains(t, script, "OK*) ;;")
+	assert.Less(t, strings.Index(script, "FAILOVER_RESULT"), strings.Index(script, "DEADLINE="),
+		"the failover result must be checked before the demotion wait is entered")
 
 	// No shell-side derivation of the service name or master group remains.
 	assert.NotContains(t, script, "CR_NAME")
@@ -200,7 +212,238 @@ func TestGenerateReplicationPreStopContent(t *testing.T) {
 	assert.NotContains(t, script, "--no-auth-warning")
 }
 
-func TestReplicationPreStopWaitSeconds(t *testing.T) {
+func TestGenerateClusterPreStopContent(t *testing.T) {
+	script := GeneratePreStopCommand(PreStopConfig{
+		Role:        "cluster",
+		EnableTLS:   false,
+		WaitSeconds: 25,
+	})
+	require.NotEmpty(t, script)
+
+	// The hook still triggers a failover to the best slave...
+	assert.Contains(t, script, `redis-cli -h "$BEST_SLAVE" -p ${REDIS_PORT}  cluster failover 2>&1`)
+	// ...then waits for the local node to be demoted so the kubelet does not
+	// SIGKILL the old master mid-failover. The wait is bounded by WaitSeconds
+	// and by a wall-clock deadline, not an iteration count: counting iterations
+	// bounds the wait from below, which is the wrong direction for a hook that
+	// must return before terminationGracePeriodSeconds.
+	assert.Contains(t, script, "DEADLINE=$(( $(date +%s) + 25 ))")
+	assert.Contains(t, script, `while [ "$(date +%s)" -lt "$DEADLINE" ]; do`)
+	assert.Contains(t, script, `awk -F: '/role:slave/ {print "slave"}'`)
+
+	// Redis declines a manual failover routinely (replica link down, slots
+	// already resharded away, lost election). Waiting anyway burns the whole
+	// budget and halves the SIGTERM shutdown window, so the wait is gated on
+	// the reply.
+	assert.Contains(t, script, "FAILOVER_RESULT=$(")
+	assert.Contains(t, script, "OK*) ;;")
+	assert.Contains(t, script, "exit 0")
+
+	// The nine positional Sprintf arguments are all strings but one, so go vet
+	// cannot catch a mis-ordering. Pin the order explicitly.
+	assert.Less(t, strings.Index(script, "BEST_SLAVE=$("), strings.Index(script, "cluster failover"),
+		"the best slave must be selected before the failover is triggered")
+	assert.Less(t, strings.Index(script, "cluster failover"), strings.Index(script, "FAILOVER_RESULT"+`" in`),
+		"the failover result must be inspected after the failover is triggered")
+	assert.Less(t, strings.Index(script, "cluster failover"), strings.Index(script, "DEADLINE="),
+		"the demotion wait must follow the failover, never precede it")
+}
+
+func TestGenerateClusterPreStopThreadsTLSIntoEveryCall(t *testing.T) {
+	script := GeneratePreStopCommand(PreStopConfig{
+		Role:        "cluster",
+		EnableTLS:   true,
+		WaitSeconds: 25,
+	})
+	require.NotEmpty(t, script)
+
+	tlsArgs := GenerateTLSArgs(true)
+	// Every redis-cli invocation in the hook must carry the TLS flags -- one
+	// that does not simply fails against a TLS-only Redis, silently skipping
+	// the failover or the demotion wait it guards.
+	for _, want := range []string{
+		fmt.Sprintf(`ROLE=$(redis-cli -h $(hostname) -p ${REDIS_PORT} %s info replication`, tlsArgs),
+		fmt.Sprintf(`BEST_SLAVE=$(redis-cli -h $(hostname) -p ${REDIS_PORT} %s info replication`, tlsArgs),
+		fmt.Sprintf(`redis-cli -h "$BEST_SLAVE" -p ${REDIS_PORT} %s cluster failover`, tlsArgs),
+		fmt.Sprintf(`NEW_ROLE=$(redis-cli -h $(hostname) -p ${REDIS_PORT} %s info replication`, tlsArgs),
+	} {
+		assert.Contains(t, script, want)
+	}
+	assert.Equal(t, 4, strings.Count(script, "--tls --cert"), "every redis-cli call should be TLS-enabled")
+}
+
+func TestGenerateReplicationPreStopTLS(t *testing.T) {
+	tests := []struct {
+		name         string
+		enableTLS    bool
+		wantFailover string
+		wantTLSCalls int
+	}{
+		{
+			name:         "without TLS",
+			enableTLS:    false,
+			wantFailover: `FAILOVER_RESULT=$(sentinel_cli -h "my-replication-s-hl" -p 26379 SENTINEL FAILOVER mymaster 2>&1)`,
+		},
+		{
+			// The embedded Sentinel only listens on TLS and requires a client
+			// certificate, so the failover call needs the same flags as the
+			// local calls or the hook never fails over.
+			name:         "with TLS",
+			enableTLS:    true,
+			wantFailover: `FAILOVER_RESULT=$(sentinel_cli -h "my-replication-s-hl" -p 26379` + GenerateTLSArgs(true) + ` SENTINEL FAILOVER mymaster 2>&1)`,
+			wantTLSCalls: 3,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			script := GeneratePreStopCommand(PreStopConfig{
+				Role:               "replication",
+				EnableTLS:          tt.enableTLS,
+				SentinelService:    "my-replication-s-hl",
+				SentinelMasterName: "mymaster",
+				SentinelPort:       26379,
+				WaitSeconds:        20,
+			})
+
+			assert.Contains(t, script, tt.wantFailover)
+			// The local ROLE check, the failover and the demotion wait.
+			assert.Equal(t, tt.wantTLSCalls, strings.Count(script, "--tls --cert"))
+			if !tt.enableTLS {
+				assert.NotContains(t, script, "--tls")
+				assert.NotContains(t, script, "REDIS_TLS_")
+			}
+		})
+	}
+}
+
+func TestGenerateContainerDefSentinelAuthEnv(t *testing.T) {
+	sentinelSecret := &common.ExistingPasswordSecret{Name: ptr.To("sentinel-secret"), Key: ptr.To("password")}
+	wantEnv := corev1.EnvVar{
+		Name: sentinelCLIAuthEnv,
+		ValueFrom: &corev1.EnvVarSource{
+			SecretKeyRef: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: "sentinel-secret"},
+				Key:                  "password",
+			},
+		},
+	}
+	tests := []struct {
+		name    string
+		params  containerParameters
+		wantSet bool
+	}{
+		{
+			name: "replication with embedded sentinel and sentinel password",
+			params: containerParameters{
+				Role: "replication", SentinelService: "my-replication-s-hl", SentinelMasterName: "mymaster",
+				SentinelPasswordSecret: sentinelSecret,
+			},
+			wantSet: true,
+		},
+		{
+			name: "replication with embedded sentinel without sentinel password",
+			params: containerParameters{
+				Role: "replication", SentinelService: "my-replication-s-hl", SentinelMasterName: "mymaster",
+			},
+		},
+		{
+			// No Sentinel service means no hook, so nothing reads the variable.
+			name:   "replication without sentinel",
+			params: containerParameters{Role: "replication", SentinelPasswordSecret: sentinelSecret},
+		},
+		{
+			name:   "cluster",
+			params: containerParameters{Role: "cluster", SentinelPasswordSecret: sentinelSecret},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.params.Image = "redis:latest"
+			containers := generateContainerDef("redis", tt.params, false, false, false, nil, nil, nil, nil)
+			require.NotEmpty(t, containers)
+			if tt.wantSet {
+				assert.Contains(t, containers[0].Env, wantEnv)
+				return
+			}
+			for _, env := range containers[0].Env {
+				assert.NotEqual(t, sentinelCLIAuthEnv, env.Name)
+			}
+		})
+	}
+}
+
+// TestSentinelCLIAuth runs sentinel_cli in a real shell against a fake
+// redis-cli that reports the REDISCLI_AUTH it was started with.
+func TestSentinelCLIAuth(t *testing.T) {
+	binDir := t.TempDir()
+	fakeCLI := `#!/bin/sh
+if [ -n "${REDISCLI_AUTH+x}" ]; then echo "auth=[$REDISCLI_AUTH]"; else echo "auth unset"; fi
+echo "args=$*"
+`
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "redis-cli"), []byte(fakeCLI), 0o755))
+
+	tests := []struct {
+		name     string
+		env      []string
+		wantAuth string
+	}{
+		{
+			// Distinct passwords: Sentinel must get its own, trimmed like REDISCLI_AUTH.
+			name:     "sentinel password replaces the redis password",
+			env:      []string{"REDISCLI_AUTH=redis-pass", sentinelCLIAuthEnv + "=sentinel-pass\n"},
+			wantAuth: "auth=[sentinel-pass]",
+		},
+		{
+			// A password-less Sentinel rejects any AUTH, so the Redis password must not leak through.
+			name:     "no sentinel password unsets the redis password",
+			env:      []string{"REDISCLI_AUTH=redis-pass"},
+			wantAuth: "auth unset",
+		},
+		{
+			name:     "empty sentinel password unsets the redis password",
+			env:      []string{"REDISCLI_AUTH=redis-pass", sentinelCLIAuthEnv + "="},
+			wantAuth: "auth unset",
+		},
+		{
+			name:     "no passwords at all",
+			wantAuth: "auth unset",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			script := sentinelCLIFunc + `
+sentinel_cli -h "svc" -p 26379 SENTINEL FAILOVER mymaster
+echo "outer=[${REDISCLI_AUTH:-}]"`
+			cmd := exec.CommandContext(t.Context(), "sh", "-c", script)
+			cmd.Env = append([]string{"PATH=" + binDir + string(os.PathListSeparator) + os.Getenv("PATH")}, tt.env...)
+			out, err := cmd.CombinedOutput()
+			require.NoError(t, err, string(out))
+
+			lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+			require.Len(t, lines, 3, string(out))
+			assert.Equal(t, tt.wantAuth, lines[0])
+			assert.Equal(t, "args=-h svc -p 26379 SENTINEL FAILOVER mymaster", lines[1])
+			// The local redis-cli calls after the failover still need the Redis password.
+			wantOuter := "outer=[]"
+			for _, kv := range tt.env {
+				if v, ok := strings.CutPrefix(kv, "REDISCLI_AUTH="); ok {
+					wantOuter = "outer=[" + v + "]"
+				}
+			}
+			assert.Equal(t, wantOuter, lines[2])
+		})
+	}
+}
+
+func TestGenerateClusterPreStopClampsZeroWait(t *testing.T) {
+	// WaitSeconds: 0 would render `+ 0`, making the deadline already expired and
+	// the wait a no-op, silently restoring the bug the hook exists to fix.
+	script := GeneratePreStopCommand(PreStopConfig{Role: "cluster", WaitSeconds: 0})
+	require.NotEmpty(t, script)
+	assert.Contains(t, script, "DEADLINE=$(( $(date +%s) + 1 ))")
+}
+
+func TestPreStopWaitSeconds(t *testing.T) {
 	tests := []struct {
 		name  string
 		grace *int64
@@ -213,7 +456,7 @@ func TestReplicationPreStopWaitSeconds(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, replicationPreStopWaitSeconds(tt.grace))
+			assert.Equal(t, tt.want, preStopWaitSeconds(tt.grace))
 		})
 	}
 }
@@ -986,7 +1229,7 @@ func TestGenerateContainerDef(t *testing.T) {
 	probe := corev1.Probe{
 		ProbeHandler: corev1.ProbeHandler{
 			Exec: &corev1.ExecAction{
-				Command: []string{"sh", "-ec", "RESP=\"$(redis-cli -h $(hostname) -p ${REDIS_PORT} ping)\"\n[ \"$RESP\" = \"PONG\" ]"},
+				Command: []string{"sh", "-ec", redisCLIAuthSanitizer + "\nRESP=\"$(redis-cli -h $(hostname) -p ${REDIS_PORT} ping)\"\n[ \"$RESP\" = \"PONG\" ]"},
 			},
 		},
 	}
@@ -1600,6 +1843,44 @@ func TestGenerateTLSEnvironmentVariables(t *testing.T) {
 	assert.ElementsMatch(t, envVars, expectedEnvVars, "EnvVars generated for TLS config are not as expected")
 }
 
+func TestGenerateSentinelTLSEnvironmentVariables(t *testing.T) {
+	tests := []struct {
+		name      string
+		tlsConfig *common.TLSConfig
+		want      []corev1.EnvVar
+	}{
+		{
+			name:      "explicit keys",
+			tlsConfig: &common.TLSConfig{CaCertFile: "test_ca.crt", CertKeyFile: "test_tls.crt", KeyFile: "test_tls.key"},
+			want: []corev1.EnvVar{
+				{Name: "TLS_MODE", Value: "true"},
+				{Name: "REDIS_TLS_CA_KEY", Value: "/tls/test_ca.crt"},
+				{Name: "REDIS_TLS_CA_CERT", Value: "/tls/test_ca.crt"},
+				{Name: "REDIS_TLS_CERT", Value: "/tls/test_tls.crt"},
+				{Name: "REDIS_TLS_CERT_KEY", Value: "/tls/test_tls.key"},
+			},
+		},
+		{
+			// Unlike the Redis pods, Sentinel always gets a CA path: the
+			// entrypoint writes it to tls-ca-cert-file unconditionally.
+			name:      "default keys still set the CA",
+			tlsConfig: &common.TLSConfig{},
+			want: []corev1.EnvVar{
+				{Name: "TLS_MODE", Value: "true"},
+				{Name: "REDIS_TLS_CA_KEY", Value: "/tls/ca.crt"},
+				{Name: "REDIS_TLS_CA_CERT", Value: "/tls/ca.crt"},
+				{Name: "REDIS_TLS_CERT", Value: "/tls/tls.crt"},
+				{Name: "REDIS_TLS_CERT_KEY", Value: "/tls/tls.key"},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, GenerateSentinelTLSEnvironmentVariables(tt.tlsConfig))
+		})
+	}
+}
+
 func TestGenerateTLSEnvironmentVariables_NoExplicitCA(t *testing.T) {
 	tlsConfig := &common.TLSConfig{
 		CertKeyFile: "test_tls.crt",
@@ -1681,6 +1962,14 @@ func TestGetEnvironmentVariables(t *testing.T) {
 						Key: "test-key",
 					},
 				}},
+				{Name: "REDISCLI_AUTH", ValueFrom: &corev1.EnvVarSource{
+					SecretKeyRef: &corev1.SecretKeySelector{
+						LocalObjectReference: corev1.LocalObjectReference{
+							Name: "test-secret",
+						},
+						Key: "test-key",
+					},
+				}},
 				{Name: "SERVER_MODE", Value: "sentinel"},
 				{Name: "SETUP_MODE", Value: "sentinel"},
 				{Name: "TEST_ENV", Value: "test-value"},
@@ -1749,6 +2038,14 @@ func TestGetEnvironmentVariables(t *testing.T) {
 						Key: "test-key",
 					},
 				}},
+				{Name: "REDISCLI_AUTH", ValueFrom: &corev1.EnvVarSource{
+					SecretKeyRef: &corev1.SecretKeySelector{
+						LocalObjectReference: corev1.LocalObjectReference{
+							Name: "test-secret",
+						},
+						Key: "test-key",
+					},
+				}},
 				{Name: "SERVER_MODE", Value: "cluster"},
 				{Name: "SETUP_MODE", Value: "cluster"},
 				{Name: "TEST_ENV", Value: "test-value"},
@@ -1774,6 +2071,14 @@ func TestGetEnvironmentVariables(t *testing.T) {
 				{Name: "PERSISTENCE_ENABLED", Value: "true"},
 				{Name: "REDIS_ADDR", Value: "redis://localhost:6379"},
 				{Name: "REDIS_PASSWORD", ValueFrom: &corev1.EnvVarSource{
+					SecretKeyRef: &corev1.SecretKeySelector{
+						LocalObjectReference: corev1.LocalObjectReference{
+							Name: "test-secret",
+						},
+						Key: "test-key",
+					},
+				}},
+				{Name: "REDISCLI_AUTH", ValueFrom: &corev1.EnvVarSource{
 					SecretKeyRef: &corev1.SecretKeySelector{
 						LocalObjectReference: corev1.LocalObjectReference{
 							Name: "test-secret",
@@ -1876,14 +2181,14 @@ func TestGenerateStatefulSetsDef(t *testing.T) {
 	probe := &corev1.Probe{
 		ProbeHandler: corev1.ProbeHandler{
 			Exec: &corev1.ExecAction{
-				Command: []string{"sh", "-ec", "RESP=\"$(redis-cli -h $(hostname) -p ${REDIS_PORT} ping)\"\n[ \"$RESP\" = \"PONG\" ]"},
+				Command: []string{"sh", "-ec", redisCLIAuthSanitizer + "\nRESP=\"$(redis-cli -h $(hostname) -p ${REDIS_PORT} ping)\"\n[ \"$RESP\" = \"PONG\" ]"},
 			},
 		},
 	}
 	probeWithTLS := &corev1.Probe{
 		ProbeHandler: corev1.ProbeHandler{
 			Exec: &corev1.ExecAction{
-				Command: []string{"sh", "-ec", "RESP=\"$(redis-cli -h $(hostname) -p ${REDIS_PORT} --tls --cert ${REDIS_TLS_CERT} --key ${REDIS_TLS_CERT_KEY} ${REDIS_TLS_CA_CERT:+--cacert} ${REDIS_TLS_CA_CERT} ping)\"\n[ \"$RESP\" = \"PONG\" ]"},
+				Command: []string{"sh", "-ec", redisCLIAuthSanitizer + "\nRESP=\"$(redis-cli -h $(hostname) -p ${REDIS_PORT} --tls --cert ${REDIS_TLS_CERT} --key ${REDIS_TLS_CERT_KEY} ${REDIS_TLS_CA_CERT:+--cacert} ${REDIS_TLS_CA_CERT} ping)\"\n[ \"$RESP\" = \"PONG\" ]"},
 			},
 		},
 	}
@@ -2470,6 +2775,105 @@ func TestStatefulSetSelectorLabels(t *testing.T) {
 
 			// Verify that the generated selector labels are correct
 			assert.Equal(t, tt.expectedSelectorLabels, selectorLabels, "StatefulSet selector labels should be filtered correctly")
+		})
+	}
+}
+
+func TestGenerateInitContainerDefMountsDataDirWhenPersistent(t *testing.T) {
+	originalEnabled := features.Enabled(features.GenerateConfigInInitContainer)
+	require.NoError(t, features.MutableFeatureGate.Set("GenerateConfigInInitContainer=true"))
+	t.Cleanup(func() {
+		require.NoError(t, features.MutableFeatureGate.Set(fmt.Sprintf("GenerateConfigInInitContainer=%t", originalEnabled)))
+	})
+
+	for _, tt := range []struct {
+		name        string
+		persistence *bool
+	}{
+		{name: "persistent with ACL PVC", persistence: ptr.To(true)},
+		{name: "persistence disabled", persistence: ptr.To(false)},
+		{name: "persistence unspecified"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			params := containerParameters{
+				PersistenceEnabled: tt.persistence,
+				ACLConfig:          &common.ACLConfig{PersistentVolumeClaim: ptr.To("acl-pvc")},
+			}
+			containers := generateInitContainerDef("", "redis", initContainerParameters{}, nil, nil, params, ptr.To("v7"))
+			require.Len(t, containers, 1)
+			var dataMounts []corev1.VolumeMount
+			for _, mount := range containers[0].VolumeMounts {
+				if mount.Name == "redis" {
+					dataMounts = append(dataMounts, mount)
+				}
+				if mount.ReadOnly {
+					assert.False(t, strings.HasPrefix("/data/redis", mount.MountPath+"/"), "read-only parent blocks the ACL mountpoint")
+				}
+			}
+			assert.Contains(t, containers[0].VolumeMounts, corev1.VolumeMount{Name: "acl-pvc", MountPath: "/data/redis", ReadOnly: true})
+			rootEnv := corev1.EnvVar{Name: consts.ENV_KEY_AOF_DATA_ROOT, Value: "/aof-data"}
+			if ptr.Deref(tt.persistence, false) {
+				assert.Equal(t, []corev1.VolumeMount{{Name: "redis", MountPath: "/aof-data/data", ReadOnly: true}}, dataMounts)
+				assert.Contains(t, containers[0].Env, rootEnv)
+			} else {
+				assert.Empty(t, dataMounts)
+				assert.NotContains(t, containers[0].Env, rootEnv)
+			}
+		})
+	}
+}
+
+func TestGenerateInitContainerDefMountsACLFile(t *testing.T) {
+	originalEnabled := features.Enabled(features.GenerateConfigInInitContainer)
+	require.NoError(t, features.MutableFeatureGate.Set("GenerateConfigInInitContainer=true"))
+	t.Cleanup(func() {
+		require.NoError(t, features.MutableFeatureGate.Set(fmt.Sprintf("GenerateConfigInInitContainer=%t", originalEnabled)))
+	})
+
+	tests := []struct {
+		name      string
+		aclConfig *common.ACLConfig
+		wantMount corev1.VolumeMount
+	}{
+		{
+			name: "acl from secret is mounted read-only at the aclfile path",
+			aclConfig: &common.ACLConfig{
+				Secret: &corev1.SecretVolumeSource{SecretName: "acl-secret"},
+			},
+			wantMount: corev1.VolumeMount{Name: "acl-secret", MountPath: "/etc/redis/user.acl", SubPath: "user.acl", ReadOnly: true},
+		},
+		{
+			name: "acl from pvc is mounted read-only at the aclfile directory",
+			aclConfig: &common.ACLConfig{
+				PersistentVolumeClaim: ptr.To("acl-pvc"),
+			},
+			wantMount: corev1.VolumeMount{Name: "acl-pvc", MountPath: "/data/redis", ReadOnly: true},
+		},
+		{
+			name: "secret wins over pvc to match the volume definition",
+			aclConfig: &common.ACLConfig{
+				Secret:                &corev1.SecretVolumeSource{SecretName: "acl-secret"},
+				PersistentVolumeClaim: ptr.To("acl-pvc"),
+			},
+			wantMount: corev1.VolumeMount{Name: "acl-secret", MountPath: "/etc/redis/user.acl", SubPath: "user.acl", ReadOnly: true},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			containers := generateInitContainerDef("", "redis", initContainerParameters{}, nil, nil, containerParameters{ACLConfig: tt.aclConfig}, ptr.To("v7"))
+			require.Len(t, containers, 1)
+			initConfig := containers[0]
+			assert.Equal(t, "init-config", initConfig.Name)
+
+			var aclMounts []corev1.VolumeMount
+			for _, m := range initConfig.VolumeMounts {
+				if m.Name == "acl-secret" || m.Name == "acl-pvc" {
+					aclMounts = append(aclMounts, m)
+				}
+			}
+			require.Len(t, aclMounts, 1)
+			assert.Equal(t, tt.wantMount, aclMounts[0])
 		})
 	}
 }
