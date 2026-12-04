@@ -1339,3 +1339,31 @@ e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 127.0.0.1:30001@31001,hostname1 myself,
 		})
 	}
 }
+
+func TestResetClusterNodeNeverFlushes(t *testing.T) {
+	ctx := context.Background()
+	client, mock := redismock.NewClientMock()
+	mock.MatchExpectationsInOrder(true)
+
+	mock.ExpectDo("cluster", "reset").SetErr(fmt.Errorf("ERR CLUSTER RESET can't be called with master nodes containing keys"))
+	// The old code answered a refused reset with FLUSHALL. Register it so a
+	// regression would consume it; it must still be pending afterwards.
+	mock.ExpectFlushAll().SetVal("OK")
+
+	err := resetClusterNode(ctx, client)
+
+	assert.Error(t, err)
+	unmet := mock.ExpectationsWereMet()
+	if assert.Error(t, unmet, "FLUSHALL was issued after a refused CLUSTER RESET") {
+		assert.Contains(t, strings.ToLower(unmet.Error()), "flushall")
+	}
+}
+
+func TestResetClusterNodeSucceeds(t *testing.T) {
+	ctx := context.Background()
+	client, mock := redismock.NewClientMock()
+	mock.ExpectDo("cluster", "reset").SetVal("OK")
+
+	assert.NoError(t, resetClusterNode(ctx, client))
+	assert.NoError(t, mock.ExpectationsWereMet())
+}

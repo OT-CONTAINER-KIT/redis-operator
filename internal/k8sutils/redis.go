@@ -448,6 +448,7 @@ func ExecuteRedisClusterCommand(ctx context.Context, client kubernetes.Interface
 		err := executeFailoverCommand(ctx, client, cr, "leader")
 		if err != nil {
 			log.FromContext(ctx).Error(err, "error executing failover command")
+			return
 		}
 		executeSingleLeaderAddSlots(ctx, client, cr, executeCommand)
 	default:
@@ -598,29 +599,27 @@ func executeFailoverCommand(ctx context.Context, client kubernetes.Interface, cr
 		log.FromContext(ctx).V(1).Info("Executing redis failover operations", "Redis Node", podName+strconv.Itoa(podCount))
 		client := configureRedisClient(ctx, client, cr, podName+strconv.Itoa(podCount))
 		defer client.Close()
-		cmd := redis.NewStringCmd(ctx, "cluster", "reset")
-		err := client.Process(ctx, cmd)
-		if err != nil {
-			log.FromContext(ctx).Error(err, "Redis command failed with this error")
-			flushcommand := redis.NewStringCmd(ctx, "flushall")
-			err = client.Process(ctx, flushcommand)
-			if err != nil {
-				log.FromContext(ctx).Error(err, "Redis flush command failed with this error")
-				return err
-			}
-		}
-		err = client.Process(ctx, cmd)
-		if err != nil {
-			log.FromContext(ctx).Error(err, "Redis command failed with this error")
+		if err := resetClusterNode(ctx, client); err != nil {
+			log.FromContext(ctx).Error(err, "CLUSTER RESET refused, not flushing data", "Redis Node", podName+strconv.Itoa(podCount))
 			return err
 		}
-		output, err := cmd.Result()
-		if err != nil {
-			log.FromContext(ctx).Error(err, "Redis command failed with this error")
-			return err
-		}
-		log.FromContext(ctx).V(1).Info("Redis cluster failover executed", "Output", output)
 	}
+	return nil
+}
+
+// resetClusterNode runs CLUSTER RESET. It never falls back to FLUSHALL when the
+// reset is refused: Redis refuses to reset a master that holds keys, which is
+// exactly the case where flushing destroys data. A refused reset needs a human.
+func resetClusterNode(ctx context.Context, client *redis.Client) error {
+	cmd := redis.NewStringCmd(ctx, "cluster", "reset")
+	if err := client.Process(ctx, cmd); err != nil {
+		return err
+	}
+	output, err := cmd.Result()
+	if err != nil {
+		return err
+	}
+	log.FromContext(ctx).V(1).Info("Redis cluster failover executed", "Output", output)
 	return nil
 }
 
