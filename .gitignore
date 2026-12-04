@@ -32,3 +32,6 @@ coverage.html
 docs/build
 kubeconfig
 CLAUDE.md
+coverage.txt
+
+.claude
