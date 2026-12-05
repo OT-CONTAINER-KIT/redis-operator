@@ -53,6 +53,10 @@ type Reconciler struct {
 	Checker   redis.Checker
 	K8sClient kubernetes.Interface
 	Recorder  record.EventRecorder
+
+	// setDynamicConfig applies spec.redisConfig.dynamicConfig to the cluster's
+	// pods. Nil means k8sutils.SetRedisClusterDynamicConfig; tests override it.
+	setDynamicConfig func(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster) error
 }
 
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -84,10 +88,23 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	// Check if the cluster is downscaled
 	if leaderCount := r.GetStatefulSetReplicas(ctx, instance.Namespace, instance.Name+"-leader"); leaderReplicas < leaderCount {
+		// Downscaling moves the slots of every removed shard to one of the
+		// remaining leaders. With no leader left there is nowhere to move them,
+		// so refuse instead of panicking on the round-robin modulo below.
+		if leaderReplicas < 1 {
+			msg := fmt.Sprintf("Refusing to downscale Redis cluster from %d to %d leaders: at least one leader is required to take over the slots of the removed shards", leaderCount, leaderReplicas)
+			logger.Info("Refusing to downscale Redis cluster without a remaining leader", "Current.LeaderReplicas", leaderCount, "Desired.LeaderReplicas", leaderReplicas)
+			r.Recorder.Event(instance, corev1.EventTypeWarning, events.EventReasonRedisClusterDownscale, msg)
+			return intctrlutil.Reconciled()
+		}
 		if !r.IsStatefulSetReady(ctx, instance.Namespace, instance.Name+"-leader") || !r.IsStatefulSetReady(ctx, instance.Namespace, instance.Name+"-follower") {
 			return intctrlutil.Reconciled()
 		}
-		if masterCount := k8sutils.CheckRedisNodeCount(ctx, r.K8sClient, instance, "leader"); masterCount == leaderCount {
+		masterCount, err := k8sutils.CheckRedisNodeCount(ctx, r.K8sClient, instance, "leader")
+		if err != nil {
+			return intctrlutil.RequeueE(ctx, err, "failed to count Redis cluster leaders before downscaling")
+		}
+		if masterCount == leaderCount {
 			r.Recorder.Event(instance, corev1.EventTypeNormal, events.EventReasonRedisClusterDownscale, "Redis cluster is downscaling...")
 			logger.Info("Redis cluster is downscaling...", "Current.LeaderReplicas", leaderCount, "Desired.LeaderReplicas", leaderReplicas)
 
@@ -169,6 +186,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 	}
 
+	err = k8sutils.EnsureRedisClusterNodePortServices(ctx, instance, "leader", r.K8sClient)
+	if err != nil {
+		return intctrlutil.RequeueE(ctx, err, "")
+	}
 	err = k8sutils.CreateRedisLeader(ctx, instance, r.K8sClient)
 	if err != nil {
 		return intctrlutil.RequeueE(ctx, err, "")
@@ -202,16 +223,19 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 				return intctrlutil.Requeue()
 			}
 		}
-		// if we have followers create their service.
+		err = k8sutils.EnsureRedisClusterNodePortServices(ctx, instance, "follower", r.K8sClient)
+		if err != nil {
+			return intctrlutil.RequeueE(ctx, err, "")
+		}
+		err = k8sutils.CreateRedisFollower(ctx, instance, r.K8sClient)
+		if err != nil {
+			return intctrlutil.RequeueE(ctx, err, "")
+		}
 		if followerReplicas != 0 {
 			err = k8sutils.CreateRedisFollowerService(ctx, instance, r.K8sClient)
 			if err != nil {
 				return intctrlutil.RequeueE(ctx, err, "")
 			}
-		}
-		err = k8sutils.CreateRedisFollower(ctx, instance, r.K8sClient)
-		if err != nil {
-			return intctrlutil.RequeueE(ctx, err, "")
 		}
 		err = k8sutils.ReconcileRedisPodDisruptionBudget(ctx, instance, "follower", instance.Spec.RedisFollower.PodDisruptionBudget, r.K8sClient)
 		if err != nil {
@@ -273,9 +297,16 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 	}
 
-	if nc := k8sutils.CheckRedisNodeCount(ctx, r.K8sClient, instance, ""); nc != totalReplicas {
+	nc, err := k8sutils.CheckRedisNodeCount(ctx, r.K8sClient, instance, "")
+	if err != nil {
+		return intctrlutil.RequeueE(ctx, err, "failed to count Redis cluster nodes")
+	}
+	if nc != totalReplicas {
 		logger.Info("Creating redis cluster by executing cluster creation commands")
-		leaderCount := k8sutils.CheckRedisNodeCount(ctx, r.K8sClient, instance, "leader")
+		leaderCount, err := k8sutils.CheckRedisNodeCount(ctx, r.K8sClient, instance, "leader")
+		if err != nil {
+			return intctrlutil.RequeueE(ctx, err, "failed to count Redis cluster leaders")
+		}
 		if leaderCount != leaderReplicas {
 			logger.Info("Not all leader are part of the cluster...", "Leaders.Count", leaderCount, "Instance.Size", leaderReplicas)
 			if leaderCount < leaderReplicas {
@@ -291,7 +322,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 						logger.Error(err, "Failed to fix redis cluster slots, proceeding with scale-up")
 					}
 					// Step 2 : Add Redis Node
-					k8sutils.AddRedisNodeToCluster(ctx, r.K8sClient, instance)
+					if err := k8sutils.AddRedisNodeToCluster(ctx, r.K8sClient, instance); err != nil {
+						return intctrlutil.RequeueE(ctx, err, "failed to add Redis cluster node")
+					}
 					monitoring.RedisClusterAddingNodeAttempt.WithLabelValues(instance.Namespace, instance.Name).Inc()
 
 					return intctrlutil.RequeueAfter(ctx, 10*time.Second, "added node, waiting for cluster convergence before rebalancing")
@@ -395,8 +428,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	// Check If there is No Empty Master Node
-	if k8sutils.CheckRedisNodeCount(ctx, r.K8sClient, instance, "") == totalReplicas {
-		k8sutils.CheckIfEmptyMasters(ctx, r.K8sClient, instance)
+	nc, err = k8sutils.CheckRedisNodeCount(ctx, r.K8sClient, instance, "")
+	if err != nil {
+		return intctrlutil.RequeueE(ctx, err, "failed to count Redis cluster nodes after repair")
+	}
+	if nc == totalReplicas {
+		if err := k8sutils.CheckIfEmptyMasters(ctx, r.K8sClient, instance); err != nil {
+			return intctrlutil.RequeueE(ctx, err, "failed to check for empty Redis cluster leaders")
+		}
 	}
 
 	// Mark the cluster status as ready if all the leader and follower nodes are ready
@@ -405,8 +444,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		monitoring.RedisClusterHealthy.WithLabelValues(instance.Namespace, instance.Name).Set(0)
 		if k8sutils.RedisClusterStatusHealth(ctx, r.K8sClient, instance) {
 			monitoring.RedisClusterHealthy.WithLabelValues(instance.Namespace, instance.Name).Set(1)
-			// Apply dynamic config to all Redis instances in the cluster
-			if err = k8sutils.SetRedisClusterDynamicConfig(ctx, r.K8sClient, instance); err != nil {
+
+			// Apply dynamic config before persisting the Ready status, so that a
+			// failing CONFIG SET (e.g. an invalid setting) prevents the cluster
+			// from being reported Ready with an unapplied configuration.
+			if err = r.applyDynamicConfig(ctx, instance); err != nil {
 				logger.Error(err, "Failed to set dynamic config")
 				return intctrlutil.RequeueE(ctx, err, "failed to set dynamic config")
 			}
@@ -426,14 +468,37 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 	}
 
+	if err = r.reapplyDynamicConfigIfReady(ctx, instance); err != nil {
+		logger.Error(err, "Failed to set dynamic config")
+		return intctrlutil.RequeueE(ctx, err, "failed to set dynamic config")
+	}
+
 	for _, fakeRole := range []string{"leader", "follower"} {
 		labels := common.GetRedisLabels(instance.GetName()+"-"+fakeRole, common.SetupTypeCluster, fakeRole, instance.GetLabels())
-		if err = r.Healer.UpdateRedisRoleLabel(ctx, instance.GetNamespace(), labels, instance.Spec.KubernetesConfig.ExistingPasswordSecret, instance.Spec.TLS); err != nil {
+		if err = r.Healer.UpdateRedisRoleLabel(ctx, instance.GetNamespace(), labels, instance.Spec.KubernetesConfig.ExistingPasswordSecret, instance.Spec.TLS, ""); err != nil {
 			return intctrlutil.RequeueE(ctx, err, "")
 		}
 	}
 
 	return intctrlutil.RequeueAfter(ctx, time.Second*10, "")
+}
+
+func (r *Reconciler) applyDynamicConfig(ctx context.Context, instance *rcvb2.RedisCluster) error {
+	if r.setDynamicConfig != nil {
+		return r.setDynamicConfig(ctx, r.K8sClient, instance)
+	}
+	return k8sutils.SetRedisClusterDynamicConfig(ctx, r.K8sClient, instance)
+}
+
+// reapplyDynamicConfigIfReady applies dynamic config to all Redis instances in
+// the cluster on every reconcile once the cluster is ready, so that changes to
+// spec.redisConfig.dynamicConfig made after the initial bootstrap are picked up
+// instead of only being applied once during the transition into the Ready state.
+func (r *Reconciler) reapplyDynamicConfigIfReady(ctx context.Context, instance *rcvb2.RedisCluster) error {
+	if instance.Status.State != rcvb2.RedisClusterReady {
+		return nil
+	}
+	return r.applyDynamicConfig(ctx, instance)
 }
 
 // shouldScaleUpExistingCluster reports whether the missing leaders should be
@@ -493,11 +558,19 @@ func (r *Reconciler) getStatefulSetReadyReplicas(ctx context.Context, namespace,
 	return sts.Status.ReadyReplicas
 }
 
+func configSourceKeys(instance *rcvb2.RedisCluster) []string {
+	secrets := common.ReferencedSecrets(instance.Spec.TLS, instance.Spec.ACL, instance.Spec.KubernetesConfig.ExistingPasswordSecret)
+	return common.ConfigSourceKeys(secrets, common.AdditionalConfigMap(instance.Spec.RedisLeader.RedisConfig), common.AdditionalConfigMap(instance.Spec.RedisFollower.RedisConfig))
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager, opts controller.Options) error {
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&rcvb2.RedisCluster{}).
 		Owns(&appsv1.StatefulSet{}).
-		WithOptions(opts).
-		Complete(r)
+		WithOptions(opts)
+	if err := common.WatchConfigSources(mgr, b, &rcvb2.RedisCluster{}, &rcvb2.RedisClusterList{}, configSourceKeys); err != nil {
+		return err
+	}
+	return b.Complete(r)
 }
