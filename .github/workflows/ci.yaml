@@ -21,6 +21,8 @@ env:
 jobs:
   lint:
     runs-on: ubuntu-latest
+    env:
+      WHOLE_FILE_LINTERS: cyclop,funlen,gocyclo,nestif
     steps:
       - uses: actions/checkout@v6
         with:
@@ -36,13 +38,27 @@ jobs:
           GOLANGCI_VERSION=$(grep '^GOLANGCI_LINT_VERSION' Makefile | cut -d'=' -f2 | tr -d ' ?')
           echo "GOLANGCI_LINT_VERSION=$GOLANGCI_VERSION" >> $GITHUB_ENV
 
-      - name: Run GolangCI-Lint
+      - name: Generate PR patch
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: git diff --no-color "$BASE_SHA" HEAD -- > "$RUNNER_TEMP/pr.patch"
+
+      - name: Lint changed lines
         uses: golangci/golangci-lint-action@v8
         with:
           version: ${{ env.GOLANGCI_LINT_VERSION }}
           args: >-
-            --new-from-rev=${{ github.event.pull_request.base.sha }}
+            --new-from-patch=${{ runner.temp }}/pr.patch
+            --disable=${{ env.WHOLE_FILE_LINTERS }}
             --uniq-by-line=false
+
+      - name: Check complexity and function length in changed files
+        run: >-
+          golangci-lint run
+          --new-from-patch="$RUNNER_TEMP/pr.patch"
+          --whole-files
+          --enable-only="$WHOLE_FILE_LINTERS"
+          --uniq-by-line=false
 
   gotest:
     needs:
