@@ -33,7 +33,7 @@ func TestGetSentinelElectedMaster(t *testing.T) {
 			name: "a quorum names the freshly promoted master",
 			sentinelInfo: map[string]map[string]string{
 				"10.0.1.10": sentinelMonitoringAddress("10.0.0.10:6379"),
-				"10.0.1.11": sentinelMonitoringAddress("10.0.0.10:6379"),
+				"10.0.1.11": sentinelMonitoringAddress(podHostname("default", "example-replication-0")),
 				"10.0.1.12": sentinelMonitoringAddress("10.0.0.12:6379"),
 			},
 			want: "example-replication-0",
@@ -112,7 +112,7 @@ func TestSentinelFailoverInProgress(t *testing.T) {
 
 			voters, err := StandaloneSentinelVoters(context.Background(), c.k8s, rs)
 			require.NoError(t, err)
-			obs, err := ObserveSentinels(context.Background(), c.redis, voters)
+			obs, err := ObserveSentinels(context.Background(), c.redis, voters, nil)
 
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, obs.FailoverInProgress)
@@ -175,6 +175,8 @@ func TestSentinelMasterHost(t *testing.T) {
 
 func TestElectedMasterWaitsForUnreachableLeader(t *testing.T) {
 	rs, rr, objects := newSentinelFixture("10.0.1.10", "10.0.1.11", "10.0.1.12")
+	_, candidates := newReplicationFixture("10.0.0.10")
+	objects = append(objects, candidates...)
 	client := &fakeRedisClient{
 		errByHost: map[string]error{"10.0.1.12": errors.New("dial timeout")},
 		sentinelMasterByHost: map[string]map[string]string{
@@ -201,4 +203,47 @@ func TestVerifyElectedMasterMatchesExpandedPodIPv6(t *testing.T) {
 	master, err := c.GetSentinelElectedMaster(context.Background(), rs, rr)
 	require.NoError(t, err)
 	require.Equal(t, "example-replication-0", master.Name)
+}
+
+func TestRetiredSentinelAddressRequiresCompleteRedisRoles(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		size         int32
+		ready        bool
+		secondMaster bool
+		probeErr     error
+	}{
+		{name: "missing pod", size: 3, ready: true},
+		{name: "unready pod", size: 2},
+		{name: "two masters", size: 2, ready: true, secondMaster: true},
+		{name: "role probe failed", size: 2, ready: true, probeErr: context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rs, _, sentinels := newSentinelFixture("10.0.1.10")
+			rr, redisPods := newReplicationFixture("10.0.0.11", "10.0.0.12")
+			rr.Spec.Size = &tc.size
+			if !tc.ready {
+				redisPods[2].(*corev1.Pod).Status.Conditions[0].Status = corev1.ConditionFalse
+			}
+			c := &checker{
+				k8s: k8sfake.NewSimpleClientset(append(sentinels, redisPods...)...),
+				redis: &fakeRedisClient{
+					sentinelMasterByHost: map[string]map[string]string{"10.0.1.10": sentinelMonitoringAddress("10.0.0.9")},
+					isMasterByHost:       map[string]bool{"10.0.0.11": true, "10.0.0.12": tc.secondMaster},
+					errByHost:            map[string]error{"10.0.0.12": tc.probeErr},
+				},
+			}
+			_, err := c.GetSentinelElectedMaster(context.Background(), rs, rr)
+			require.ErrorIs(t, err, ErrElectedMasterUnverified)
+		})
+	}
+}
+
+func TestStandaloneSentinelVotersTrimPassword(t *testing.T) {
+	rs, _, objects := newSentinelFixture("10.0.1.10")
+	rs.Spec.KubernetesConfig.ExistingPasswordSecret = &commonapi.ExistingPasswordSecret{Name: ptr.To("auth"), Key: ptr.To("pass")}
+	objects = append(objects, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "auth", Namespace: rs.Namespace}, Data: map[string][]byte{"pass": []byte("secret\n")}})
+	voters, err := StandaloneSentinelVoters(context.Background(), k8sfake.NewSimpleClientset(objects...), rs)
+	require.NoError(t, err)
+	require.Equal(t, "secret", voters.Password)
 }

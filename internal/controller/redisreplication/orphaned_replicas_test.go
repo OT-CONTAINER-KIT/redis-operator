@@ -52,11 +52,11 @@ func newRecoveryFixture(t *testing.T) *recoveryFixture {
 	replicas := []string{inst.Name + "-0", inst.Name + "-2"}
 	f := &recoveryFixture{inst: inst, sentinel: map[string]map[string]string{}, info: map[string]map[string]string{}}
 	labels := common.GetRedisLabels(inst.SentinelStatefulSet(), common.SetupTypeSentinel, "sentinel", inst.GetLabels())
-	pods := []runtime.Object{embeddedSentinelSTS(inst)}
+	pods := []runtime.Object{replicationSTS(inst), embeddedSentinelSTS(inst)}
 	for i := 0; i < 3; i++ {
 		name := fmt.Sprintf("%s-%d", inst.Name, i)
 		ip := fmt.Sprintf("10.0.0.%d", 10+i)
-		pods = append(pods, newRunningPodForTest(inst.Namespace, name, ip, nil, true))
+		pods = append(pods, newRunningPodForTest(inst.Namespace, name, ip, map[string]string{"app": inst.Name}, true))
 		f.info[ip] = map[string]string{"role": "slave", "master_host": oldIP, "master_link_status": "down"}
 		ip = fmt.Sprintf("10.0.1.%d", 10+i)
 		pods = append(pods, newRunningPodForTest(inst.Namespace, fmt.Sprintf("%s-%d", inst.SentinelStatefulSet(), i), ip, labels, true))
@@ -129,15 +129,16 @@ func TestReconcileWaitsForStableSentinels(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		retry  time.Duration
+		reads  int
 		change func(*recoveryFixture)
 	}{
-		{"leader is failing over", 5 * time.Second, func(f *recoveryFixture) {
+		{"leader is failing over", 5 * time.Second, 3, func(f *recoveryFixture) {
 			f.sentinel["10.0.1.12"]["flags"] = "master,failover_in_progress,force_failover"
 		}},
-		{"minority monitors the candidate", 30 * time.Second, func(f *recoveryFixture) { f.sentinel["10.0.1.11"]["ip"] = oldIP; f.sentinel["10.0.1.12"]["ip"] = oldIP }},
-		{"one sentinel dissents", 30 * time.Second, func(f *recoveryFixture) { f.sentinel["10.0.1.12"]["ip"] = oldIP }},
-		{"no majority yet", 5 * time.Second, func(f *recoveryFixture) { f.sentinel["10.0.1.11"] = nil; f.sentinel["10.0.1.12"] = nil }},
-		{"one sentinel cannot be checked", 5 * time.Second, func(f *recoveryFixture) {
+		{"minority monitors the candidate", 30 * time.Second, 6, func(f *recoveryFixture) { f.sentinel["10.0.1.11"]["ip"] = oldIP; f.sentinel["10.0.1.12"]["ip"] = oldIP }},
+		{"one sentinel dissents", 30 * time.Second, 6, func(f *recoveryFixture) { f.sentinel["10.0.1.12"]["ip"] = oldIP }},
+		{"monitored voters disagree", 5 * time.Second, 3, func(f *recoveryFixture) { f.sentinel["10.0.1.11"]["ip"] = oldIP; f.sentinel["10.0.1.12"] = nil }},
+		{"one sentinel cannot be checked", 5 * time.Second, 6, func(f *recoveryFixture) {
 			f.sentinelClient.(*fakeSentinelInfoClient).errByHost = map[string]error{"10.0.1.12": errors.New("sentinel unavailable")}
 		}},
 	} {
@@ -147,7 +148,7 @@ func TestReconcileWaitsForStableSentinels(t *testing.T) {
 			for round := 0; round < 2; round++ {
 				reads := len(f.sentinelClient.(*fakeSentinelInfoClient).connections)
 				require.Equal(t, tc.retry, f.reconcile(t))
-				require.Len(t, f.sentinelClient.(*fakeSentinelInfoClient).connections, reads+3)
+				require.Len(t, f.sentinelClient.(*fakeSentinelInfoClient).connections, reads+tc.reads)
 				require.Empty(t, f.configured)
 				require.Empty(t, f.writes)
 			}

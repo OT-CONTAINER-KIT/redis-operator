@@ -33,18 +33,26 @@ type checker struct {
 }
 
 func NewChecker(clientset kubernetes.Interface) Checker {
-	return &checker{
-		k8s:   clientset,
-		redis: redis.NewClient(),
-	}
+	return NewCheckerWithRedisClient(clientset, redis.NewClient())
+}
+
+// NewCheckerWithRedisClient uses the supplied client for Redis and Sentinel probes.
+func NewCheckerWithRedisClient(k8s kubernetes.Interface, client redis.Client) Checker {
+	return &checker{k8s: k8s, redis: client}
 }
 
 func (c *checker) GetPassword(ctx context.Context, ns string, secret *commonapi.ExistingPasswordSecret) (string, error) {
 	return GetPassword(ctx, c.k8s, ns, secret)
 }
 
-// GetPassword reads the password used by operator connections.
+// GetPassword reads the trimmed password used by standalone Redis and Sentinel clients.
 func GetPassword(ctx context.Context, k8s kubernetes.Interface, ns string, secret *commonapi.ExistingPasswordSecret) (string, error) {
+	password, err := GetRawPassword(ctx, k8s, ns, secret)
+	return strings.TrimSpace(password), err
+}
+
+// GetRawPassword preserves the bytes supplied to the container through a SecretKeyRef.
+func GetRawPassword(ctx context.Context, k8s kubernetes.Interface, ns string, secret *commonapi.ExistingPasswordSecret) (string, error) {
 	if secret == nil {
 		return "", nil
 	}
@@ -59,7 +67,7 @@ func GetPassword(ctx context.Context, k8s kubernetes.Interface, ns string, secre
 	if !ok {
 		return "", errors.New("secret key not found")
 	}
-	return strings.TrimSpace(string(password)), nil
+	return string(password), nil
 }
 
 func (c *checker) GetMasterFromReplication(ctx context.Context, rr *rr.RedisReplication) (corev1.Pod, error) {

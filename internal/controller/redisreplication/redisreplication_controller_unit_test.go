@@ -28,6 +28,15 @@ import (
 	clientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
+func (r *Reconciler) reconcileRedis(ctx context.Context, instance *rrvb2.RedisReplication, obs *redischecker.SentinelObservation) (ctrl.Result, error) {
+	round := replicationRound{observation: obs}
+	result, err := r.reconcileRedisLinks(ctx, instance, &round)
+	if err != nil || result.Requeue {
+		return result, err
+	}
+	return result, r.configureReplicationSentinel(ctx, instance, round.masterToMonitor, round.observation)
+}
+
 func TestReconcileRedisSkipsReplicationChangesWhenTopologyIsIncomplete(t *testing.T) {
 	createCalled := false
 	r := &Reconciler{
@@ -1125,7 +1134,7 @@ func TestQuerySentinelMonitoredMaster(t *testing.T) {
 				pod1IP = "10.0.0.11"
 			}
 			objects := []runtime.Object{
-				embeddedSentinelSTS(instance),
+				replicationSTS(instance), embeddedSentinelSTS(instance),
 				newRunningPodForTest(instance.Namespace, pod0, "10.0.0.10", nil, true),
 				newRunningPodForTest(instance.Namespace, pod1, pod1IP, nil, true),
 			}

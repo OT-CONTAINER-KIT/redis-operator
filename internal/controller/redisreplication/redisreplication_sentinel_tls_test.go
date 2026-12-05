@@ -93,7 +93,7 @@ func TestQuerySentinelFailoverInProgressReachesTheEmbeddedSentinelOverTLS(t *tes
 	ca := newTestCA(t)
 	instance := newSentinelReplicationInstanceForTest()
 	instance.Spec.TLS = &commonapi.TLSConfig{Secret: corev1.SecretVolumeSource{SecretName: "redis-tls-cert"}}
-	objects := []runtime.Object{embeddedSentinelSTS(instance), ca.secret(t, "redis-tls-cert", instance.Namespace, 1)}
+	objects := []runtime.Object{replicationSTS(instance), embeddedSentinelSTS(instance), ca.secret(t, "redis-tls-cert", instance.Namespace, 1)}
 	sentinelLabels := common.GetRedisLabels(instance.SentinelStatefulSet(), common.SetupTypeSentinel, "sentinel", instance.GetLabels())
 	for i, ip := range []string{"10.0.1.10", "10.0.1.11", "10.0.1.12"} {
 		objects = append(objects, newRunningPodForTest(instance.Namespace, fmt.Sprintf("%s-%d", instance.SentinelStatefulSet(), i), ip, sentinelLabels, true))

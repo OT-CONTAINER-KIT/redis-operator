@@ -99,13 +99,19 @@ func newStandaloneSentinelForTest(name, replication string) *rsvb2.RedisSentinel
 	}
 }
 
-// standaloneSentinelObjects returns the two replication pods and the three
-// sentinel pods of rs, selected by the labels of the sentinel StatefulSet.
+func replicationSTS(instance *rrvb2.RedisReplication) *appsv1.StatefulSet {
+	return &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: instance.RedisStatefulSet(), Namespace: instance.Namespace},
+		Spec:       appsv1.StatefulSetSpec{Replicas: instance.Spec.Size, Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": instance.Name}}},
+	}
+}
+
 func standaloneSentinelObjects(rs *rsvb2.RedisSentinel) []runtime.Object {
 	selector := map[string]string{"app": rs.GetStatefulSetName(), "role": "sentinel"}
 	objects := []runtime.Object{
-		newRunningPodForTest("default", "example-replication-0", "10.0.0.10", nil, true),
-		newRunningPodForTest("default", "example-replication-2", "10.0.0.12", nil, true),
+		replicationSTS(newReplicationInstanceForTest()),
+		newRunningPodForTest("default", "example-replication-0", "10.0.0.10", map[string]string{"app": "example-replication"}, true),
+		newRunningPodForTest("default", "example-replication-2", "10.0.0.12", map[string]string{"app": "example-replication"}, true),
 		&appsv1.StatefulSet{
 			ObjectMeta: metav1.ObjectMeta{Name: rs.GetStatefulSetName(), Namespace: "default"},
 			Spec:       appsv1.StatefulSetSpec{Selector: &metav1.LabelSelector{MatchLabels: selector}},
@@ -133,7 +139,7 @@ func TestQuerySentinelMonitoredMasterAsksTheLinkedStandaloneSentinel(t *testing.
 	rs := newStandaloneSentinelForTest("redis-sentinel", "example-replication")
 	redisClient := &fakeSentinelInfoClient{infoByHost: map[string]map[string]string{
 		"10.0.1.10": standaloneSentinelInfo("default-master", "10.0.0.10:6379"),
-		"10.0.1.11": standaloneSentinelInfo("default-master", "10.0.0.10:6379"),
+		"10.0.1.11": standaloneSentinelInfo("default-master", replicationPodHostname(newReplicationInstanceForTest(), pod0)),
 		"10.0.1.12": standaloneSentinelInfo("default-master", "10.0.0.12:6379"),
 	}}
 	r := &Reconciler{
@@ -367,7 +373,7 @@ func TestStandaloneSentinelBootstrapBeforeMonitoring(t *testing.T) {
 			rs := newStandaloneSentinelForTest("sentinel", inst.Name)
 			objects := standaloneSentinelObjects(rs)
 			if !started {
-				objects = objects[:3]
+				objects = objects[:4]
 			}
 			var target string
 			r := failoverInProgressReconciler(&target)
@@ -376,7 +382,7 @@ func TestStandaloneSentinelBootstrapBeforeMonitoring(t *testing.T) {
 			r.K8sClient = fake.NewSimpleClientset(objects...)
 			r.RedisReplicationTopology = topologyOf([]string{pod0, pod2}, nil, nil)
 			r.RedisReplicationRealMaster = func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string { return "" }
-			inst.Status.MasterNode = pod0
+			inst.Status.MasterNode = ""
 			obs, err := r.observeSentinels(context.Background(), inst)
 			require.NoError(t, err)
 			result, err := r.reconcileRedis(context.Background(), inst, obs)
@@ -430,12 +436,11 @@ func TestReconcileReplicationUpdatesHealthyMasterDuringSentinelRestart(t *testin
 
 func (f *recoveryFixture) useReadyRedisStatefulSet(t *testing.T) {
 	t.Helper()
-	sts := &appsv1.StatefulSet{
-		ObjectMeta: metav1.ObjectMeta{Name: f.inst.RedisStatefulSet(), Namespace: f.inst.Namespace},
-		Spec:       appsv1.StatefulSetSpec{Replicas: ptr.To(int32(3))},
-		Status:     appsv1.StatefulSetStatus{ReadyReplicas: 3, UpdatedReplicas: 3},
-	}
-	_, err := f.K8sClient.AppsV1().StatefulSets(sts.Namespace).Create(context.Background(), sts, metav1.CreateOptions{})
+	stsClient := f.K8sClient.AppsV1().StatefulSets(f.inst.Namespace)
+	sts, err := stsClient.Get(context.Background(), f.inst.RedisStatefulSet(), metav1.GetOptions{})
+	require.NoError(t, err)
+	sts.Status = appsv1.StatefulSetStatus{ReadyReplicas: 3, UpdatedReplicas: 3}
+	_, err = stsClient.UpdateStatus(context.Background(), sts, metav1.UpdateOptions{})
 	require.NoError(t, err)
 	f.StatefulSet = k8sutils.NewStatefulSetService(f.K8sClient)
 }
@@ -448,4 +453,119 @@ func TestReconcileRedisReconfiguresStaleSentinelToSoleMaster(t *testing.T) {
 	assert.Zero(t, result)
 	assert.Equal(t, []string{pod1}, f.configured)
 	assert.Empty(t, f.writes)
+}
+
+func TestReconcileReplicationWaitsWhenRecordedMasterHasNoReadableElection(t *testing.T) {
+	inst := newReplicationInstanceForTest()
+	inst.Spec.Size = ptr.To(int32(2))
+	inst.Status.MasterNode = pod0
+	rs := newStandaloneSentinelForTest("sentinel", inst.Name)
+	var target string
+	r := failoverInProgressReconciler(&target)
+	r.Client = ctrlClientWith(t, rs)
+	r.K8sClient = fake.NewSimpleClientset(standaloneSentinelObjects(rs)...)
+	r.sentinelClient = &fakeSentinelInfoClient{errByHost: map[string]error{
+		"10.0.1.10": context.DeadlineExceeded, "10.0.1.11": context.DeadlineExceeded, "10.0.1.12": context.DeadlineExceeded,
+	}}
+	r.RedisReplicationTopology = topologyOf([]string{pod0, pod2}, nil, nil)
+	r.RedisReplicationRealMaster = func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string { return "" }
+	result, err := r.reconcileReplication(context.Background(), inst)
+	require.NoError(t, err)
+	require.Equal(t, 5*time.Second, result.RequeueAfter)
+	require.Empty(t, target)
+}
+
+func TestReconcilePartiallyInitializedSentinels(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		masters, replicas []string
+		host              string
+		initializes       bool
+	}{
+		{"sole matching master", []string{pod1}, []string{pod0, pod2}, masterIP, true},
+		{"two masters", []string{pod0, pod1}, []string{pod2}, masterIP, false},
+		{"another monitored host", []string{pod1}, []string{pod0, pod2}, oldIP, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRecoveryFixture(t)
+			f.sentinel["10.0.1.10"]["ip"] = tc.host
+			f.sentinel["10.0.1.11"], f.sentinel["10.0.1.12"] = nil, nil
+			f.RedisReplicationTopology = topologyOf(tc.masters, tc.replicas, nil)
+			if tc.initializes {
+				require.Equal(t, 30*time.Second, f.reconcile(t))
+				require.Equal(t, []string{pod1}, f.configured)
+				require.Equal(t, pod1, f.Healer.(*fakeHealer).master)
+			} else {
+				require.Equal(t, 5*time.Second, f.reconcile(t))
+				require.Empty(t, f.configured)
+			}
+			require.Empty(t, f.writes)
+		})
+	}
+}
+
+func TestReconcileReplicationRechecksElectionAfterRedisRoles(t *testing.T) {
+	ctx := context.Background()
+	f := newRecoveryFixture(t)
+	for _, fields := range f.sentinel {
+		fields["ip"] = "10.0.0.10"
+	}
+	f.RedisReplicationTopology = func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication) (k8sutils.RedisReplicationTopology, error) {
+		for _, fields := range f.sentinel {
+			fields["ip"], fields["config-epoch"] = masterIP, "2"
+		}
+		return k8sutils.RedisReplicationTopology{Masters: []string{pod0, pod1}, Slaves: []string{pod2}}, nil
+	}
+	require.NoError(t, f.Get(ctx, client.ObjectKeyFromObject(f.inst), f.inst))
+	result, err := f.reconcileReplication(ctx, f.inst)
+	require.NoError(t, err)
+	require.Zero(t, result)
+	require.Len(t, f.writes, 1)
+	require.Equal(t, []string{pod1}, f.configured)
+	require.Equal(t, pod1, f.Healer.(*fakeHealer).master)
+}
+
+func TestReconcileReplicationUpdatesStatusWhenSentinelSettingsFail(t *testing.T) {
+	ctx := context.Background()
+	f := newRecoveryFixture(t)
+	require.NoError(t, f.Get(ctx, client.ObjectKeyFromObject(f.inst), f.inst))
+	require.NoError(t, f.UpdateRedisReplicationMaster(ctx, f.inst, pod0, false))
+	require.NoError(t, f.Get(ctx, client.ObjectKeyFromObject(f.inst), f.inst))
+	configErr := errors.New("SENTINEL SET failed")
+	f.RedisReplicationRealMaster = func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string { return pod1 }
+	f.ConfigureSentinel = func(_ context.Context, _ *rrvb2.RedisReplication, target string) error {
+		require.Equal(t, pod1, target)
+		return configErr
+	}
+	_, err := f.reconcileReplication(ctx, f.inst)
+	require.ErrorIs(t, err, configErr)
+	var updated rrvb2.RedisReplication
+	require.NoError(t, f.Get(ctx, client.ObjectKeyFromObject(f.inst), &updated))
+	require.Equal(t, pod1, updated.Status.MasterNode)
+	require.Equal(t, pod1, f.Healer.(*fakeHealer).master)
+}
+
+func TestDisconnectedReplicasWaitIfSentinelSwitchesDuringRoleSweep(t *testing.T) {
+	inst := newReplicationInstanceForTest()
+	rs := newStandaloneSentinelForTest("sentinel", inst.Name)
+	var target string
+	r := failoverInProgressReconciler(&target)
+	r.Client = ctrlClientWith(t, rs)
+	r.K8sClient = fake.NewSimpleClientset(standaloneSentinelObjects(rs)...)
+	reports := map[string]map[string]string{}
+	for _, ip := range []string{"10.0.1.10", "10.0.1.11", "10.0.1.12"} {
+		reports[ip] = standaloneSentinelInfo("default-master", "10.0.0.10")
+	}
+	r.sentinelClient = &fakeSentinelInfoClient{infoByHost: reports}
+	r.RedisReplicationRealMaster = func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string { return "" }
+	r.RedisReplicationTopology = func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication) (k8sutils.RedisReplicationTopology, error) {
+		for _, fields := range reports {
+			fields["ip"], fields["config-epoch"] = "10.0.0.12", "2"
+		}
+		return k8sutils.RedisReplicationTopology{Masters: []string{pod0}, Slaves: []string{pod2}}, nil
+	}
+	result, err := r.reconcileReplication(context.Background(), inst)
+	require.NoError(t, err)
+	require.Equal(t, 5*time.Second, result.RequeueAfter)
+	require.Empty(t, target)
 }

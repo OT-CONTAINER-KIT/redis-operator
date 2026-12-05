@@ -342,7 +342,7 @@ func TestConfigureSentinelPodUsesSentinelRedisSecret(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, redisClient.connections, 1)
 	assert.Equal(t, "10.0.0.10", redisClient.connections[0].Host)
-	assert.Equal(t, "secret", redisClient.connections[0].Password)
+	assert.Equal(t, "secret\n", redisClient.connections[0].Password)
 }
 
 func TestConfigureSentinelKeepsSentinelAndMasterPasswordsApart(t *testing.T) {
@@ -597,7 +597,7 @@ func TestQuerySentinelMonitoredMasterTLS(t *testing.T) {
 			instance := newSentinelReplicationInstanceForTest()
 			instance.Spec.TLS = tt.tls
 			const candidate = "example-replication-0"
-			objects := []runtime.Object{embeddedSentinelSTS(instance), newRunningPodForTest(instance.Namespace, candidate, "10.0.0.10", nil, true)}
+			objects := []runtime.Object{replicationSTS(instance), embeddedSentinelSTS(instance), newRunningPodForTest(instance.Namespace, candidate, "10.0.0.10", nil, true)}
 			sentinelLabels := common.GetRedisLabels(instance.SentinelStatefulSet(), common.SetupTypeSentinel, "sentinel", instance.GetLabels())
 			for i, ip := range []string{"10.0.1.10", "10.0.1.11", "10.0.1.12"} {
 				objects = append(objects, newRunningPodForTest(instance.Namespace, fmt.Sprintf("%s-%d", instance.SentinelStatefulSet(), i), ip, sentinelLabels, true))

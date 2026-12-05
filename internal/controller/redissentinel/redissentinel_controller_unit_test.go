@@ -11,14 +11,18 @@ import (
 	rcvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/rediscluster/v1beta2"
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
 	rsvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redissentinel/v1beta2"
+	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common"
 	redischecker "github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/redis"
+	"github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	clientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
@@ -210,4 +214,92 @@ func TestReconcileSentinelDefersWhenElectedMasterProbeTimesOut(t *testing.T) {
 	assert.Zero(t, checker.fallbackCalls)
 	assert.Empty(t, healer.monitoredMasters)
 	assert.Zero(t, healer.resets)
+}
+
+type electionClient struct {
+	reports        map[string]string
+	redisIP        string
+	fallbackProbes int
+}
+
+func (c *electionClient) Connect(conn *redis.ConnectionInfo) redis.Service {
+	return &electionService{client: c, host: conn.Host}
+}
+
+type electionService struct {
+	redis.Service
+	client *electionClient
+	host   string
+}
+
+func (s *electionService) SentinelMaster(context.Context, string) (map[string]string, error) {
+	if master := s.client.reports[s.host]; master != "" {
+		return map[string]string{"ip": master, "config-epoch": "1", "flags": "master", "port": "6379"}, nil
+	}
+	return nil, nil
+}
+
+func (s *electionService) IsMaster(context.Context) (bool, error) {
+	return s.host == s.client.redisIP, nil
+}
+
+func (s *electionService) GetAttachedReplicaCount(context.Context) (int, error) {
+	s.client.fallbackProbes++
+	return 0, nil
+}
+
+func TestReconcileSentinelRepairsMonitoring(t *testing.T) {
+	const redisIP = "10.0.0.11"
+	for _, tc := range []struct {
+		name           string
+		reports        map[string]string
+		fallbackProbes int
+		retry          time.Duration
+	}{
+		{"one initialized voter", map[string]string{"10.0.1.10": redisIP}, 0, 0},
+		{"retired master IP", map[string]string{"10.0.1.10": "10.0.0.9", "10.0.1.11": "10.0.0.9", "10.0.1.12": "10.0.0.9"}, 1, 0},
+		{"unverified minority", map[string]string{"10.0.1.10": "10.0.0.9"}, 0, 5 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			healer := &fakeHealer{}
+			r, rs := failoverInProgressSentinelReconciler(t, nil, healer)
+			c := &electionClient{reports: tc.reports, redisIP: redisIP}
+			installElectionPods(t, r, rs, c)
+			result, err := r.reconcileSentinel(context.Background(), rs)
+			require.NoError(t, err)
+			require.Equal(t, tc.retry, result.RequeueAfter)
+			require.Equal(t, tc.fallbackProbes, c.fallbackProbes)
+			if tc.retry == 0 {
+				require.Equal(t, []string{redisIP}, healer.monitoredMasters)
+			} else {
+				require.Empty(t, healer.monitoredMasters)
+			}
+		})
+	}
+}
+
+func installElectionPods(t *testing.T, r *RedisSentinelReconciler, rs *rsvb2.RedisSentinel, c *electionClient) {
+	t.Helper()
+	ctx := context.Background()
+	rr := &rrvb2.RedisReplication{ObjectMeta: metav1.ObjectMeta{Name: rs.Spec.RedisSentinelConfig.RedisReplicationName, Namespace: rs.Namespace}}
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(rr), rr))
+	rr.Spec.Size = ptr.To(int32(1))
+	require.NoError(t, r.Update(ctx, rr))
+	redisLabels := map[string]string{"app": rr.Name}
+	pod := podWithIP(rr.Name+"-0", c.redisIP)
+	pod.Labels = redisLabels
+	pod.Status.Phase = corev1.PodRunning
+	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+	objects := []runtime.Object{pod.DeepCopy(), &appsv1.StatefulSet{
+		ObjectMeta: rr.ObjectMeta,
+		Spec:       appsv1.StatefulSetSpec{Replicas: rr.Spec.Size, Selector: &metav1.LabelSelector{MatchLabels: redisLabels}},
+	}}
+	pod.Labels = common.GetRedisLabels(rs.GetStatefulSetName(), common.SetupTypeSentinel, "sentinel", nil)
+	for i, ip := range []string{"10.0.1.10", "10.0.1.11", "10.0.1.12"} {
+		pod.Name = fmt.Sprintf("%s-%d", rs.GetStatefulSetName(), i)
+		pod.Status.PodIP = ip
+		objects = append(objects, pod.DeepCopy())
+	}
+	r.K8sClient = fake.NewSimpleClientset(objects...)
+	r.Checker = redischecker.NewCheckerWithRedisClient(r.K8sClient, c)
 }

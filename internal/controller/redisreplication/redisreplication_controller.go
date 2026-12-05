@@ -85,16 +85,27 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	return intctrlutil.RequeueAfter(ctx, time.Second*30, "")
 }
 
+type replicationRound struct {
+	observation     *redishealer.SentinelObservation
+	recheck         func() (*redishealer.SentinelObservation, error)
+	masterToMonitor string
+}
+
 func (r *Reconciler) reconcileReplication(ctx context.Context, instance *rrvb2.RedisReplication) (ctrl.Result, error) {
 	obs, err := r.observeSentinels(ctx, instance)
 	if err != nil {
 		return intctrlutil.RequeueE(ctx, err, "could not observe linked Sentinel")
 	}
-	result, err := r.reconcileRedis(ctx, instance, obs)
+	round := replicationRound{observation: obs, recheck: func() (*redishealer.SentinelObservation, error) {
+		return r.observeSentinels(ctx, instance)
+	}}
+	result, err := r.reconcileRedisLinks(ctx, instance, &round)
 	if err != nil || result.Requeue {
 		return result, err
 	}
-	return r.reconcileStatus(ctx, instance, obs)
+	configErr := r.configureReplicationSentinel(ctx, instance, round.masterToMonitor, round.observation)
+	result, statusErr := r.reconcileStatus(ctx, instance, round.observation)
+	return result, errors.Join(configErr, statusErr)
 }
 
 // UpdateRedisReplicationMaster records masterNode as the master of the
@@ -233,7 +244,7 @@ const (
 
 // replicationLinkRetry returns when to retry after createRedisReplicationLink failed with err.
 func replicationLinkRetry(err error) time.Duration {
-	if errors.Is(err, redishealer.ErrSentinelUnconverged) {
+	if errors.Is(err, redishealer.ErrSentinelUnconverged) || errors.Is(err, redishealer.ErrElectedMasterUnverified) {
 		return 5 * time.Second
 	}
 	var empty *emptyMasterError
@@ -254,6 +265,9 @@ func (r *Reconciler) createRedisReplicationLink(ctx context.Context, instance *r
 }
 
 func (r *Reconciler) configureReplicationSentinel(ctx context.Context, instance *rrvb2.RedisReplication, masterPodName string, obs *redishealer.SentinelObservation) error {
+	if masterPodName == "" {
+		return nil
+	}
 	if r.ConfigureSentinel != nil {
 		return r.ConfigureSentinel(ctx, instance, masterPodName)
 	}
@@ -268,19 +282,36 @@ func (r *Reconciler) observedRedisReplicationMaster(ctx context.Context, instanc
 	if obs.Pending() {
 		return "", redishealer.ErrSentinelUnconverged
 	}
+	if host := obs.InitializingHost(); host != "" {
+		return r.verifyInitializingMaster(ctx, instance, topology, host)
+	}
 	switch len(topology.Masters) {
 	case 0:
 		return "", nil
 	case 1:
 		return r.observedSingleMaster(ctx, instance, topology, obs)
 	}
-	if obs != nil && obs.Incomplete && (obs.Monitored > 0 || len(topology.Slaves) > 0) {
+	if obs != nil && obs.Incomplete && !initialStandaloneBootstrap(instance, topology, obs) {
 		return "", redishealer.ErrSentinelUnconverged
 	}
 	if obs != nil && obs.ElectedHost != "" {
 		return r.electedCandidate(ctx, instance, topology.Masters, obs.ElectedHost)
 	}
 	return r.redisReplicationRealMaster(ctx, instance, topology.Masters), nil
+}
+
+func initialStandaloneBootstrap(instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, obs *redishealer.SentinelObservation) bool {
+	return !instance.EnableSentinel() && instance.Status.MasterNode == "" && len(topology.Slaves) == 0 && obs.Monitored == 0
+}
+
+func (r *Reconciler) verifyInitializingMaster(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, host string) (string, error) {
+	if len(topology.Masters) != 1 {
+		return "", redishealer.ErrSentinelUnconverged
+	}
+	if !topology.Complete() && r.redisReplicationRealMaster(ctx, instance, topology.Masters) != topology.Masters[0] {
+		return "", redishealer.ErrSentinelUnconverged
+	}
+	return r.electedCandidate(ctx, instance, topology.Masters, host)
 }
 
 func (r *Reconciler) observedSingleMaster(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, obs *redishealer.SentinelObservation) (string, error) {
@@ -357,9 +388,6 @@ func (r *Reconciler) reconcileResources(ctx context.Context, instance *rrvb2.Red
 }
 
 func (r *Reconciler) configureSentinel(ctx context.Context, inst *rrvb2.RedisReplication, masterPodName string, unreachable []string) error {
-	if masterPodName == "" {
-		return nil
-	}
 	masterPod, err := r.K8sClient.CoreV1().Pods(inst.Namespace).Get(ctx, masterPodName, metav1.GetOptions{})
 	if err != nil {
 		return fmt.Errorf("get master pod: %w", err)
@@ -502,7 +530,8 @@ func (r *Reconciler) sentinelResetIfNeed(ctx context.Context, inst *rrvb2.RedisR
 	return nil
 }
 
-func (r *Reconciler) reconcileRedis(ctx context.Context, instance *rrvb2.RedisReplication, obs *redishealer.SentinelObservation) (ctrl.Result, error) {
+func (r *Reconciler) reconcileRedisLinks(ctx context.Context, instance *rrvb2.RedisReplication, round *replicationRound) (ctrl.Result, error) {
+	obs := round.observation
 	if obs.Pending() {
 		return intctrlutil.RequeueAfter(ctx, 5*time.Second, "waiting for sentinel failover or consensus")
 	}
@@ -519,7 +548,7 @@ func (r *Reconciler) reconcileRedis(ctx context.Context, instance *rrvb2.RedisRe
 	if err != nil {
 		return intctrlutil.RequeueE(ctx, err, "")
 	}
-	return r.reconcileReplicationTopology(ctx, instance, topology, obs)
+	return r.reconcileReplicationTopology(ctx, instance, topology, round)
 }
 
 func (r *Reconciler) unreadyStatefulSet(ctx context.Context, instance *rrvb2.RedisReplication, obs *redishealer.SentinelObservation) string {
@@ -536,37 +565,65 @@ func (r *Reconciler) unreadyStatefulSet(ctx context.Context, instance *rrvb2.Red
 	return ""
 }
 
-func (r *Reconciler) reconcileReplicationTopology(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, obs *redishealer.SentinelObservation) (ctrl.Result, error) {
+func (r *Reconciler) reconcileReplicationTopology(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, round *replicationRound) (ctrl.Result, error) {
+	repair := r.needsLinkRepair(ctx, instance, topology)
+	if repair {
+		if err := round.recheckElection(); err != nil {
+			return retryMasterObservation(ctx, err)
+		}
+	}
+	obs := round.observation
 	master, err := r.observedRedisReplicationMaster(ctx, instance, topology, obs)
 	if err != nil {
 		return retryMasterObservation(ctx, err)
 	}
-	master, configureSentinel, err := r.reconcileLinks(ctx, instance, topology, master, obs)
-	if err != nil {
-		log.FromContext(ctx).Error(err, "Failed to configure Redis replication", "master", master)
-		return intctrlutil.RequeueAfter(ctx, replicationLinkRetry(err), "")
-	}
-	recordReplicationSize(instance, topology.Observed())
-	if configureSentinel {
-		if err := r.configureReplicationSentinel(ctx, instance, master, obs); err != nil {
-			return intctrlutil.RequeueE(ctx, err, "failed to configure sentinel")
+	configure := instance.EnableSentinel()
+	if repair && obs.InitializingHost() == "" {
+		master, configure, err = r.repairReplicationLinks(ctx, instance, topology, master, obs)
+		if err != nil {
+			log.FromContext(ctx).Error(err, "Failed to configure Redis replication", "master", master)
+			return intctrlutil.RequeueAfter(ctx, replicationLinkRetry(err), "")
 		}
 	}
+	if configure {
+		round.masterToMonitor = master
+	}
+	recordReplicationSize(instance, topology.Observed())
 	return intctrlutil.Reconciled()
 }
 
-func (r *Reconciler) reconcileLinks(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, master string, obs *redishealer.SentinelObservation) (string, bool, error) {
-	var err error
-	configureSentinel := instance.EnableSentinel() && (topology.Complete() || master != "")
-	if topology.Complete() {
-		switch {
-		case len(topology.Masters) > 1:
-			master, err = r.reconcileMultipleMasters(ctx, instance, topology, master)
-		case len(topology.Masters) == 1 && len(topology.Slaves) > 0:
-			configureSentinel, err = r.reconcileDisconnectedReplicas(ctx, instance, topology, master, obs)
-		}
+func (round *replicationRound) recheckElection() error {
+	if round.observation == nil || round.recheck == nil {
+		return nil
 	}
-	return master, configureSentinel, err
+	fresh, err := round.recheck()
+	if err != nil {
+		return fmt.Errorf("recheck linked Sentinel: %w", err)
+	}
+	if fresh == nil {
+		return redishealer.ErrSentinelUnconverged
+	}
+	round.observation = fresh
+	return nil
+}
+
+func (r *Reconciler) needsLinkRepair(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology) bool {
+	if !topology.Complete() {
+		return false
+	}
+	if len(topology.Masters) > 1 {
+		return true
+	}
+	return len(topology.Masters) == 1 && len(topology.Slaves) > 0 && r.redisReplicationRealMaster(ctx, instance, topology.Masters) == ""
+}
+
+func (r *Reconciler) repairReplicationLinks(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, master string, obs *redishealer.SentinelObservation) (string, bool, error) {
+	if len(topology.Masters) > 1 {
+		master, err := r.reconcileMultipleMasters(ctx, instance, topology, master)
+		return master, instance.EnableSentinel(), err
+	}
+	configure, err := r.reconcileDisconnectedReplicas(ctx, instance, topology, master, obs)
+	return master, configure, err
 }
 
 func retryMasterObservation(ctx context.Context, err error) (ctrl.Result, error) {
@@ -600,14 +657,16 @@ func (r *Reconciler) bootstrapReplicationMaster(ctx context.Context, instance *r
 }
 
 func (r *Reconciler) reconcileDisconnectedReplicas(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, master string, obs *redishealer.SentinelObservation) (bool, error) {
-	if r.redisReplicationRealMaster(ctx, instance, topology.Masters) != "" {
-		return instance.EnableSentinel(), nil
-	}
 	if obs != nil && obs.Incomplete {
 		return false, redishealer.ErrSentinelUnconverged
 	}
 	if instance.EnableSentinel() {
 		return r.recoverOrphanedReplicas(ctx, instance, topology, master, obs)
+	}
+	if obs != nil && obs.ElectedHost != "" {
+		if _, err := r.electedCandidate(ctx, instance, topology.Masters, obs.ElectedHost); err != nil {
+			return false, err
+		}
 	}
 	return false, r.createRedisReplicationLink(ctx, instance, append(topology.Masters, topology.Slaves...), master)
 }

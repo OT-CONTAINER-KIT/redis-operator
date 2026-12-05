@@ -257,7 +257,11 @@ func (r *Reconciler) observeSentinels(ctx context.Context, inst *rrvb2.RedisRepl
 	if err != nil || voters == nil {
 		return nil, err
 	}
-	obs, err := redishealer.ObserveSentinels(ctx, r.sentinelRedisClient(), voters)
+	pods, err := redishealer.PodsOfStatefulSet(ctx, r.K8sClient, inst.Namespace, inst.RedisStatefulSet())
+	if err != nil {
+		return nil, err
+	}
+	obs, err := redishealer.ObserveSentinels(ctx, r.sentinelRedisClient(), voters, pods)
 	return &obs, err
 }
 
@@ -334,7 +338,7 @@ func (r *Reconciler) electedCandidate(ctx context.Context, inst *rrvb2.RedisRepl
 }
 
 func (r *Reconciler) sentinelPassword(ctx context.Context, inst *rrvb2.RedisReplication) (string, error) {
-	return redishealer.GetPassword(ctx, r.K8sClient, inst.Namespace, inst.Spec.Sentinel.ExistingPasswordSecret)
+	return redishealer.GetRawPassword(ctx, r.K8sClient, inst.Namespace, inst.Spec.Sentinel.ExistingPasswordSecret)
 }
 
 // sentinelTLSConfig returns the client TLS config for operator connections to
