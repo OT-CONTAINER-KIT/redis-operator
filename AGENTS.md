@@ -1,5 +1,11 @@
 # Development guidelines
 
+## Code style
+
+- Make code self-explanatory through clear names and straightforward control
+  flow. Use comments only to explain intent or constraints that are hard to
+  infer from the code itself.
+
 ## Code placement
 
 - Put Redis and Sentinel commands, response parsing, and protocol error handling
