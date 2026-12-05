@@ -34,6 +34,9 @@ jobs:
         run: |
           ./tests/helm/rbac-scope-test.sh
 
+      - name: Check PDB rendering
+        run: ./tests/helm/pdb-test.sh
+
       - name: Install and test Redis Related Helm charts
         run: |
           kubectl cluster-info --context kind-kind
