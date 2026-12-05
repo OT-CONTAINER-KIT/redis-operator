@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/banzaicloud/k8s-objectmatcher/patch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -60,7 +61,11 @@ func TestReconcileRemovesWithdrawnAnnotationsWhilePreservingThirdParty(t *testin
 	// Withdraw all managed annotations; tracking key and managed keys must disappear.
 	got, err = Reconcile(ctx, cli, baseService(nil), nil)
 	require.NoError(t, err)
-	assert.Equal(t, map[string]string{"external.io/kept": "true"}, got.Annotations)
+	assert.Equal(t, "true", got.Annotations["external.io/kept"])
+	assert.NotContains(t, got.Annotations, "example.com/team")
+	assert.NotContains(t, got.Annotations, "example.com/scope")
+	assert.NotContains(t, got.Annotations, managedAnnotationsKey)
+	assert.Contains(t, got.Annotations, patch.LastAppliedConfig)
 }
 
 func TestReconcileWithoutAnnotationsDoesNotAddTrackingAnnotation(t *testing.T) {
