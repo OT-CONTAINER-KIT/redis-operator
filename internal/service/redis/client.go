@@ -125,50 +125,52 @@ func (c *service) GetInfoSentinel(ctx context.Context) (*InfoSentinelResult, err
 	if err != nil {
 		return nil, err
 	}
+	return parseInfoSentinel(result), nil
+}
 
+func parseInfoSentinel(result string) *InfoSentinelResult {
 	info := &InfoSentinelResult{}
-
-	// Parse sentinel section
 	// Expected format: master0:name=myMaster,status=ok,address=10.233.93.209:6379,slaves=2,sentinels=1
 	for _, line := range strings.Split(result, "\r\n") {
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if strings.HasPrefix(line, "master") && strings.Contains(line, ":") {
-			parts := strings.SplitN(line, ":", 2)
-			if len(parts) != 2 {
-				continue
-			}
-
-			masterData := make(map[string]string)
-			for _, pair := range strings.Split(parts[1], ",") {
-				kv := strings.SplitN(pair, "=", 2)
-				if len(kv) == 2 {
-					masterData[kv[0]] = kv[1]
-				}
-			}
-
-			master := SentinelMasterInfo{
-				Name:    masterData["name"],
-				Status:  masterData["status"],
-				Address: masterData["address"],
-			}
-			if slavesStr, ok := masterData["slaves"]; ok {
-				if slaves, err := strconv.Atoi(slavesStr); err == nil {
-					master.Slaves = slaves
-				}
-			}
-			if sentinelsStr, ok := masterData["sentinels"]; ok {
-				if sentinels, err := strconv.Atoi(sentinelsStr); err == nil {
-					master.Sentinels = sentinels
-				}
-			}
-
+		if master, ok := parseSentinelMasterLine(line); ok {
 			info.Masters = append(info.Masters, master)
 		}
 	}
+	return info
+}
 
-	return info, nil
+func parseSentinelMasterLine(line string) (SentinelMasterInfo, bool) {
+	if !strings.HasPrefix(line, "master") {
+		return SentinelMasterInfo{}, false
+	}
+	_, rest, ok := strings.Cut(line, ":")
+	if !ok {
+		return SentinelMasterInfo{}, false
+	}
+
+	masterData := parseCommaFields(rest)
+	master := SentinelMasterInfo{
+		Name:    masterData["name"],
+		Status:  masterData["status"],
+		Address: masterData["address"],
+	}
+	if slaves, err := strconv.Atoi(masterData["slaves"]); err == nil {
+		master.Slaves = slaves
+	}
+	if sentinels, err := strconv.Atoi(masterData["sentinels"]); err == nil {
+		master.Sentinels = sentinels
+	}
+	return master, true
+}
+
+func parseCommaFields(raw string) map[string]string {
+	fields := make(map[string]string)
+	for _, pair := range strings.Split(raw, ",") {
+		if k, v, ok := strings.Cut(pair, "="); ok {
+			fields[k] = v
+		}
+	}
+	return fields
 }
 
 func (c *service) SentinelSet(ctx context.Context, masterGroupName, key, value string) error {
@@ -226,49 +228,30 @@ func sentinelMonitor(ctx context.Context, client *rediscli.Client, master *Conne
 		return fmt.Errorf("read the master sentinel monitors: %w", err)
 	}
 	if monitored != nil {
-		if monitored["ip"] == master.Host && monitored["port"] == master.Port {
-			return nil
-		}
-		if err := client.Do(ctx, "SENTINEL", "REMOVE", masterGroupName).Err(); err != nil {
+		done, err := removeMismatchedMonitor(ctx, client, monitored, master, masterGroupName)
+		if err != nil || done {
 			return err
 		}
 	}
 	if err := client.Do(ctx, "SENTINEL", "MONITOR", masterGroupName, master.Host, master.Port, quorum).Err(); err != nil {
 		return err
 	}
-	if master.Password != "" {
-		if err := client.Do(ctx, "SENTINEL", "SET", masterGroupName, "auth-pass", master.Password).Err(); err != nil {
-			return err
-		}
+	if master.Password == "" {
+		return nil
 	}
-	return nil
+	return client.Do(ctx, "SENTINEL", "SET", masterGroupName, "auth-pass", master.Password).Err()
 }
 
-// sentinelMaster returns the fields of SENTINEL MASTER, or nil when the
-// Sentinel does not monitor masterGroupName.
-func sentinelMaster(ctx context.Context, client *rediscli.Client, masterGroupName string) (map[string]string, error) {
-	reply, err := client.Do(ctx, "SENTINEL", "MASTER", masterGroupName).Result()
-	if err != nil {
-		if strings.Contains(err.Error(), "No such master") {
-			return nil, nil
-		}
-		return nil, err
+func removeMismatchedMonitor(ctx context.Context, client *rediscli.Client, monitored map[string]string, master *ConnectionInfo, masterGroupName string) (bool, error) {
+	ip, hasIP := monitored["ip"]
+	port, hasPort := monitored["port"]
+	if !hasIP || !hasPort || port == "" {
+		return false, fmt.Errorf("read the master sentinel monitors: incomplete reply missing ip or port")
 	}
-	fields := map[string]string{}
-	// RESP3 replies with a map, RESP2 with a flat list of field/value pairs.
-	switch r := reply.(type) {
-	case map[interface{}]interface{}:
-		for k, v := range r {
-			key, _ := k.(string)
-			fields[key] = fmt.Sprint(v)
-		}
-	case []interface{}:
-		for i := 0; i+1 < len(r); i += 2 {
-			key, _ := r[i].(string)
-			fields[key] = fmt.Sprint(r[i+1])
-		}
+	if ip == master.Host && port == master.Port {
+		return true, nil
 	}
-	return fields, nil
+	return false, client.Do(ctx, "SENTINEL", "REMOVE", masterGroupName).Err()
 }
 
 func (c *service) IsMaster(ctx context.Context) (bool, error) {

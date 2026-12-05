@@ -202,7 +202,7 @@ func TestReconcileRedisSkipsReplicationChangesWhenTheMasterKeyCountIsUnknown(t *
 	result, err := r.reconcileRedis(context.Background(), newReplicationInstanceForTest())
 
 	require.NoError(t, err)
-	assert.Equal(t, replicationLinkRetryInterval, result.RequeueAfter)
+	assert.Equal(t, 10*time.Second, result.RequeueAfter)
 	assert.False(t, createCalled)
 }
 
@@ -224,7 +224,7 @@ func TestReconcileRedisRetriesSoonWhenReattachingDisconnectedSlavesFails(t *test
 	result, err := r.reconcileRedis(context.Background(), newReplicationInstanceForTest())
 
 	require.NoError(t, err)
-	assert.Equal(t, replicationLinkRetryInterval, result.RequeueAfter)
+	assert.Equal(t, 10*time.Second, result.RequeueAfter)
 }
 
 func TestReconcileRedisRetriesSoonWhenLinkingSeveralMastersFails(t *testing.T) {
@@ -243,7 +243,7 @@ func TestReconcileRedisRetriesSoonWhenLinkingSeveralMastersFails(t *testing.T) {
 	result, err := r.reconcileRedis(context.Background(), newReplicationInstanceForTest())
 
 	require.NoError(t, err)
-	assert.Equal(t, replicationLinkRetryInterval, result.RequeueAfter)
+	assert.Equal(t, 10*time.Second, result.RequeueAfter)
 }
 
 func TestReconcileRedisSkipsSentinelReconfigurationWhenTopologyIsIncompleteAndMasterIsAmbiguous(t *testing.T) {
