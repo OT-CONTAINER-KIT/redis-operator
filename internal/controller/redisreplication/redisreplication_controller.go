@@ -548,8 +548,8 @@ func (r *Reconciler) unreadyStatefulSet(ctx context.Context, instance *rrvb2.Red
 		return ""
 	}
 	partialQuorum := obs != nil && obs.Incomplete && obs.ElectedHost != ""
-	if name := instance.SentinelStatefulSet(); !partialQuorum && !r.IsStatefulSetReady(ctx, instance.Namespace, name) {
-		return name
+	if !partialQuorum && !r.isSentinelStatefulSetReady(ctx, instance) {
+		return instance.SentinelStatefulSet()
 	}
 	if name := instance.RedisStatefulSet(); !r.IsStatefulSetReady(ctx, instance.Namespace, name) {
 		return name
