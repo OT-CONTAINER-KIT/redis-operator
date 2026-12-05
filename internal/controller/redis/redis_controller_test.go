@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"time"
 
 	common "github.com/OT-CONTAINER-KIT/redis-operator/api/common/v1beta2"
 	rvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redis/v1beta2"
@@ -13,8 +14,10 @@ import (
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/yaml"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -100,6 +103,53 @@ var _ = Describe("Redis Controller", func() {
 			Expect(exporterContainer.ImagePullPolicy).To(Equal(redis.Spec.RedisExporter.ImagePullPolicy))
 			Expect(exporterContainer.Resources).To(Equal(*redis.Spec.RedisExporter.Resources))
 		})
+	})
+
+	It("keeps the pod template when its ConfigMap is deleted and updates it after recovery", func() {
+		cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "reload-config", Namespace: ns}, Data: map[string]string{"redis-additional.conf": "tcp-keepalive 300"}}
+		Expect(k8sClient.Create(ctx, cm)).To(Succeed())
+		r := &rvb2.Redis{ObjectMeta: metav1.ObjectMeta{Name: "reload", Namespace: ns}}
+		r.Spec.KubernetesConfig.Image = testutil.DefaultRedisImage
+		r.Spec.RedisConfig = &common.RedisConfig{AdditionalRedisConfig: &cm.Name}
+		Expect(k8sClient.Create(ctx, r)).To(Succeed())
+		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, r)).To(Succeed()) })
+		get := func() (*appsv1.StatefulSet, error) {
+			var sts appsv1.StatefulSet
+			err := k8sClient.Get(ctx, client.ObjectKeyFromObject(r), &sts)
+			return &sts, err
+		}
+		Eventually(get, timeout, interval).Should(HaveField("Spec.Template.Annotations", HaveKey(controllercommon.AnnotationKeyExternalConfigChecksum)))
+		before, err := get()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Delete(ctx, cm)).To(Succeed())
+		Consistently(get, time.Second, interval).Should(HaveField("Generation", Equal(before.Generation)))
+		recreated := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: cm.Name, Namespace: ns}, Data: map[string]string{"redis-additional.conf": "tcp-keepalive 500"}}
+		Expect(k8sClient.Create(ctx, recreated)).To(Succeed())
+		previous := before.Spec.Template.Annotations[controllercommon.AnnotationKeyExternalConfigChecksum]
+		Eventually(get, timeout, interval).Should(HaveField("Spec.Template.Annotations",
+			HaveKeyWithValue(controllercommon.AnnotationKeyExternalConfigChecksum, Not(Equal(previous)))))
+	})
+
+	It("removes old source references from the cache on change and deletion", func() {
+		r := &rvb2.Redis{ObjectMeta: metav1.ObjectMeta{Name: "watch-index", Namespace: ns}}
+		r.Spec.KubernetesConfig.Image = testutil.DefaultRedisImage
+		r.Spec.RedisConfig = &common.RedisConfig{AdditionalRedisConfig: ptr.To("first")}
+		Expect(k8sClient.Create(ctx, r)).To(Succeed())
+		count := func(name string) func() (int, error) {
+			return func() (int, error) {
+				var list rvb2.RedisList
+				err := workloadCache.List(ctx, &list, client.InNamespace(ns), client.MatchingFields{controllercommon.ConfigSourcesIndex: "ConfigMap/" + name})
+				return len(list.Items), err
+			}
+		}
+		Eventually(count("first"), timeout, interval).Should(Equal(1))
+		base := r.DeepCopy()
+		r.Spec.RedisConfig.AdditionalRedisConfig = ptr.To("second")
+		Expect(k8sClient.Patch(ctx, r, client.MergeFrom(base))).To(Succeed())
+		Eventually(count("second"), timeout, interval).Should(Equal(1))
+		Expect(count("first")()).To(Equal(0))
+		Expect(k8sClient.Delete(ctx, r)).To(Succeed())
+		Eventually(count("second"), timeout, interval).Should(Equal(0))
 	})
 
 	Context("When testing skip-reconcile annotation behavior", func() {

@@ -45,7 +45,8 @@ func New(params Params) appsv1.StatefulSet {
 	}
 }
 
-func Reconcile(ctx context.Context, k8sClient client.Client, expected appsv1.StatefulSet, owner client.Object) (appsv1.StatefulSet, error) {
+// Reconcile creates a missing StatefulSet. Callers can hold updates to an existing workload while a required source is unavailable.
+func Reconcile(ctx context.Context, k8sClient client.Client, expected appsv1.StatefulSet, owner client.Object, updateExisting bool) (appsv1.StatefulSet, error) {
 	if err := recordAppliedSpec(&expected); err != nil {
 		return expected, fmt.Errorf("record the applied spec of statefulset %s/%s: %w", expected.Namespace, expected.Name, err)
 	}
@@ -55,6 +56,9 @@ func Reconcile(ctx context.Context, k8sClient client.Client, expected appsv1.Sta
 		Owner:    owner,
 		Expected: &expected,
 		NeedUpdate: func(existed client.Object) bool {
+			if !updateExisting {
+				return false
+			}
 			metadataChanged, specChanged, err := needUpdate(&expected, existed.(*appsv1.StatefulSet))
 			if err != nil {
 				log.FromContext(ctx).Error(err, "Could not compare the statefulset spec, replacing it",

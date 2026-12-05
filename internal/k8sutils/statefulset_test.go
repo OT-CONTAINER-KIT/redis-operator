@@ -21,8 +21,11 @@ import (
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	apimachinerytypes "k8s.io/apimachinery/pkg/types"
 	k8sClientFake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 )
 
@@ -2873,4 +2876,208 @@ func TestGenerateInitContainerDefMountsACLFile(t *testing.T) {
 			assert.Equal(t, tt.wantMount, aclMounts[0])
 		})
 	}
+}
+
+func TestComputeConfigMapChecksum(t *testing.T) {
+	// nil ConfigMap yields an empty checksum.
+	assert.Empty(t, computeConfigMapChecksum(nil))
+
+	base := &corev1.ConfigMap{Data: map[string]string{"redis.conf": "maxmemory 100mb", "extra.conf": "appendonly yes"}}
+	// Reordered keys must produce an identical checksum (map iteration order
+	// must not affect the digest).
+	reordered := &corev1.ConfigMap{Data: map[string]string{"extra.conf": "appendonly yes", "redis.conf": "maxmemory 100mb"}}
+	assert.Equal(t, computeConfigMapChecksum(base), computeConfigMapChecksum(reordered))
+	assert.NotEmpty(t, computeConfigMapChecksum(base))
+
+	// Changing a value changes the checksum.
+	changed := &corev1.ConfigMap{Data: map[string]string{"redis.conf": "maxmemory 200mb", "extra.conf": "appendonly yes"}}
+	assert.NotEqual(t, computeConfigMapChecksum(base), computeConfigMapChecksum(changed))
+
+	// BinaryData is included in the checksum.
+	withBinary := &corev1.ConfigMap{
+		Data:       map[string]string{"redis.conf": "maxmemory 100mb", "extra.conf": "appendonly yes"},
+		BinaryData: map[string][]byte{"blob": []byte("payload")},
+	}
+	assert.NotEqual(t, computeConfigMapChecksum(base), computeConfigMapChecksum(withBinary))
+}
+
+func TestCreateOrUpdateStateFulKeepsTemplateWhenConfigIsUnavailable(t *testing.T) {
+	ctx := context.Background()
+	meta := metav1.ObjectMeta{Name: "redis", Namespace: "default"}
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "config", Namespace: meta.Namespace}}
+	cl := k8sClientFake.NewSimpleClientset(cm)
+	params := statefulSetParameters{Replicas: ptr.To(int32(1)), ExternalConfig: &cm.Name}
+	container := containerParameters{Image: "redis:7"}
+	apply := func() error {
+		return CreateOrUpdateStateFul(ctx, cl, meta.Namespace, meta, params, metav1.OwnerReference{Name: meta.Name, UID: "redis"}, initContainerParameters{}, container, nil)
+	}
+	template := func() corev1.PodTemplateSpec {
+		t.Helper()
+		sts, err := cl.AppsV1().StatefulSets(meta.Namespace).Get(ctx, meta.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		return sts.Spec.Template
+	}
+
+	require.NoError(t, apply())
+	before := template()
+	require.NotEmpty(t, before.Annotations[externalConfigChecksumAnnotation])
+	require.NoError(t, cl.CoreV1().ConfigMaps(meta.Namespace).Delete(ctx, cm.Name, metav1.DeleteOptions{}))
+	container.Image = "redis:8"
+	require.NoError(t, apply())
+	assert.Equal(t, before, template())
+
+	cl.PrependReactor("get", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, kerrors.NewServiceUnavailable("temporary failure")
+	})
+	require.True(t, kerrors.IsServiceUnavailable(apply()))
+	assert.Equal(t, before, template())
+}
+
+// externalConfigChecksumAnnotation mirrors common.AnnotationKeyExternalConfigChecksum.
+// It is duplicated as a literal here on purpose so the test fails if the wire value
+// of the annotation key ever changes unintentionally.
+const externalConfigChecksumAnnotation = "redis.opstreelabs.in/external-config-checksum"
+
+func TestCreateOrUpdateStateFulExternalConfigChecksum(t *testing.T) {
+	ns := "test-ns"
+	cmName := "redis-external-config"
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: cmName, Namespace: ns},
+		Data:       map[string]string{"redis.conf": "maxmemory 100mb"},
+	}
+	client := k8sClientFake.NewSimpleClientset(cm)
+
+	stsMeta := metav1.ObjectMeta{Name: "test-sts", Namespace: ns}
+	params := statefulSetParameters{
+		Replicas:       ptr.To(int32(1)),
+		ExternalConfig: ptr.To(cmName),
+	}
+	ownerDef := metav1.OwnerReference{Name: "test-sts", UID: "test-uid"}
+	containerParams := containerParameters{Image: "redis:latest"}
+
+	// First reconcile creates the StatefulSet with a checksum annotation on the pod template.
+	require.NoError(t, CreateOrUpdateStateFul(context.TODO(), client, ns, stsMeta, params, ownerDef, initContainerParameters{}, containerParams, nil))
+
+	sts, err := client.AppsV1().StatefulSets(ns).Get(context.TODO(), "test-sts", metav1.GetOptions{})
+	require.NoError(t, err)
+	firstChecksum := sts.Spec.Template.Annotations[externalConfigChecksumAnnotation]
+	assert.NotEmpty(t, firstChecksum, "expected external config checksum annotation on pod template")
+
+	// Editing the ConfigMap must change the checksum and roll the StatefulSet.
+	cm.Data["redis.conf"] = "maxmemory 200mb"
+	_, err = client.CoreV1().ConfigMaps(ns).Update(context.TODO(), cm, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	require.NoError(t, CreateOrUpdateStateFul(context.TODO(), client, ns, stsMeta, params, ownerDef, initContainerParameters{}, containerParams, nil))
+
+	sts, err = client.AppsV1().StatefulSets(ns).Get(context.TODO(), "test-sts", metav1.GetOptions{})
+	require.NoError(t, err)
+	secondChecksum := sts.Spec.Template.Annotations[externalConfigChecksumAnnotation]
+	assert.NotEmpty(t, secondChecksum)
+	assert.NotEqual(t, firstChecksum, secondChecksum, "checksum annotation must change when the ConfigMap content changes")
+}
+
+func TestCreateOrUpdateStateFulNoExternalConfigChecksum(t *testing.T) {
+	ns := "test-ns"
+	client := k8sClientFake.NewSimpleClientset()
+
+	stsMeta := metav1.ObjectMeta{Name: "test-sts", Namespace: ns}
+	params := statefulSetParameters{Replicas: ptr.To(int32(1))} // ExternalConfig nil
+	containerParams := containerParameters{Image: "redis:latest"}
+
+	require.NoError(t, CreateOrUpdateStateFul(context.TODO(), client, ns, stsMeta, params, metav1.OwnerReference{Name: "test-sts"}, initContainerParameters{}, containerParams, nil))
+
+	sts, err := client.AppsV1().StatefulSets(ns).Get(context.TODO(), "test-sts", metav1.GetOptions{})
+	require.NoError(t, err)
+	_, ok := sts.Spec.Template.Annotations[externalConfigChecksumAnnotation]
+	assert.False(t, ok, "no checksum annotation should be set when ExternalConfig is nil")
+}
+
+// TestCreateOrUpdateStateFulClusterPerStatefulSetChecksum mirrors the cluster path,
+// where leader and follower are generated as separate StatefulSets each with their
+// own external config ConfigMap, and asserts they get independent checksums.
+func TestCreateOrUpdateStateFulClusterPerStatefulSetChecksum(t *testing.T) {
+	ns := "test-ns"
+	leaderCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "leader-config", Namespace: ns},
+		Data:       map[string]string{"redis.conf": "maxmemory 100mb"},
+	}
+	followerCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "follower-config", Namespace: ns},
+		Data:       map[string]string{"redis.conf": "maxmemory 200mb"},
+	}
+	client := k8sClientFake.NewSimpleClientset(leaderCM, followerCM)
+	containerParams := containerParameters{Image: "redis:latest"}
+
+	create := func(name, cmName string) *appsv1.StatefulSet {
+		meta := metav1.ObjectMeta{Name: name, Namespace: ns}
+		params := statefulSetParameters{Replicas: ptr.To(int32(1)), ExternalConfig: ptr.To(cmName)}
+		require.NoError(t, CreateOrUpdateStateFul(context.TODO(), client, ns, meta, params, metav1.OwnerReference{Name: name, UID: apimachinerytypes.UID("uid-" + name)}, initContainerParameters{}, containerParams, nil))
+		sts, err := client.AppsV1().StatefulSets(ns).Get(context.TODO(), name, metav1.GetOptions{})
+		require.NoError(t, err)
+		return sts
+	}
+
+	leaderSts := create("test-leader", "leader-config")
+	followerSts := create("test-follower", "follower-config")
+
+	leaderChecksum := leaderSts.Spec.Template.Annotations[externalConfigChecksumAnnotation]
+	followerChecksum := followerSts.Spec.Template.Annotations[externalConfigChecksumAnnotation]
+	assert.NotEmpty(t, leaderChecksum)
+	assert.NotEmpty(t, followerChecksum)
+	assert.NotEqual(t, leaderChecksum, followerChecksum, "leader and follower reference different ConfigMaps and must get different checksums")
+}
+
+func TestCreateOrUpdateStateFulSecretVersions(t *testing.T) {
+	ctx := context.Background()
+	const ns = "test-ns"
+	tls := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "tls", Namespace: ns, ResourceVersion: "11"}}
+	auth := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "auth", Namespace: ns, ResourceVersion: "12"}}
+	cl := k8sClientFake.NewSimpleClientset(tls, auth)
+	meta := metav1.ObjectMeta{Name: "redis", Namespace: ns}
+	params := statefulSetParameters{Replicas: ptr.To(int32(1))}
+	container := containerParameters{
+		Image: "redis:7", TLSConfig: &common.TLSConfig{Secret: corev1.SecretVolumeSource{SecretName: tls.Name}},
+		EnabledPassword: ptr.To(true), SecretName: &auth.Name, SecretKey: ptr.To("password"),
+	}
+	apply := func() error {
+		return CreateOrUpdateStateFul(ctx, cl, ns, meta, params, metav1.OwnerReference{Name: meta.Name, UID: "redis"}, initContainerParameters{}, container, nil)
+	}
+	template := func() corev1.PodTemplateSpec {
+		t.Helper()
+		sts, err := cl.AppsV1().StatefulSets(ns).Get(ctx, meta.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		return sts.Spec.Template
+	}
+	require.NoError(t, apply())
+	before := template()
+	assert.JSONEq(t, `{"tls":"11","auth":"12"}`, before.Annotations["redis.opstreelabs.in/secret-versions"])
+	require.NoError(t, cl.CoreV1().Secrets(ns).Delete(ctx, auth.Name, metav1.DeleteOptions{}))
+	require.NoError(t, apply())
+	assert.Equal(t, before, template())
+}
+
+// TestCreateOrUpdateStateFulRequeuesOnTransientChecksumError verifies that a transient
+// source-lookup failure still applies the StatefulSet but surfaces an error, so the
+// controller requeues and converges (important for the standalone controller, which
+// has no periodic requeue).
+func TestCreateOrUpdateStateFulRequeuesOnTransientChecksumError(t *testing.T) {
+	ns := "test-ns"
+	client := k8sClientFake.NewSimpleClientset()
+	client.PrependReactor("get", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, kerrors.NewServiceUnavailable("apiserver is having a moment")
+	})
+
+	meta := metav1.ObjectMeta{Name: "test-sts", Namespace: ns}
+	params := statefulSetParameters{Replicas: ptr.To(int32(1)), ExternalConfig: ptr.To("redis-external-config")}
+	containerParams := containerParameters{Image: "redis:latest"}
+
+	err := CreateOrUpdateStateFul(context.TODO(), client, ns, meta, params, metav1.OwnerReference{Name: "test-sts", UID: "test-uid"}, initContainerParameters{}, containerParams, nil)
+	require.Error(t, err, "a transient checksum lookup error must be surfaced so the reconcile requeues")
+
+	// The StatefulSet is still applied (without the checksum, which will be stamped on retry).
+	sts, getErr := client.AppsV1().StatefulSets(ns).Get(context.TODO(), "test-sts", metav1.GetOptions{})
+	require.NoError(t, getErr)
+	_, ok := sts.Spec.Template.Annotations[externalConfigChecksumAnnotation]
+	assert.False(t, ok, "no checksum should be stamped when the source could not be read")
 }
