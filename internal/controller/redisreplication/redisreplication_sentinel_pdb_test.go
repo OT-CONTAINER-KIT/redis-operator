@@ -8,6 +8,8 @@ import (
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -132,6 +134,35 @@ func TestReconcileSentinelPodDisruptionBudget(t *testing.T) {
 			} else {
 				assert.True(t, apierrors.IsNotFound(err), "expected no budget, got %v", err)
 			}
+		})
+	}
+}
+
+func TestReconcileSentinelResourcesDeletesPDBWhenSentinelDisabled(t *testing.T) {
+	require.NoError(t, rrvb2.AddToScheme(scheme.Scheme))
+
+	for _, name := range []string{"size zero", "nil sentinel"} {
+		t.Run(name, func(t *testing.T) {
+			rr := newSentinelReplicationInstanceForTest()
+			rr.UID = "rr-uid"
+			rr.Spec.Sentinel.PodDisruptionBudget = &commonapi.RedisPodDisruptionBudget{Enabled: true}
+			cli := clientfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(rr.DeepCopy()).Build()
+			r := &Reconciler{Client: cli}
+
+			require.NoError(t, r.reconcileSentinelPodDisruptionBudget(context.Background(), rr))
+			if name == "size zero" {
+				rr.Spec.Sentinel.Size = 0
+			} else {
+				rr.Spec.Sentinel = nil
+			}
+			require.NoError(t, r.reconcileSentinelResources(context.Background(), rr))
+
+			pdbErr := cli.Get(context.Background(), types.NamespacedName{Namespace: rr.Namespace, Name: rr.SentinelStatefulSet()}, &policyv1.PodDisruptionBudget{})
+			assert.True(t, apierrors.IsNotFound(pdbErr), "expected PDB to be deleted, got %v", pdbErr)
+			svcErr := cli.Get(context.Background(), types.NamespacedName{Namespace: rr.Namespace, Name: rr.SentinelHLService()}, &corev1.Service{})
+			assert.True(t, apierrors.IsNotFound(svcErr), "expected no Sentinel Service, got %v", svcErr)
+			stsErr := cli.Get(context.Background(), types.NamespacedName{Namespace: rr.Namespace, Name: rr.SentinelStatefulSet()}, &appsv1.StatefulSet{})
+			assert.True(t, apierrors.IsNotFound(stsErr), "expected no Sentinel StatefulSet, got %v", stsErr)
 		})
 	}
 }

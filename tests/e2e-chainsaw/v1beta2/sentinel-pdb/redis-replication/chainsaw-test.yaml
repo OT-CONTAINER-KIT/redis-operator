@@ -4,6 +4,9 @@ apiVersion: chainsaw.kyverno.io/v1alpha1
 kind: Test
 metadata:
   name: sentinel-pdb
+  labels:
+    e2e.redis.opstreelabs.in/scope: replication
+    e2e.redis.opstreelabs.in/sentinel: "true"
 spec:
   steps:
     - name: Default budget
