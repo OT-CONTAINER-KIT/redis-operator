@@ -67,9 +67,7 @@ helm delete <my-release> --namespace <namespace>
 | initContainer.resources | object | `{}` |  |
 | labels | object | `{}` |  |
 | nodeSelector | object | `{}` |  |
-| pdb.enabled | bool | `false` |  |
-| pdb.maxUnavailable | string | `nil` |  |
-| pdb.minAvailable | int | `1` |  |
+| pdb.enabled | bool | `false` | Enable the PodDisruptionBudget. Set either minAvailable or maxUnavailable, including 0. If neither key is specified, minAvailable defaults to 1. |
 | podManagementPolicy | string | `"OrderedReady"` |  |
 | podSecurityContext.fsGroup | int | `1000` |  |
 | podSecurityContext.runAsUser | int | `1000` |  |

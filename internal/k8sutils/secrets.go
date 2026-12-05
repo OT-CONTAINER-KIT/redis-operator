@@ -41,17 +41,23 @@ func getRedisPassword(ctx context.Context, client kubernetes.Interface, namespac
 // be used, after logging why; callers that require TLS must treat nil as an
 // error.
 func GetRedisTLSConfig(ctx context.Context, client kubernetes.Interface, namespace string, tlsConfig *commonapi.TLSConfig) *tls.Config {
-	if tlsConfig == nil || tlsConfig.Secret.SecretName == "" {
-		return nil
-	}
-	// An explicitly configured CA key that is missing is a misconfiguration;
-	// an implicit one falls back to the system trust store.
-	config, err := tlsConfigFromSecret(ctx, client, namespace, tlsConfig, tlsConfig.CaCertFile != "")
+	config, err := LoadRedisTLSConfig(ctx, client, namespace, tlsConfig)
 	if err != nil {
 		logf.FromContext(ctx).Error(err, "Failed to build TLS config", "secretName", tlsConfig.Secret.SecretName, "namespace", namespace)
 		return nil
 	}
 	return config
+}
+
+// LoadRedisTLSConfig loads the configured client credentials for Redis or standalone Sentinel.
+func LoadRedisTLSConfig(ctx context.Context, client kubernetes.Interface, namespace string, tlsConfig *commonapi.TLSConfig) (*tls.Config, error) {
+	if tlsConfig == nil {
+		return nil, nil
+	}
+	if tlsConfig.Secret.SecretName == "" {
+		return nil, errors.New("TLS secret name is not set")
+	}
+	return tlsConfigFromSecret(ctx, client, namespace, tlsConfig, tlsConfig.CaCertFile != "")
 }
 
 // GetSentinelTLSConfig builds the client TLS config for operator connections

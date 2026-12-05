@@ -4,6 +4,8 @@ apiVersion: chainsaw.kyverno.io/v1alpha1
 kind: Test
 metadata:
   name: setup-redis-cluster
+  labels:
+    e2e.redis.opstreelabs.in/scope: cluster
 spec:
   steps:
     - try:
@@ -215,15 +217,17 @@ spec:
         - assert:
             file: cluster-scale-out-status-01.yaml
 
-    - name: Check Status 02
+    - name: Wait for the scaled-out cluster to be ready
       try:
         - assert:
-            file: cluster-scale-out-status-02.yaml
-
-    - name: Check Status 03
-      try:
-        - assert:
-            file: cluster-scale-out-status-03.yaml
+            file: cluster-scale-out-ready.yaml
+      catch:
+        - script:
+            timeout: 20s
+            content: |
+              kubectl get statefulsets,pods --namespace "${NAMESPACE}"
+              kubectl exec --namespace "${NAMESPACE}" redis-cluster-v1beta2-leader-0 \
+                -c redis-cluster-v1beta2-leader -- redis-cli --tls --cacert /tls/ca.crt cluster info
 
     - name: Assert data
       try:

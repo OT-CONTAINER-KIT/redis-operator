@@ -10,6 +10,8 @@ apiVersion: chainsaw.kyverno.io/v1alpha1
 kind: Test
 metadata:
   name: setup-ha
+  labels:
+    e2e.redis.opstreelabs.in/scope: sentinel
 spec:
   steps:
     - try:
