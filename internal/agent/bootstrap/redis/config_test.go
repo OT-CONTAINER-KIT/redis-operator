@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/OT-CONTAINER-KIT/redis-operator/internal/consts"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -67,6 +68,146 @@ func Test_GenerateConfig_TLS_CACertFile(t *testing.T) {
 			}
 		})
 	}
+}
+
+func Test_GenerateConfig_AppendOnlyFilename_MatchesRedisDefault(t *testing.T) {
+	confPath := filepath.Join(t.TempDir(), "redis.conf")
+
+	t.Setenv("REDIS_CONFIG_FILE", confPath)
+	t.Setenv("PERSISTENCE_ENABLED", "true")
+	t.Setenv("DATA_DIR", t.TempDir())
+	t.Setenv(consts.ENV_KEY_AOF_DATA_ROOT, "")
+	t.Setenv("SETUP_MODE", "standalone")
+	t.Setenv("TLS_MODE", "false")
+
+	require.NoError(t, GenerateConfig())
+
+	raw, err := os.ReadFile(confPath)
+	require.NoError(t, err)
+	conf := string(raw)
+
+	assert.Contains(t, conf, `appendfilename "appendonly.aof"`)
+}
+
+func Test_GenerateConfig_AppendOnlyFilename_KeepsExistingAOF(t *testing.T) {
+	tests := []struct {
+		name    string
+		files   []string
+		missing bool
+		want    string
+	}{
+		{name: "missing data dir uses the Redis default", missing: true, want: "appendonly.aof"},
+		{name: "empty data dir uses the Redis default", want: "appendonly.aof"},
+		{
+			name:  "legacy multi-part AOF keeps the legacy name",
+			files: []string{"appendonlydir/Appendonly.aof.manifest", "appendonlydir/Appendonly.aof.1.base.rdb"},
+			want:  "Appendonly.aof",
+		},
+		{name: "legacy single-file AOF keeps the legacy name", files: []string{"Appendonly.aof"}, want: "Appendonly.aof"},
+		{
+			name:  "default AOF uses the default name",
+			files: []string{"appendonlydir/appendonly.aof.manifest"},
+			want:  "appendonly.aof",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			dataDir := filepath.Join(tmp, "data")
+			if !tt.missing {
+				require.NoError(t, os.MkdirAll(dataDir, 0o755))
+			}
+			for _, f := range tt.files {
+				p := filepath.Join(dataDir, f)
+				require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
+				require.NoError(t, os.WriteFile(p, nil, 0o644))
+			}
+			confPath := filepath.Join(tmp, "redis.conf")
+
+			t.Setenv("REDIS_CONFIG_FILE", confPath)
+			t.Setenv("PERSISTENCE_ENABLED", "true")
+			t.Setenv("DATA_DIR", dataDir)
+			t.Setenv(consts.ENV_KEY_AOF_DATA_ROOT, "")
+			t.Setenv("SETUP_MODE", "standalone")
+			t.Setenv("TLS_MODE", "false")
+
+			require.NoError(t, GenerateConfig())
+
+			raw, err := os.ReadFile(confPath)
+			require.NoError(t, err)
+			assert.Contains(t, string(raw), `appendfilename "`+tt.want+`"`)
+		})
+	}
+}
+
+func Test_GenerateConfig_AppendOnlyFilename_InspectionRoot(t *testing.T) {
+	for _, dataDir := range []string{"/data", "/data/nested"} {
+		t.Run(dataDir, func(t *testing.T) {
+			root := t.TempDir()
+			manifest := filepath.Join(root, dataDir, "appendonlydir", "Appendonly.aof.manifest")
+			require.NoError(t, os.MkdirAll(filepath.Dir(manifest), 0o755))
+			require.NoError(t, os.WriteFile(manifest, nil, 0o644))
+			confPath := filepath.Join(t.TempDir(), "redis.conf")
+			t.Setenv("REDIS_CONFIG_FILE", confPath)
+			t.Setenv("PERSISTENCE_ENABLED", "true")
+			t.Setenv("DATA_DIR", dataDir)
+			t.Setenv(consts.ENV_KEY_AOF_DATA_ROOT, root)
+			t.Setenv("SETUP_MODE", "standalone")
+			t.Setenv("TLS_MODE", "false")
+
+			require.NoError(t, GenerateConfig())
+			raw, err := os.ReadFile(confPath)
+			require.NoError(t, err)
+			assert.Contains(t, string(raw), `appendfilename "Appendonly.aof"`)
+			assert.Contains(t, string(raw), "\ndir "+dataDir+"\n")
+			assert.NotContains(t, string(raw), root)
+		})
+	}
+}
+
+func Test_GenerateConfig_AppendOnlyFilename_UnreadableData(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("requires a non-root user to exercise directory permissions")
+	}
+	for _, blockedDir := range []string{"data", "data/appendonlydir"} {
+		t.Run(blockedDir, func(t *testing.T) {
+			root := t.TempDir()
+			manifest := filepath.Join(root, "data/appendonlydir/Appendonly.aof.manifest")
+			require.NoError(t, os.MkdirAll(filepath.Dir(manifest), 0o755))
+			require.NoError(t, os.WriteFile(manifest, nil, 0o644))
+			blockedPath := filepath.Join(root, blockedDir)
+			require.NoError(t, os.Chmod(blockedPath, 0o000))
+			t.Cleanup(func() { require.NoError(t, os.Chmod(blockedPath, 0o755)) })
+			confPath := filepath.Join(t.TempDir(), "redis.conf")
+			t.Setenv("REDIS_CONFIG_FILE", confPath)
+			t.Setenv("PERSISTENCE_ENABLED", "true")
+			t.Setenv("DATA_DIR", "/data")
+			t.Setenv(consts.ENV_KEY_AOF_DATA_ROOT, root)
+			t.Setenv("SETUP_MODE", "standalone")
+			t.Setenv("TLS_MODE", "false")
+
+			err := GenerateConfig()
+			require.ErrorIs(t, err, os.ErrPermission)
+			assert.ErrorContains(t, err, blockedPath)
+			assert.NoFileExists(t, confPath)
+		})
+	}
+}
+
+func Test_GenerateConfig_AppendOnlyFilename_InvalidDataDirectory(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "data")
+	require.NoError(t, os.WriteFile(dataDir, nil, 0o644))
+	confPath := filepath.Join(t.TempDir(), "redis.conf")
+	t.Setenv("REDIS_CONFIG_FILE", confPath)
+	t.Setenv("PERSISTENCE_ENABLED", "true")
+	t.Setenv("DATA_DIR", dataDir)
+	t.Setenv(consts.ENV_KEY_AOF_DATA_ROOT, "")
+	t.Setenv("SETUP_MODE", "standalone")
+	t.Setenv("TLS_MODE", "false")
+
+	require.ErrorContains(t, GenerateConfig(), "cannot inspect AOF directory")
+	assert.NoFileExists(t, confPath)
 }
 
 func Test_GenerateConfig_ReplicaAnnounceIP(t *testing.T) {
@@ -321,4 +462,62 @@ func Test_GenerateConfig_RedisMajorVersionGates(t *testing.T) {
 			}
 		})
 	}
+}
+
+func Test_validateACLDefaultUser(t *testing.T) {
+	tests := []struct {
+		name     string
+		acl      string
+		password string
+		wantErr  string
+	}{
+		{name: "plaintext password matches", acl: "user alice on >alicepass ~* &* +@all\nuser default on >secret ~* &* +@all\n", password: "secret"},
+		{name: "sha256 hash matches", acl: "user default on #2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b ~* &* +@all\n", password: "secret"},
+		{name: "trailing newline from secret is trimmed", acl: "user default on >secret ~* &* +@all\n", password: "secret\n"},
+		{name: "quoted arguments skip password comparison", acl: "user default on \">my secret\" ~* &* +@all\n", password: "other"},
+		{name: "empty password skips validation", acl: "user alice on >alicepass ~* &* +@all\n", password: ""},
+		{name: "file missing", password: "secret", wantErr: "not readable"},
+		{name: "default user missing", acl: "user alice on >alicepass ~* &* +@all\n", password: "secret", wantErr: "does not define the default user"},
+		{name: "default user nopass", acl: "user default on nopass ~* &* +@all\n", password: "secret", wantErr: "must define the default user as on with a password"},
+		{name: "default user off", acl: "user default off >secret ~* &* +@all\n", password: "secret", wantErr: "must define the default user as on with a password"},
+		{name: "default user without on", acl: "user default >secret ~* &* +@all\n", password: "secret", wantErr: "must define the default user as on with a password"},
+		{name: "password mismatch", acl: "user default on >wrong ~* &* +@all\n", password: "secret", wantErr: "does not match"},
+		{name: "resetpass after password", acl: "user default on >secret resetpass ~* &* +@all\n", password: "secret", wantErr: "must define the default user as on with a password"},
+		{name: "password removed again", acl: "user default on >secret <secret ~* &* +@all\n", password: "secret", wantErr: "must define the default user as on with a password"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "user.acl")
+			if tt.acl != "" {
+				require.NoError(t, os.WriteFile(path, []byte(tt.acl), 0o600))
+			}
+
+			err := validateACLDefaultUser(path, tt.password)
+			if tt.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+			assert.NotContains(t, err.Error(), "secret")
+		})
+	}
+}
+
+func Test_GenerateConfig_ACLMode_RejectsMissingDefaultUser(t *testing.T) {
+	dir := t.TempDir()
+	confPath := filepath.Join(dir, "redis.conf")
+	aclPath := filepath.Join(dir, "user.acl")
+	require.NoError(t, os.WriteFile(aclPath, []byte("user alice on >alicepass ~* &* +@all\n"), 0o600))
+
+	t.Setenv("REDIS_CONFIG_FILE", confPath)
+	t.Setenv("SETUP_MODE", "standalone")
+	t.Setenv("TLS_MODE", "false")
+	t.Setenv("ACL_MODE", "true")
+	t.Setenv("ACL_FILE_PATH", aclPath)
+	t.Setenv("REDIS_PASSWORD", "secret")
+
+	require.Error(t, GenerateConfig())
+	assert.NoFileExists(t, confPath)
 }
