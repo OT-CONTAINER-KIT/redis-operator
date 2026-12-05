@@ -3,6 +3,7 @@ package redissentinel
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	rcvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/rediscluster/v1beta2"
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
 	rsvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redissentinel/v1beta2"
+	redischecker "github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/redis"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -132,14 +134,11 @@ type fakeChecker struct {
 	master        corev1.Pod
 	electedMaster corev1.Pod
 	electedErr    error
-	failover      bool
-}
-
-func (f *fakeChecker) SentinelFailoverInProgress(context.Context, *rsvb2.RedisSentinel) (bool, error) {
-	return f.failover, nil
+	fallbackCalls int
 }
 
 func (f *fakeChecker) GetMasterFromReplication(context.Context, *rrvb2.RedisReplication) (corev1.Pod, error) {
+	f.fallbackCalls++
 	return f.master, nil
 }
 
@@ -155,11 +154,12 @@ func (f *fakeChecker) CheckClusterSlotsAssigned(context.Context, *rcvb2.RedisClu
 	return true, nil
 }
 
-func (f *fakeChecker) GetReplicationKeyCounts(context.Context, *rrvb2.RedisReplication, []string) map[string]int64 {
-	return nil
+func (f *fakeChecker) GetReplicationKeyCounts(context.Context, *rrvb2.RedisReplication, []string) (map[string]int64, error) {
+	return nil, nil
 }
 
 type fakeHealer struct {
+	resets           int
 	monitoredMasters []string
 }
 
@@ -173,6 +173,7 @@ func (f *fakeHealer) SentinelSet(context.Context, *rsvb2.RedisSentinel, string) 
 }
 
 func (f *fakeHealer) SentinelReset(context.Context, *rsvb2.RedisSentinel, *rrvb2.RedisReplication) error {
+	f.resets++
 	return nil
 }
 
@@ -185,8 +186,8 @@ func (f *fakeHealer) UpdateRedisRoleLabel(context.Context, string, map[string]st
 func TestReconcileSentinelLeavesTheSentinelsAloneDuringAFailover(t *testing.T) {
 	healer := &fakeHealer{}
 	r, instance := failoverInProgressSentinelReconciler(t, &fakeChecker{
-		master:   podWithIP("example-replication-0", "10.0.0.10"),
-		failover: true,
+		master:     podWithIP("example-replication-0", "10.0.0.10"),
+		electedErr: redischecker.ErrSentinelUnconverged,
 	}, healer)
 
 	result, err := r.reconcileSentinel(context.Background(), instance)
@@ -194,4 +195,19 @@ func TestReconcileSentinelLeavesTheSentinelsAloneDuringAFailover(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 5*time.Second, result.RequeueAfter)
 	assert.Empty(t, healer.monitoredMasters)
+}
+
+func TestReconcileSentinelDefersWhenElectedMasterProbeTimesOut(t *testing.T) {
+	checker := &fakeChecker{
+		master:     podWithIP("old", "10.0.0.12"),
+		electedErr: fmt.Errorf("%w: %w", redischecker.ErrElectedMasterUnverified, context.DeadlineExceeded),
+	}
+	healer := &fakeHealer{}
+	r, rs := failoverInProgressSentinelReconciler(t, checker, healer)
+	result, err := r.reconcileSentinel(context.Background(), rs)
+	require.NoError(t, err)
+	assert.Equal(t, 5*time.Second, result.RequeueAfter)
+	assert.Zero(t, checker.fallbackCalls)
+	assert.Empty(t, healer.monitoredMasters)
+	assert.Zero(t, healer.resets)
 }

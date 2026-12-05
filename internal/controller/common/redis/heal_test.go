@@ -712,10 +712,11 @@ type fakeRedisClient struct {
 	keyCountErrByHost  map[string]error
 	sentinelInfoByHost map[string]*redisservice.InfoSentinelResult
 	// sentinelFlagsByHost holds the flags of SENTINEL MASTER per sentinel host.
-	sentinelFlagsByHost map[string]string
-	monitorHosts        []string
-	setHosts            []string
-	resetHosts          []string
+	sentinelMasterByHost map[string]map[string]string
+	sentinelFlagsByHost  map[string]string
+	monitorHosts         []string
+	setHosts             []string
+	resetHosts           []string
 }
 
 func (f *fakeRedisClient) Connect(info *redisservice.ConnectionInfo) redisservice.Service {
@@ -787,7 +788,10 @@ func (f *fakeRedisService) SentinelMaster(context.Context, string) (map[string]s
 	if err := f.client.errByHost[f.host]; err != nil {
 		return nil, err
 	}
-	return map[string]string{"flags": f.client.sentinelFlagsByHost[f.host]}, nil
+	if flags, ok := f.client.sentinelFlagsByHost[f.host]; ok {
+		return map[string]string{"flags": flags, "config-epoch": "1"}, nil
+	}
+	return f.client.sentinelMasterByHost[f.host], nil
 }
 
 func (f *fakeRedisService) GetClusterInfo(context.Context) (*redisservice.ClusterStatus, error) {

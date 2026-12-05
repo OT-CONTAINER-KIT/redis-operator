@@ -16,6 +16,7 @@ import (
 
 	commonapi "github.com/OT-CONTAINER-KIT/redis-operator/api/common/v1beta2"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common"
+	redischecker "github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/redis"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -47,15 +48,6 @@ func assertSentinelConnectionsUseTLS(t *testing.T, connections []*redis.Connecti
 		assert.True(t, strings.HasPrefix(info.Host, "redis-sentinel-sentinel-"), "TLS needs the pod DNS name, got %s", info.Host)
 		assert.Equal(t, "26379", info.Port)
 	}
-}
-
-func TestQuerySentinelFailoverInProgressReachesTLSSentinelsOverTLS(t *testing.T) {
-	redisClient := &fakeSentinelInfoClient{}
-
-	_, err := tlsSentinelReconciler(t).querySentinelFailoverInProgress(context.Background(), redisClient, newReplicationInstanceForTest())
-
-	require.NoError(t, err)
-	assertSentinelConnectionsUseTLS(t, redisClient.connections)
 }
 
 func TestQuerySentinelMonitoredMasterReachesTLSSentinelsOverTLS(t *testing.T) {
@@ -101,7 +93,7 @@ func TestQuerySentinelFailoverInProgressReachesTheEmbeddedSentinelOverTLS(t *tes
 	ca := newTestCA(t)
 	instance := newSentinelReplicationInstanceForTest()
 	instance.Spec.TLS = &commonapi.TLSConfig{Secret: corev1.SecretVolumeSource{SecretName: "redis-tls-cert"}}
-	objects := []runtime.Object{ca.secret(t, "redis-tls-cert", instance.Namespace, 1)}
+	objects := []runtime.Object{embeddedSentinelSTS(instance), ca.secret(t, "redis-tls-cert", instance.Namespace, 1)}
 	sentinelLabels := common.GetRedisLabels(instance.SentinelStatefulSet(), common.SetupTypeSentinel, "sentinel", instance.GetLabels())
 	for i, ip := range []string{"10.0.1.10", "10.0.1.11", "10.0.1.12"} {
 		objects = append(objects, newRunningPodForTest(instance.Namespace, fmt.Sprintf("%s-%d", instance.SentinelStatefulSet(), i), ip, sentinelLabels, true))
@@ -109,13 +101,31 @@ func TestQuerySentinelFailoverInProgressReachesTheEmbeddedSentinelOverTLS(t *tes
 	redisClient := &fakeSentinelInfoClient{}
 	r := &Reconciler{K8sClient: fake.NewSimpleClientset(objects...)}
 
-	inProgress, err := r.querySentinelFailoverInProgress(context.Background(), redisClient, instance)
+	r.sentinelClient = redisClient
+	obs, err := r.observeSentinels(context.Background(), instance)
 
 	require.NoError(t, err)
-	assert.False(t, inProgress)
+	assert.False(t, obs.FailoverInProgress)
 	require.Len(t, redisClient.connections, 3)
 	for _, conn := range redisClient.connections {
 		require.NotNil(t, conn.TLSConfig, "sentinel %s", conn.Host)
 		assert.Equal(t, secretLeafDER(t, r, "redis-tls-cert"), conn.TLSConfig.Certificates[0].Certificate[0])
+	}
+}
+
+func TestSentinelConnectionInfoUsesEffectiveNamespace(t *testing.T) {
+	const ns = "redis-team"
+	k8s := fake.NewSimpleClientset(selfSignedTLSSecret(t, ns, "tls"))
+	cfg := &commonapi.TLSConfig{Secret: corev1.SecretVolumeSource{SecretName: "tls"}}
+	for _, tc := range []struct{ name, argument, podNamespace string }{
+		{"namespace argument", ns, ""},
+		{"pod namespace fallback", "", ns},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "redis-sentinel-0", Namespace: tc.podNamespace}}
+			conn, err := redischecker.SentinelConnectionInfo(context.Background(), k8s, pod, "", cfg, tc.argument)
+			require.NoError(t, err)
+			assert.Contains(t, conn.Host, ".redis-team.svc.")
+		})
 	}
 }
