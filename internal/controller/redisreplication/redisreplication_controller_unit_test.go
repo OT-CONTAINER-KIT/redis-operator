@@ -421,12 +421,7 @@ func TestReconcileRedisSkipsSentinelReconfigurationWhenCandidateCannotBeFetched(
 	assert.False(t, sentinelCalled)
 }
 
-// The recorded master was lost, Sentinel promoted the other pod, and the old
-// master is back as an empty standalone master before the promotion was ever
-// recorded. Two replica-less masters and a stale Status.MasterNode are exactly
-// what the bootstrap election would resolve the wrong way round; Sentinel's
-// pick takes precedence so the returning pod is attached under the promoted one.
-func TestReconcileRedisAttachesReturningMasterUnderTheMasterSentinelMonitors(t *testing.T) {
+func TestReconcileRedisAttachesUntrackedMasterUnderTheMasterSentinelMonitors(t *testing.T) {
 	var gotPods []string
 	var gotMaster, gotSentinelMaster string
 	r := &Reconciler{
@@ -1170,6 +1165,7 @@ func testObservation(master string) *redischecker.SentinelObservation {
 	obs := &redischecker.SentinelObservation{}
 	if master != "" {
 		obs.Monitored = 3
+		obs.TrackedReplicas = map[string]bool{pod0: false, pod1: false, pod2: false}
 		obs.ElectedHost = replicationPodHostname(newReplicationInstanceForTest(), master)
 	}
 	return obs
@@ -1195,19 +1191,23 @@ func newRunningPodForTest(namespace, name, podIP string, labels map[string]strin
 }
 
 type fakeSentinelInfoClient struct {
-	connectedHosts []string
-	connections    []*redis.ConnectionInfo
-	infoByHost     map[string]map[string]string
-	errByHost      map[string]error
+	replicasByHost   map[string][]string
+	replicaErrByHost map[string]error
+	connectedHosts   []string
+	connections      []*redis.ConnectionInfo
+	infoByHost       map[string]map[string]string
+	errByHost        map[string]error
 }
 
 func (f *fakeSentinelInfoClient) Connect(info *redis.ConnectionInfo) redis.Service {
 	f.connectedHosts = append(f.connectedHosts, info.Host)
 	f.connections = append(f.connections, info)
-	return &fakeSentinelInfoService{info: f.infoByHost[info.Host], err: f.errByHost[info.Host]}
+	return &fakeSentinelInfoService{replicas: f.replicasByHost[info.Host], replicaErr: f.replicaErrByHost[info.Host], info: f.infoByHost[info.Host], err: f.errByHost[info.Host]}
 }
 
 type fakeSentinelInfoService struct {
+	replicas       []string
+	replicaErr     error
 	monitoredGroup string
 	info           map[string]string
 	err            error
@@ -1221,6 +1221,13 @@ func (f *fakeSentinelInfoService) SentinelMaster(_ context.Context, group string
 		return nil, nil
 	}
 	return f.info, nil
+}
+
+func (f *fakeSentinelInfoService) SentinelReplicas(_ context.Context, group string) ([]string, error) {
+	if f.info["name"] != group {
+		return nil, errors.New("unexpected Sentinel master group")
+	}
+	return f.replicas, f.replicaErr
 }
 
 func (f *fakeSentinelInfoService) IsMaster(context.Context) (bool, error) { return false, nil }
