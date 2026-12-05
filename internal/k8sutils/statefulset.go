@@ -16,6 +16,7 @@ import (
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/envs"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/features"
+	redisservice "github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/util"
 	"github.com/banzaicloud/k8s-objectmatcher/patch"
 	"github.com/pkg/errors"
@@ -822,8 +823,18 @@ if [ "$ROLE" = "master" ]; then
         END { print bestSlave }
     ')
 
+    FAILOVER_PORT=${REDIS_PORT}
+    # A proxy can report its own loopback address for the replica connection.
+    if printf '%%s\n' "$BEST_SLAVE" | awk -F '[.]' '
+        /^127([.](0|[1-9][0-9]*)){3}$/ && $2 <= 255 && $3 <= 255 && $4 <= 255 { loopback = 1 }
+        END { exit !loopback }
+    '; then
+        REPLICA_ENDPOINT=$(%s) || exit 0
+        BEST_SLAVE=${REPLICA_ENDPOINT%% *}
+        FAILOVER_PORT=${REPLICA_ENDPOINT##* }
+    fi
     if [ -n "$BEST_SLAVE" ]; then
-        FAILOVER_RESULT=$(redis-cli -h "$BEST_SLAVE" -p ${REDIS_PORT} %s cluster failover 2>&1)
+        FAILOVER_RESULT=$(redis-cli -h "$BEST_SLAVE" -p "$FAILOVER_PORT" %s cluster failover 2>&1)
         case "$FAILOVER_RESULT" in
             OK*) ;;
             *)
@@ -836,7 +847,7 @@ if [ "$ROLE" = "master" ]; then
 
         %s
     fi
-fi`, redisCLIAuthSanitizer, tlsArgs, tlsArgs, tlsArgs, demotionWaitLoop(tlsArgs, waitSeconds, "        "))
+fi`, redisCLIAuthSanitizer, tlsArgs, tlsArgs, redisservice.ClusterReplicaEndpointCommand(tlsArgs), tlsArgs, demotionWaitLoop(tlsArgs, waitSeconds, "        "))
 }
 
 // generateReplicationPreStop generates the preStop script for Redis replication mode.

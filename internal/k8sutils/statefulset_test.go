@@ -221,7 +221,7 @@ func TestGenerateClusterPreStopContent(t *testing.T) {
 	require.NotEmpty(t, script)
 
 	// The hook still triggers a failover to the best slave...
-	assert.Contains(t, script, `redis-cli -h "$BEST_SLAVE" -p ${REDIS_PORT}  cluster failover 2>&1`)
+	assert.Contains(t, script, `redis-cli -h "$BEST_SLAVE" -p "$FAILOVER_PORT"  cluster failover 2>&1`)
 	// ...then waits for the local node to be demoted so the kubelet does not
 	// SIGKILL the old master mid-failover. The wait is bounded by WaitSeconds
 	// and by a wall-clock deadline, not an iteration count: counting iterations
@@ -239,8 +239,6 @@ func TestGenerateClusterPreStopContent(t *testing.T) {
 	assert.Contains(t, script, "OK*) ;;")
 	assert.Contains(t, script, "exit 0")
 
-	// The nine positional Sprintf arguments are all strings but one, so go vet
-	// cannot catch a mis-ordering. Pin the order explicitly.
 	assert.Less(t, strings.Index(script, "BEST_SLAVE=$("), strings.Index(script, "cluster failover"),
 		"the best slave must be selected before the failover is triggered")
 	assert.Less(t, strings.Index(script, "cluster failover"), strings.Index(script, "FAILOVER_RESULT"+`" in`),
@@ -264,12 +262,12 @@ func TestGenerateClusterPreStopThreadsTLSIntoEveryCall(t *testing.T) {
 	for _, want := range []string{
 		fmt.Sprintf(`ROLE=$(redis-cli -h $(hostname) -p ${REDIS_PORT} %s info replication`, tlsArgs),
 		fmt.Sprintf(`BEST_SLAVE=$(redis-cli -h $(hostname) -p ${REDIS_PORT} %s info replication`, tlsArgs),
-		fmt.Sprintf(`redis-cli -h "$BEST_SLAVE" -p ${REDIS_PORT} %s cluster failover`, tlsArgs),
+		fmt.Sprintf(`redis-cli -h "$BEST_SLAVE" -p "$FAILOVER_PORT" %s cluster failover`, tlsArgs),
 		fmt.Sprintf(`NEW_ROLE=$(redis-cli -h $(hostname) -p ${REDIS_PORT} %s info replication`, tlsArgs),
 	} {
 		assert.Contains(t, script, want)
 	}
-	assert.Equal(t, 4, strings.Count(script, "--tls --cert"), "every redis-cli call should be TLS-enabled")
+	assert.Equal(t, strings.Count(script, "redis-cli "), strings.Count(script, "--tls --cert"), "every redis-cli call should be TLS-enabled")
 }
 
 func TestGenerateReplicationPreStopTLS(t *testing.T) {
