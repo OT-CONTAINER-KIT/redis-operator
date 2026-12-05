@@ -2,6 +2,7 @@ package redisreplication
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 
@@ -14,6 +15,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/utils/ptr"
@@ -21,6 +23,52 @@ import (
 )
 
 var _ = Describe("Redis Replication Controller", func() {
+	It("rotates both StatefulSets when Redis or embedded Sentinel credentials change", func() {
+		createSecret := func(name string) *corev1.Secret {
+			GinkgoHelper()
+			secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns}, Data: map[string][]byte{"password": []byte("first")}}
+			Expect(k8sClient.Create(ctx, secret)).To(Succeed())
+			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, secret)).To(Succeed()) })
+			return secret
+		}
+		redisAuth, sentinelAuth := createSecret("master-auth"), createSecret("sentinel-auth")
+		config := func(secret *corev1.Secret) common.KubernetesConfig {
+			return common.KubernetesConfig{
+				Image:                  testutil.DefaultRedisImage,
+				ExistingPasswordSecret: &common.ExistingPasswordSecret{Name: &secret.Name, Key: ptr.To("password")},
+			}
+		}
+		rr := &rrvb2.RedisReplication{
+			ObjectMeta: metav1.ObjectMeta{Name: "sentinel-rotation", Namespace: ns},
+			Spec: rrvb2.RedisReplicationSpec{
+				Size: ptr.To(int32(3)), KubernetesConfig: config(redisAuth),
+				Sentinel: &rrvb2.Sentinel{Size: 3, KubernetesConfig: config(sentinelAuth)},
+			},
+		}
+		Expect(k8sClient.Create(ctx, rr)).To(Succeed())
+		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, rr)).To(Succeed()) })
+		assertVersions := func() {
+			GinkgoHelper()
+			for _, name := range []string{rr.Name, rr.SentinelStatefulSet()} {
+				Eventually(func() (map[string]string, error) {
+					var sts appsv1.StatefulSet
+					if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: name}, &sts); err != nil {
+						return nil, err
+					}
+					var versions map[string]string
+					err := json.Unmarshal([]byte(sts.Spec.Template.Annotations[controllercommon.AnnotationKeySecretVersions]), &versions)
+					return versions, err
+				}, timeout, interval).Should(Equal(map[string]string{redisAuth.Name: redisAuth.ResourceVersion, sentinelAuth.Name: sentinelAuth.ResourceVersion}))
+			}
+		}
+		assertVersions()
+		for _, secret := range []*corev1.Secret{redisAuth, sentinelAuth} {
+			secret.Data["password"] = []byte("second")
+			Expect(k8sClient.Update(ctx, secret)).To(Succeed())
+			assertVersions()
+		}
+	})
+
 	Context("When deploying Redis Replication from testdata", func() {
 		var (
 			redisReplication *rrvb2.RedisReplication
