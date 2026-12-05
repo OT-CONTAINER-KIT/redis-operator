@@ -360,31 +360,36 @@ func (r *Reconciler) reconcileResources(ctx context.Context, instance *rrvb2.Red
 	if err := k8sutils.ReconcileReplicationPodDisruptionBudget(ctx, instance, instance.Spec.PodDisruptionBudget, r.K8sClient); err != nil {
 		return intctrlutil.RequeueAfter(ctx, time.Second*60, "")
 	}
+	if err := r.reconcileSentinelResources(ctx, instance); err != nil {
+		return intctrlutil.RequeueE(ctx, err, "")
+	}
+	return intctrlutil.Reconciled()
+}
+
+func (r *Reconciler) reconcileSentinelResources(ctx context.Context, instance *rrvb2.RedisReplication) error {
 	if !instance.EnableSentinel() {
-		return intctrlutil.Reconciled()
+		return r.reconcileSentinelPodDisruptionBudget(ctx, instance)
 	}
 	svc := newSentinelService(instance)
-	_, err := service.Reconcile(ctx, r.Client, svc, instance)
-	if err != nil {
-		return intctrlutil.RequeueE(ctx, err, "")
+	if _, err := service.Reconcile(ctx, r.Client, svc, instance); err != nil {
+		return err
 	}
 	// The Sentinel pods mount this ConfigMap, so it must exist before them.
 	if instance.Spec.TLS != nil {
 		if _, err := configmap.Reconcile(ctx, r.Client, newSentinelTLSConfigMap(instance), instance); err != nil {
-			return intctrlutil.RequeueE(ctx, err, "")
+			return err
 		}
 	}
 	sts := newSentinelStatefulSet(instance, svc.Name)
 	secrets := common.ReferencedSecrets(instance.Spec.TLS, nil, instance.Spec.KubernetesConfig.ExistingPasswordSecret, instance.Spec.Sentinel.ExistingPasswordSecret)
 	sourceErr := secrets.StampVersions(ctx, r.K8sClient.CoreV1().Secrets(instance.Namespace), sts.Spec.Template.Annotations)
 	if err := client.IgnoreNotFound(sourceErr); err != nil {
-		return intctrlutil.RequeueE(ctx, err, "failed to read embedded Sentinel secrets")
+		return fmt.Errorf("failed to read embedded Sentinel secrets: %w", err)
 	}
-	_, err = statefulset.Reconcile(ctx, r.Client, sts, instance, sourceErr == nil)
-	if err != nil {
-		return intctrlutil.RequeueE(ctx, err, "")
+	if _, err := statefulset.Reconcile(ctx, r.Client, sts, instance, sourceErr == nil); err != nil {
+		return err
 	}
-	return intctrlutil.Reconciled()
+	return r.reconcileSentinelPodDisruptionBudget(ctx, instance)
 }
 
 func (r *Reconciler) configureSentinel(ctx context.Context, inst *rrvb2.RedisReplication, masterPodName string, unreachable []string) error {
