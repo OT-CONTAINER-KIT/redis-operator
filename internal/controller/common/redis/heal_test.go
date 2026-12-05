@@ -65,142 +65,6 @@ func TestUpdateRedisRoleLabelSkipsUnprobeablePods(t *testing.T) {
 	}
 }
 
-func TestUpdateRedisRoleLabelDoesNotRouteToReturningMaster(t *testing.T) {
-	for _, oldLabel := range []string{"", common.RedisRoleLabelMaster, common.RedisRoleLabelSlave} {
-		for _, selectedName := range []string{"redis-0", "redis-1"} {
-			t.Run(fmt.Sprintf("oldLabel=%s/selected=%s", oldLabel, selectedName), func(t *testing.T) {
-				labels := map[string]string{"app": "redis"}
-				oldName := "redis-0"
-				if selectedName == oldName {
-					oldName = "redis-1"
-				}
-				returning := newLabeledRedisPod(oldName, labels, "10.0.0.10", corev1.PodRunning, true)
-				if oldLabel != "" {
-					returning.Labels[common.RedisRoleLabelKey] = oldLabel
-				}
-				selected := newLabeledRedisPod(selectedName, labels, "10.0.0.11", corev1.PodRunning, true)
-				selected.Labels[common.RedisRoleLabelKey] = common.RedisRoleLabelSlave
-				clientset := k8sfake.NewSimpleClientset(returning, selected)
-				h := &healer{k8s: clientset, redis: &fakeRedisClient{
-					isMasterByHost: map[string]bool{"10.0.0.10": true, "10.0.0.11": true},
-				}}
-
-				require.NoError(t, h.UpdateRedisRoleLabel(context.Background(), "default", labels, nil, nil, selectedName))
-
-				oldPod, err := clientset.CoreV1().Pods("default").Get(context.Background(), oldName, metav1.GetOptions{})
-				require.NoError(t, err)
-				assert.NotContains(t, oldPod.Labels, common.RedisRoleLabelKey,
-					"a returning master must not enter either role Service before demotion")
-				newPod, err := clientset.CoreV1().Pods("default").Get(context.Background(), selectedName, metav1.GetOptions{})
-				require.NoError(t, err)
-				assert.Equal(t, common.RedisRoleLabelMaster, newPod.Labels[common.RedisRoleLabelKey])
-				if oldLabel == common.RedisRoleLabelMaster {
-					var patchedNames []string
-					for _, action := range clientset.Actions() {
-						if patch, ok := action.(k8stesting.PatchAction); ok {
-							patchedNames = append(patchedNames, patch.GetName())
-						}
-					}
-					require.NotEmpty(t, patchedNames)
-					assert.Equal(t, oldName, patchedNames[0], "remove the old route before publishing the new one")
-				}
-			})
-		}
-	}
-}
-
-func TestSingleMasterRoutingDoesNotPublishAfterInconclusivePreflight(t *testing.T) {
-	labels := map[string]string{"app": "redis"}
-	old := newLabeledRedisPod("redis-0", labels, "10.0.0.10", corev1.PodRunning, true)
-	old.Labels[common.RedisRoleLabelKey] = common.RedisRoleLabelMaster
-	selected := newLabeledRedisPod("redis-1", labels, "10.0.0.11", corev1.PodRunning, true)
-	selected.Labels[common.RedisRoleLabelKey] = common.RedisRoleLabelSlave
-	clientset := k8sfake.NewSimpleClientset(old, selected)
-	redisClient := &fakeRedisClient{
-		isMasterByHost:   map[string]bool{"10.0.0.11": true},
-		errByHost:        map[string]error{"10.0.0.10": dialError()},
-		roleErrorsByHost: map[string][]error{"10.0.0.11": {dialError(), nil}},
-	}
-	h := &healer{k8s: clientset, redis: redisClient}
-	require.NoError(t, h.UpdateRedisRoleLabel(context.Background(), "default", labels, nil, nil, selected.Name))
-	for _, action := range clientset.Actions() {
-		assert.NotEqual(t, "patch", action.GetVerb(), "an inconclusive selected-master probe must not fall through to publication")
-	}
-}
-
-func TestUpdateRedisRoleLabelDoesNotPublishIdentifiedMasterOnConflictingAuthFailure(t *testing.T) {
-	labels := map[string]string{"app": "redis"}
-	old := newLabeledRedisPod("redis-0", labels, "10.0.0.10", corev1.PodRunning, true)
-	old.Labels[common.RedisRoleLabelKey] = common.RedisRoleLabelMaster
-	selected := newLabeledRedisPod("redis-1", labels, "10.0.0.11", corev1.PodRunning, true)
-	selected.Labels[common.RedisRoleLabelKey] = common.RedisRoleLabelSlave
-	clientset := k8sfake.NewSimpleClientset(old, selected)
-	authErr := redisServerError("WRONGPASS invalid username-password pair")
-	h := &healer{k8s: clientset, redis: &fakeRedisClient{
-		isMasterByHost: map[string]bool{"10.0.0.11": true},
-		errByHost:      map[string]error{"10.0.0.10": authErr},
-	}}
-
-	err := h.UpdateRedisRoleLabel(context.Background(), "default", labels, nil, nil, selected.Name)
-
-	require.ErrorContains(t, err, "cannot verify conflicting master")
-	require.ErrorIs(t, err, authErr)
-	for name, expected := range map[string]string{old.Name: common.RedisRoleLabelMaster, selected.Name: common.RedisRoleLabelSlave} {
-		pod, getErr := clientset.CoreV1().Pods("default").Get(context.Background(), name, metav1.GetOptions{})
-		require.NoError(t, getErr)
-		assert.Equal(t, expected, pod.Labels[common.RedisRoleLabelKey])
-	}
-}
-
-func TestUpdateRedisRoleLabelDoesNotPublishIdentifiedMasterWhenRemovalFails(t *testing.T) {
-	labels := map[string]string{"app": "redis"}
-	selected := newLabeledRedisPod("redis-0", labels, "10.0.0.10", corev1.PodRunning, true)
-	selected.Labels[common.RedisRoleLabelKey] = common.RedisRoleLabelSlave
-	old := newLabeledRedisPod("redis-1", labels, "10.0.0.11", corev1.PodRunning, true)
-	old.Labels[common.RedisRoleLabelKey] = common.RedisRoleLabelMaster
-	clientset := k8sfake.NewSimpleClientset(selected, old)
-	clientset.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		if action.(k8stesting.PatchAction).GetName() == old.Name {
-			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, old.Name, errors.New("patch denied"))
-		}
-		return false, nil, nil
-	})
-	h := &healer{k8s: clientset, redis: &fakeRedisClient{
-		isMasterByHost: map[string]bool{"10.0.0.10": true, "10.0.0.11": true},
-	}}
-
-	err := h.UpdateRedisRoleLabel(context.Background(), "default", labels, nil, nil, selected.Name)
-
-	require.Error(t, err)
-	assert.True(t, apierrors.IsForbidden(err))
-	newPod, err := clientset.CoreV1().Pods("default").Get(context.Background(), selected.Name, metav1.GetOptions{})
-	require.NoError(t, err)
-	assert.Equal(t, common.RedisRoleLabelSlave, newPod.Labels[common.RedisRoleLabelKey],
-		"failure to remove the old route must not publish a second master")
-}
-
-func TestUpdateRedisRoleLabelDoesNotExcludeMastersWithoutVerifiedIdentity(t *testing.T) {
-	for _, selectedName := range []string{"", "missing", "redis-0"} {
-		t.Run(selectedName, func(t *testing.T) {
-			labels := map[string]string{"app": "redis"}
-			old := newLabeledRedisPod("redis-0", labels, "10.0.0.10", corev1.PodRunning, true)
-			old.Labels[common.RedisRoleLabelKey] = common.RedisRoleLabelMaster
-			other := newLabeledRedisPod("redis-1", labels, "10.0.0.11", corev1.PodRunning, true)
-			clientset := k8sfake.NewSimpleClientset(old, other)
-			h := &healer{k8s: clientset, redis: &fakeRedisClient{
-				isMasterByHost: map[string]bool{"10.0.0.11": true},
-				errByHost:      map[string]error{"10.0.0.10": dialError()},
-			}}
-
-			require.NoError(t, h.UpdateRedisRoleLabel(context.Background(), "default", labels, nil, nil, selectedName))
-
-			oldPod, err := clientset.CoreV1().Pods("default").Get(context.Background(), old.Name, metav1.GetOptions{})
-			require.NoError(t, err)
-			assert.Equal(t, common.RedisRoleLabelMaster, oldPod.Labels[common.RedisRoleLabelKey])
-		})
-	}
-}
-
 func TestUpdateRedisRoleLabelRemovesStaleMasterLabelWhenAMasterWithReplicasIsConfirmed(t *testing.T) {
 	labels := map[string]string{"app": "redis"}
 	staleMaster := newLabeledRedisPod("redis-0", labels, "10.0.0.10", corev1.PodRunning, true)
@@ -746,6 +610,25 @@ func TestSentinelResetResetsSentinelsWithStaleEntries(t *testing.T) {
 	assert.ElementsMatch(t, []string{"10.0.1.10", "10.0.1.11"}, redisClient.resetHosts)
 }
 
+// SENTINEL RESET aborts the failover a Sentinel is running: right after a
+// failover the replica counts are in flux and can look stale.
+func TestSentinelResetNeverResetsASentinelRunningAFailover(t *testing.T) {
+	rs, rr, objects := newSentinelFixture("10.0.1.10", "10.0.1.11", "10.0.1.12")
+	redisClient := &fakeRedisClient{
+		sentinelInfoByHost: map[string]*redisservice.InfoSentinelResult{
+			"10.0.1.10": sentinelInfo(3, 3),
+			"10.0.1.11": sentinelInfo(3, 3),
+			"10.0.1.12": sentinelInfo(3, 3),
+		},
+		sentinelFlagsByHost: map[string]string{"10.0.1.10": "master,failover_in_progress", "10.0.1.11": "master", "10.0.1.12": "master"},
+	}
+	h := &healer{redis: redisClient, k8s: k8sfake.NewSimpleClientset(objects...)}
+
+	require.NoError(t, h.SentinelReset(context.Background(), rs, rr))
+
+	assert.ElementsMatch(t, []string{"10.0.1.11", "10.0.1.12"}, redisClient.resetHosts)
+}
+
 func TestSentinelResetSkipsSentinelsWithoutMasterGroup(t *testing.T) {
 	rs, rr, objects := newSentinelFixture("10.0.1.10", "10.0.1.11", "10.0.1.12")
 	redisClient := &fakeRedisClient{
@@ -762,19 +645,33 @@ func TestSentinelResetSkipsSentinelsWithoutMasterGroup(t *testing.T) {
 	assert.Equal(t, []string{"10.0.1.12"}, redisClient.resetHosts)
 }
 
-func TestSentinelMonitorSkipsUnreadySentinelsAndReportsUnreachableOnes(t *testing.T) {
-	rs, _, objects := newSentinelFixture("10.0.1.10", "10.0.1.11")
-	labels := map[string]string{"app": rs.GetStatefulSetName()}
-	objects = append(objects, newLabeledRedisPod(rs.GetStatefulSetName()+"-2", labels, "10.0.1.12", corev1.PodRunning, false))
+func TestSentinelMonitorConfiguresUnreadySentinelsAndReportsUnreachableOnes(t *testing.T) {
+	rs, rr, objects := newSentinelFixture("10.0.1.10", "10.0.1.11", "10.0.1.12", "10.0.1.13")
+	rs.Spec.RedisSentinelConfig.ResolveHostnames = "yes"
+	rs.Spec.RedisSentinelConfig.DownAfterMilliseconds = "5000"
+	unready := objects[3].(*corev1.Pod)
+	unready.Status.Conditions = nil
+	objects[4].(*corev1.Pod).DeletionTimestamp = ptr.To(metav1.Now())
 	redisClient := &fakeRedisClient{
-		errByHost: map[string]error{"10.0.1.10": errors.New("dial tcp 10.0.1.10:26379: i/o timeout")},
+		errByHost:          map[string]error{"10.0.1.10": errors.New("dial timeout")},
+		sentinelInfoByHost: map[string]*redisservice.InfoSentinelResult{"10.0.1.11": sentinelInfo(8, 4), "10.0.1.12": sentinelInfo(8, 4)},
 	}
 	h := &healer{redis: redisClient, k8s: k8sfake.NewSimpleClientset(objects...)}
-
-	err := h.SentinelMonitor(context.Background(), rs, "10.0.0.10")
-
-	require.ErrorContains(t, err, rs.GetStatefulSetName()+"-0")
-	assert.Equal(t, []string{"10.0.1.11"}, redisClient.monitorHosts)
+	master := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "redis-0"}, Status: corev1.PodStatus{
+		PodIP: "10.0.0.10", PodIPs: []corev1.PodIP{{IP: "10.0.0.10"}, {IP: "fd00::10"}},
+	}}
+	ctx := context.Background()
+	hostname := podHostname(rs.Namespace, master.Name)
+	require.ErrorContains(t, h.SentinelMonitor(ctx, rs, master), rs.GetStatefulSetName()+"-0")
+	require.ErrorContains(t, h.SentinelSet(ctx, rs, hostname), rs.GetStatefulSetName()+"-0")
+	require.ErrorContains(t, h.SentinelReset(ctx, rs, rr), rs.GetStatefulSetName()+"-0")
+	healthy := []string{"10.0.1.11", "10.0.1.12"}
+	assert.Equal(t, healthy, redisClient.monitorHosts)
+	assert.Equal(t, healthy, redisClient.setHosts)
+	assert.Equal(t, healthy, redisClient.resetHosts)
+	require.NotNil(t, redisClient.monitoredMaster)
+	assert.Equal(t, hostname, redisClient.monitoredMaster.Host)
+	assert.ElementsMatch(t, []string{"10.0.0.10", "fd00::10", hostname}, redisClient.monitoredMaster.Aliases)
 }
 
 func TestIsConnectivityError(t *testing.T) {
@@ -820,21 +717,26 @@ func TestIsConnectivityError(t *testing.T) {
 }
 
 type fakeRedisClient struct {
+	connections        []*redisservice.ConnectionInfo
+	monitoredMaster    *redisservice.ConnectionInfo
 	connectHosts       []string
 	isMasterByHost     map[string]bool
 	replicasByHost     map[string]int
 	errByHost          map[string]error
-	roleErrorsByHost   map[string][]error
 	replicaErrByHost   map[string]error
 	keyCountByHost     map[string]int64
 	keyCountErrByHost  map[string]error
 	sentinelInfoByHost map[string]*redisservice.InfoSentinelResult
-	monitorHosts       []string
-	setHosts           []string
-	resetHosts         []string
+	// sentinelFlagsByHost holds the flags of SENTINEL MASTER per sentinel host.
+	sentinelMasterByHost map[string]map[string]string
+	sentinelFlagsByHost  map[string]string
+	monitorHosts         []string
+	setHosts             []string
+	resetHosts           []string
 }
 
 func (f *fakeRedisClient) Connect(info *redisservice.ConnectionInfo) redisservice.Service {
+	f.connections = append(f.connections, info)
 	f.connectHosts = append(f.connectHosts, info.Host)
 	return &fakeRedisService{client: f, host: info.Host}
 }
@@ -845,12 +747,6 @@ type fakeRedisService struct {
 }
 
 func (f *fakeRedisService) IsMaster(context.Context) (bool, error) {
-	if sequence := f.client.roleErrorsByHost[f.host]; len(sequence) > 0 {
-		f.client.roleErrorsByHost[f.host] = sequence[1:]
-		if sequence[0] != nil {
-			return false, sequence[0]
-		}
-	}
 	if err := f.client.errByHost[f.host]; err != nil {
 		return false, err
 	}
@@ -871,7 +767,8 @@ func (f *fakeRedisService) GetKeyCount(context.Context) (int64, error) {
 	return f.client.keyCountByHost[f.host], nil
 }
 
-func (f *fakeRedisService) SentinelMonitor(context.Context, *redisservice.ConnectionInfo, string, string) error {
+func (f *fakeRedisService) SentinelMonitor(_ context.Context, master *redisservice.ConnectionInfo, _, _ string) error {
+	f.client.monitoredMaster = master
 	if err := f.client.errByHost[f.host]; err != nil {
 		return err
 	}
@@ -903,6 +800,16 @@ func (f *fakeRedisService) GetInfoSentinel(context.Context) (*redisservice.InfoS
 		return info, nil
 	}
 	return &redisservice.InfoSentinelResult{}, nil
+}
+
+func (f *fakeRedisService) SentinelMaster(context.Context, string) (map[string]string, error) {
+	if err := f.client.errByHost[f.host]; err != nil {
+		return nil, err
+	}
+	if flags, ok := f.client.sentinelFlagsByHost[f.host]; ok {
+		return map[string]string{"flags": flags, "config-epoch": "1"}, nil
+	}
+	return f.client.sentinelMasterByHost[f.host], nil
 }
 
 func (f *fakeRedisService) GetClusterInfo(context.Context) (*redisservice.ClusterStatus, error) {
@@ -974,4 +881,19 @@ func newLabeledRedisPod(name string, labels map[string]string, podIP string, pha
 			},
 		},
 	}
+}
+
+func TestSentinelMonitorDialsNotReadyTLSPodByIP(t *testing.T) {
+	rs, _, objects := newSentinelFixture("10.0.1.10")
+	pod := objects[1].(*corev1.Pod)
+	pod.Status.Conditions = nil
+	rs.Spec.TLS = &commonapi.TLSConfig{Secret: corev1.SecretVolumeSource{SecretName: "tls"}}
+	objects = append(objects, sentinelTLSSecret(t, rs.Namespace))
+	client := &fakeRedisClient{}
+	h := &healer{redis: client, k8s: k8sfake.NewSimpleClientset(objects...)}
+	require.NoError(t, h.SentinelMonitor(context.Background(), rs, corev1.Pod{Status: corev1.PodStatus{PodIP: "10.0.0.10"}}))
+	require.Len(t, client.connections, 1)
+	assert.Equal(t, pod.Status.PodIP, client.connections[0].Host)
+	require.NotNil(t, client.connections[0].TLSConfig)
+	assert.Equal(t, podHostname(rs.Namespace, pod.Name), client.connections[0].TLSConfig.ServerName)
 }

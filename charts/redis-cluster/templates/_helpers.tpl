@@ -30,11 +30,17 @@ affinity:
 tolerations:
   {{- toYaml .tolerations | nindent 2 }}
 {{- end }}
-{{- if .pdb.enabled  }}
+{{- if .pdb.enabled }}
 pdb:
   enabled: {{ .pdb.enabled }}
-  maxUnavailable: {{ .pdb.maxUnavailable }}
-  minAvailable: {{ .pdb.minAvailable }}
+{{- if and (not (hasKey .pdb "maxUnavailable")) (kindIs "invalid" .pdb.minAvailable) }}
+  maxUnavailable: 1
+{{- end }}
+{{- range $key, $value := pick .pdb "minAvailable" "maxUnavailable" }}
+{{- if not (kindIs "invalid" $value) }}
+  {{ $key }}: {{ $value }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- if .nodeSelector }}
 nodeSelector:

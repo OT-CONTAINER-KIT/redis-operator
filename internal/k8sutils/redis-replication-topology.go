@@ -3,10 +3,9 @@ package k8sutils
 import (
 	"context"
 	"strconv"
-	"time"
 
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
-	rediscli "github.com/redis/go-redis/v9"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -35,24 +34,20 @@ func (t RedisReplicationTopology) Observed() int {
 	return len(t.Masters) + len(t.Slaves)
 }
 
+// IsStatefulSetPod verifies controller ownership, including UID-less test fixtures.
+func IsStatefulSetPod(pod *corev1.Pod, sts *appsv1.StatefulSet) bool {
+	if sts.UID == "" {
+		return metav1.GetControllerOf(pod) == nil
+	}
+	return metav1.IsControlledBy(pod, sts)
+}
+
 // GetRedisReplicationTopology probes every replication pod for its role.
 // Pods that cannot be probed are reported in Unobserved instead of failing
 // the whole sweep, so a single crashed pod does not block reconciliation.
 func GetRedisReplicationTopology(ctx context.Context, cl kubernetes.Interface, cr *rrvb2.RedisReplication) (RedisReplicationTopology, error) {
 	return getRedisReplicationTopology(ctx, cl, cr, func(ctx context.Context, pod *corev1.Pod) (string, error) {
 		redisClient := configureRedisReplicationClientForPod(ctx, cl, cr, pod)
-		if cr.EnableSentinel() && cr.Status.MasterNode != "" {
-			// A failed peer must not pin the routing reconciliation until Sentinel
-			// has already demoted it and disconnected its application clients.
-			opts := *redisClient.Options()
-			_ = redisClient.Close()
-			opts.DialTimeout = time.Second
-			opts.ReadTimeout = time.Second
-			opts.WriteTimeout = time.Second
-			opts.ContextTimeoutEnabled = true
-			opts.MaxRetries = -1
-			redisClient = rediscli.NewClient(&opts)
-		}
 		defer redisClient.Close()
 
 		return checkRedisServerRole(ctx, redisClient, pod.Name)
@@ -103,7 +98,7 @@ func getRedisReplicationTopology(ctx context.Context, cl kubernetes.Interface, c
 			return RedisReplicationTopology{}, err
 		}
 
-		if !IsRedisPodProbeable(pod) {
+		if !IsStatefulSetPod(pod, statefulset) || !IsRedisPodProbeable(pod) {
 			log.FromContext(ctx).V(1).Info("Redis pod is not Running and Ready, skipping role probe", "pod", podName)
 			topology.Unobserved = append(topology.Unobserved, podName)
 			continue
@@ -120,16 +115,20 @@ func getRedisReplicationTopology(ctx context.Context, cl kubernetes.Interface, c
 			topology.Unobserved = append(topology.Unobserved, podName)
 			continue
 		}
-		switch podRole {
-		case redisRoleMaster:
-			topology.Masters = append(topology.Masters, podName)
-		case redisRoleSlave:
-			topology.Slaves = append(topology.Slaves, podName)
-		default:
-			log.FromContext(ctx).Info("Redis pod reported an unknown role, skipping pod", "pod", podName, "role", podRole)
-			topology.Unobserved = append(topology.Unobserved, podName)
-		}
+		topology.recordRole(ctx, podName, podRole)
 	}
 
 	return topology, nil
+}
+
+func (t *RedisReplicationTopology) recordRole(ctx context.Context, name, role string) {
+	switch role {
+	case redisRoleMaster:
+		t.Masters = append(t.Masters, name)
+	case redisRoleSlave:
+		t.Slaves = append(t.Slaves, name)
+	default:
+		log.FromContext(ctx).Info("Redis pod reported an unknown role", "pod", name, "role", role)
+		t.Unobserved = append(t.Unobserved, name)
+	}
 }

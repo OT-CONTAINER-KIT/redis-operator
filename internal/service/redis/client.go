@@ -6,9 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	rediscli "github.com/redis/go-redis/v9"
 )
@@ -19,14 +20,13 @@ const (
 
 type ConnectionInfo struct {
 	// Host is the IP address or hostname for connection
-	Host string
+	Host    string
+	Aliases []string
 	// Port is the port for redis or sentinel
 	Port     string
 	Password string
 	// TLSConfig configuration, nil means TLS is disabled
 	TLSConfig *tls.Config
-	// ProbeTimeout bounds role queries on a failed pod without changing maintenance operations.
-	ProbeTimeout time.Duration
 }
 
 // ClusterStatus cluster status information, including the number of assigned slots
@@ -37,6 +37,25 @@ type ClusterStatus struct {
 // GetAddress returns the connection address
 func (c *ConnectionInfo) GetAddress() string {
 	return net.JoinHostPort(c.Host, c.Port)
+}
+
+// NormalizeHost returns the canonical IP address or DNS name used to match Sentinel reports.
+func NormalizeHost(host string) string {
+	host = strings.TrimSuffix(host, ".")
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Unmap().String()
+	}
+	return strings.ToLower(host)
+}
+
+// MatchesHost reports whether Sentinel resolved the master to one of its known addresses.
+func (c *ConnectionInfo) MatchesHost(host string) bool {
+	host = NormalizeHost(host)
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		return false
+	}
+	matches := func(alias string) bool { return NormalizeHost(alias) == host }
+	return matches(c.Host) || slices.ContainsFunc(c.Aliases, matches)
 }
 
 type Client interface {
@@ -63,6 +82,9 @@ type Service interface {
 	SentinelSet(ctx context.Context, masterGroupName, key, value string) error
 	SentinelReset(ctx context.Context, masterGroupName string) error
 	GetInfoSentinel(ctx context.Context) (*InfoSentinelResult, error)
+	// SentinelMaster returns the fields of SENTINEL MASTER masterGroupName
+	// (ip, quorum, flags...), or nil when the sentinel does not monitor it.
+	SentinelMaster(ctx context.Context, masterGroupName string) (map[string]string, error)
 	GetClusterInfo(ctx context.Context) (*ClusterStatus, error)
 }
 
@@ -114,13 +136,6 @@ func (s *service) createClient() *rediscli.Client {
 	if s.connectionInfo.TLSConfig != nil {
 		opts.TLSConfig = s.connectionInfo.TLSConfig
 	}
-	if s.connectionInfo.ProbeTimeout > 0 {
-		opts.DialTimeout = s.connectionInfo.ProbeTimeout
-		opts.ReadTimeout = s.connectionInfo.ProbeTimeout
-		opts.WriteTimeout = s.connectionInfo.ProbeTimeout
-		opts.ContextTimeoutEnabled = true
-		opts.MaxRetries = -1
-	}
 	return rediscli.NewClient(opts)
 }
 
@@ -135,50 +150,52 @@ func (c *service) GetInfoSentinel(ctx context.Context) (*InfoSentinelResult, err
 	if err != nil {
 		return nil, err
 	}
+	return parseInfoSentinel(result), nil
+}
 
+func parseInfoSentinel(result string) *InfoSentinelResult {
 	info := &InfoSentinelResult{}
-
-	// Parse sentinel section
 	// Expected format: master0:name=myMaster,status=ok,address=10.233.93.209:6379,slaves=2,sentinels=1
 	for _, line := range strings.Split(result, "\r\n") {
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if strings.HasPrefix(line, "master") && strings.Contains(line, ":") {
-			parts := strings.SplitN(line, ":", 2)
-			if len(parts) != 2 {
-				continue
-			}
-
-			masterData := make(map[string]string)
-			for _, pair := range strings.Split(parts[1], ",") {
-				kv := strings.SplitN(pair, "=", 2)
-				if len(kv) == 2 {
-					masterData[kv[0]] = kv[1]
-				}
-			}
-
-			master := SentinelMasterInfo{
-				Name:    masterData["name"],
-				Status:  masterData["status"],
-				Address: masterData["address"],
-			}
-			if slavesStr, ok := masterData["slaves"]; ok {
-				if slaves, err := strconv.Atoi(slavesStr); err == nil {
-					master.Slaves = slaves
-				}
-			}
-			if sentinelsStr, ok := masterData["sentinels"]; ok {
-				if sentinels, err := strconv.Atoi(sentinelsStr); err == nil {
-					master.Sentinels = sentinels
-				}
-			}
-
+		if master, ok := parseSentinelMasterLine(line); ok {
 			info.Masters = append(info.Masters, master)
 		}
 	}
+	return info
+}
 
-	return info, nil
+func parseSentinelMasterLine(line string) (SentinelMasterInfo, bool) {
+	if !strings.HasPrefix(line, "master") {
+		return SentinelMasterInfo{}, false
+	}
+	_, rest, ok := strings.Cut(line, ":")
+	if !ok {
+		return SentinelMasterInfo{}, false
+	}
+
+	masterData := parseCommaFields(rest)
+	master := SentinelMasterInfo{
+		Name:    masterData["name"],
+		Status:  masterData["status"],
+		Address: masterData["address"],
+	}
+	if slaves, err := strconv.Atoi(masterData["slaves"]); err == nil {
+		master.Slaves = slaves
+	}
+	if sentinels, err := strconv.Atoi(masterData["sentinels"]); err == nil {
+		master.Sentinels = sentinels
+	}
+	return master, true
+}
+
+func parseCommaFields(raw string) map[string]string {
+	fields := make(map[string]string)
+	for _, pair := range strings.Split(raw, ",") {
+		if k, v, ok := strings.Cut(pair, "="); ok {
+			fields[k] = v
+		}
+	}
+	return fields
 }
 
 func (c *service) SentinelSet(ctx context.Context, masterGroupName, key, value string) error {
@@ -218,86 +235,51 @@ func (c *service) SentinelReset(ctx context.Context, masterGroupName string) err
 }
 
 func (c *service) SentinelMonitor(ctx context.Context, master *ConnectionInfo, masterGroupName, quorum string) error {
-	var (
-		cmd *rediscli.BoolCmd
-		err error
-	)
-
 	client := c.createClient()
 	if client == nil {
 		return nil
 	}
 	defer client.Close()
+	return sentinelMonitor(ctx, client, master, masterGroupName, quorum)
+}
 
-	masterExists := false
-	masterCheckCmd := rediscli.NewSliceCmd(ctx, "SENTINEL", "MASTER", masterGroupName)
-	if err = client.Process(ctx, masterCheckCmd); err == nil {
-		if err = masterCheckCmd.Err(); err == nil {
-			masterExists = true
-			result, _ := masterCheckCmd.Result()
-			var monitoredHost, monitoredPort string
-			for i := 0; i+1 < len(result); i += 2 {
-				key, ok := result[i].(string)
-				if !ok {
-					continue
-				}
-				var val string
-				switch v := result[i+1].(type) {
-				case string:
-					val = v
-				case []byte:
-					val = string(v)
-				default:
-					continue
-				}
-				switch key {
-				case "ip":
-					monitoredHost = val
-				case "port":
-					monitoredPort = val
-				}
-			}
-			if monitoredHost == master.Host && monitoredPort == master.Port {
-				return nil
-			}
-		}
-	}
-
-	// Only remove if master was already being monitored (with wrong host/port).
-	// On first-time setup, SENTINEL REMOVE would fail with "ERR No such master
-	// with that name" and prevent SENTINEL MONITOR from ever being called.
-	if masterExists {
-		cmd = rediscli.NewBoolCmd(ctx, "SENTINEL", "REMOVE", masterGroupName)
-		err = client.Process(ctx, cmd)
-		if err != nil {
-			return err
-		}
-		if err = cmd.Err(); err != nil {
-			return err
-		}
-	}
-
-	cmd = rediscli.NewBoolCmd(ctx, "SENTINEL", "MONITOR", masterGroupName, master.Host, master.Port, quorum)
-	err = client.Process(ctx, cmd)
+// sentinelMonitor points the Sentinel at master, and leaves it alone when it
+// already monitors that address. A Sentinel that cannot tell what it monitors
+// is left alone too: it may already monitor the group, and SENTINEL MONITOR
+// would then fail with "Duplicate master name" on every retry.
+func sentinelMonitor(ctx context.Context, client *rediscli.Client, master *ConnectionInfo, masterGroupName, quorum string) error {
+	monitored, err := sentinelMaster(ctx, client, masterGroupName)
 	if err != nil {
-		return err
+		return fmt.Errorf("read the master sentinel monitors: %w", err)
 	}
-	if err = cmd.Err(); err != nil {
-		return err
-	}
-
-	if master.Password != "" {
-		cmd = rediscli.NewBoolCmd(ctx, "SENTINEL", "SET", masterGroupName, "auth-pass", master.Password)
-		err = client.Process(ctx, cmd)
-		if err != nil {
-			return err
-		}
-		if err = cmd.Err(); err != nil {
+	if monitored != nil {
+		done, err := removeMismatchedMonitor(ctx, client, monitored, master, masterGroupName)
+		if err != nil || done {
 			return err
 		}
 	}
+	if err := client.Do(ctx, "SENTINEL", "MONITOR", masterGroupName, master.Host, master.Port, quorum).Err(); err != nil {
+		return err
+	}
+	if master.Password == "" {
+		return nil
+	}
+	return client.Do(ctx, "SENTINEL", "SET", masterGroupName, "auth-pass", master.Password).Err()
+}
 
-	return nil
+func removeMismatchedMonitor(ctx context.Context, client *rediscli.Client, monitored map[string]string, master *ConnectionInfo, masterGroupName string) (bool, error) {
+	if SentinelFailoverInProgress(monitored) {
+		return true, nil
+	}
+	ip, hasIP := monitored["ip"]
+	port, hasPort := monitored["port"]
+	if !hasIP || !hasPort || port == "" {
+		return false, fmt.Errorf("read the master sentinel monitors: incomplete reply missing ip or port")
+	}
+	if port == master.Port && master.MatchesHost(ip) {
+		return true, nil
+	}
+	return false, client.Do(ctx, "SENTINEL", "REMOVE", masterGroupName).Err()
 }
 
 func (c *service) IsMaster(ctx context.Context) (bool, error) {
@@ -403,4 +385,24 @@ func (c *service) GetClusterInfo(ctx context.Context) (*ClusterStatus, error) {
 	}
 
 	return status, nil
+}
+
+func (c *service) SentinelMaster(ctx context.Context, masterGroupName string) (map[string]string, error) {
+	client := c.createClient()
+	if client == nil {
+		return nil, nil
+	}
+	defer client.Close()
+	return sentinelMaster(ctx, client, masterGroupName)
+}
+
+// SentinelFailoverInProgress reports whether the fields of SENTINEL MASTER
+// flag a failover led by that sentinel.
+func SentinelFailoverInProgress(sentinelMaster map[string]string) bool {
+	for _, flag := range strings.Split(sentinelMaster["flags"], ",") {
+		if flag == "failover_in_progress" {
+			return true
+		}
+	}
+	return false
 }
