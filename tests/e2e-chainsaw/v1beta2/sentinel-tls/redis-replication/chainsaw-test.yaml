@@ -4,6 +4,9 @@ apiVersion: chainsaw.kyverno.io/v1alpha1
 kind: Test
 metadata:
   name: sentinel-tls-redis-replication
+  labels:
+    e2e.redis.opstreelabs.in/scope: replication
+    e2e.redis.opstreelabs.in/sentinel: "true"
 spec:
   steps:
     - name: Deploy a TLS RedisReplication with the embedded Sentinel

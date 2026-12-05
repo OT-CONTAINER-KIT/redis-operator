@@ -11,7 +11,6 @@ permissions:
   contents: read
 
 env:
-  GOLANG_VERSION: 1.25.0
   APPLICATION_NAME: redis-operator
   DockerImagName: docker.io/opstree/redis-operator
   BuildDocs: true
@@ -28,7 +27,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: ${{ env.GOLANG_VERSION }}
+          go-version-file: go.mod
           cache: false
 
       - name: Get golangci-lint version from Makefile
@@ -55,7 +54,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: ${{ env.GOLANG_VERSION }}
+          go-version-file: go.mod
       - name: Install integration test dependencies
         run: make integration-test-setup
       - name: Run Go Tests with coverage
@@ -171,7 +170,7 @@ jobs:
       - name: Setup Go Environment
         uses: actions/setup-go@v5
         with:
-          go-version: ${{ env.GOLANG_VERSION }}
+          go-version-file: go.mod
       - name: Set GOARCH
         run: echo "GOARCH=${{ matrix.arch }}" >> $GITHUB_ENV
       - name: Build Go Binary
@@ -226,26 +225,63 @@ jobs:
     needs: [lint, validate_yaml]
     name: E2E Test
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Select E2E tests
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          FORCE_FULL: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'e2e/full') }}
+        run: |
+          if [[ "$FORCE_FULL" != "true" && -n "$PR_NUMBER" ]]; then
+            if live_full=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '[.labels[].name] | index("e2e/full") != null' 2>/dev/null) && [[ "$live_full" == "true" ]]; then
+              FORCE_FULL=true
+            fi
+          fi
+
+          FORCE_FLAG=()
+          if [[ "$FORCE_FULL" == "true" ]]; then
+            FORCE_FLAG=(--force-full)
+          fi
+          go run ./hack/e2e-selector --base-ref "${BASE_SHA}" "${FORCE_FLAG[@]}" \
+            --github-output "$GITHUB_OUTPUT" --github-step-summary "$GITHUB_STEP_SUMMARY"
+
       - name: Build Dockerfile
+        if: steps.select.outputs.mode != 'skip'
         run: docker build . --file Dockerfile --tag redis-operator:e2e
       - name: Install Cosign
+        if: steps.select.outputs.mode != 'skip'
         uses: sigstore/cosign-installer@v3.9.2
       - name: Install chainsaw
+        if: steps.select.outputs.mode != 'skip'
         uses: kyverno/action-install-chainsaw@v0.2.13
         with:
           verify: true
       - name: Check install
+        if: steps.select.outputs.mode != 'skip'
         run: chainsaw version
       - name: Install kubectl
+        if: steps.select.outputs.mode != 'skip'
         run: |
           curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
           chmod +x kubectl
           sudo mv kubectl /usr/local/bin/
 
       - name: Create k8s Kind Cluster
+        if: steps.select.outputs.mode != 'skip'
         uses: helm/kind-action@v1.12.0
         with:
           config: tests/_config/kind-config.yaml
@@ -254,6 +290,7 @@ jobs:
       # NOTE: This is a workaround for the issue where the default storage class does not support volume expansion.
       # Since we don't require PVC resizing (unlike physical disks), we can simply ensure that the requested PVC size is met.
       - name: Setup k8s Kind Cluster
+        if: steps.select.outputs.mode != 'skip'
         run: |
           DEFAULT_SC=$(kubectl get storageclass -o=jsonpath='{.items[?(@.metadata.annotations.storageclass\.kubernetes\.io/is-default-class=="true")].metadata.name}')
           kubectl patch storageclass $DEFAULT_SC -p '{"allowVolumeExpansion": true}'          
@@ -262,14 +299,17 @@ jobs:
           kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.18.2/cert-manager.yaml
 
       - name: Load Docker image into Kind
+        if: steps.select.outputs.mode != 'skip'
         run: |
           kubectl cluster-info --context kind-kind
           kind load docker-image redis-operator:e2e --name kind
 
       - name: Preload test images into Kind
+        if: steps.select.outputs.mode != 'skip'
         run: ./hack/preload-e2e-images.sh kind
 
       - name: Install Redis Operator
+        if: steps.select.outputs.mode != 'skip'
         run: |
           make deploy IMG=redis-operator:e2e
           kubectl set env deployment/redis-operator-redis-operator -n redis-operator-system INIT_CONTAINER_IMAGE=redis-operator:e2e FEATURE_GATES=GenerateConfigInInitContainer=true MAX_CONCURRENT_RECONCILES=10
@@ -283,6 +323,7 @@ jobs:
             -p '{"spec":{"template":{"spec":{"containers":[{"name":"manager","resources":{"limits":{"cpu":null}}}]}}}}'
 
       - name: Wait for Redis Operator to be ready
+        if: steps.select.outputs.mode != 'skip'
         run: |
           kubectl wait --for=condition=available --timeout=300s deployment/redis-operator-redis-operator -n redis-operator-system
 
@@ -299,4 +340,12 @@ jobs:
       #     detached: true
 
       - name: Run chainsaw test
-        run: chainsaw test --test-dir ./tests/e2e-chainsaw/v1beta2 --config tests/_config/chainsaw-configuration.yaml
+        if: steps.select.outputs.mode != 'skip'
+        env:
+          SELECTED_DIRS: ${{ steps.select.outputs.test_dirs }}
+        run: |
+          TEST_DIRS=()
+          while IFS= read -r dir; do
+            [[ -n "$dir" ]] && TEST_DIRS+=(--test-dir "$dir")
+          done <<< "$SELECTED_DIRS"
+          chainsaw test "${TEST_DIRS[@]}" --config tests/_config/chainsaw-configuration.yaml

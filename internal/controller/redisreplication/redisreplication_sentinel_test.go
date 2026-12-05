@@ -277,37 +277,8 @@ func TestBuildSentinelContainerProbes(t *testing.T) {
 }
 
 func TestBuildSentinelEnv(t *testing.T) {
-	redisSecret := &commonapi.ExistingPasswordSecret{
-		Name: ptr.To("redis-secret"),
-		Key:  ptr.To("redis-password"),
-	}
-	sentinelSecret := &commonapi.ExistingPasswordSecret{
-		Name: ptr.To("sentinel-secret"),
-		Key:  ptr.To("sentinel-password"),
-	}
-
-	newRR := func(redisPwd, sentinelPwd *commonapi.ExistingPasswordSecret) *rrvb2.RedisReplication {
-		rr := &rrvb2.RedisReplication{
-			Spec: rrvb2.RedisReplicationSpec{
-				Sentinel: &rrvb2.Sentinel{Size: 3},
-			},
-		}
-		rr.Spec.KubernetesConfig.ExistingPasswordSecret = redisPwd
-		rr.Spec.Sentinel.ExistingPasswordSecret = sentinelPwd
-		return rr
-	}
-
-	envValue := func(envs []corev1.EnvVar, name string) (string, bool) {
-		for _, e := range envs {
-			if e.Name == name {
-				return e.Value, true
-			}
-		}
-		return "", false
-	}
-
 	t.Run("no password secret sets quorum, the hostname knobs and the probe port", func(t *testing.T) {
-		envs := buildSentinelEnv(newRR(nil, nil))
+		envs := buildSentinelEnv(sentinelWithPasswords(nil, nil))
 		require.Len(t, envs, 4)
 		assert.Equal(t, "QUORUM", envs[0].Name)
 		assert.Equal(t, "2", envs[0].Value) // size 3 -> 3/2+1
@@ -327,7 +298,7 @@ func TestBuildSentinelEnv(t *testing.T) {
 	})
 
 	t.Run("hostname knobs are propagated from the spec", func(t *testing.T) {
-		rr := newRR(nil, nil)
+		rr := sentinelWithPasswords(nil, nil)
 		rr.Spec.Sentinel.ResolveHostnames = "yes"
 		rr.Spec.Sentinel.AnnounceHostnames = "yes"
 		envs := buildSentinelEnv(rr)
@@ -336,16 +307,27 @@ func TestBuildSentinelEnv(t *testing.T) {
 		v, _ = envValue(envs, "ANNOUNCE_HOSTNAMES")
 		assert.Equal(t, "yes", v)
 	})
+}
+
+func TestBuildSentinelPasswordEnv(t *testing.T) {
+	redisSecret := &commonapi.ExistingPasswordSecret{
+		Name: ptr.To("redis-secret"),
+		Key:  ptr.To("redis-password"),
+	}
+	sentinelSecret := &commonapi.ExistingPasswordSecret{
+		Name: ptr.To("sentinel-secret"),
+		Key:  ptr.To("sentinel-password"),
+	}
 
 	t.Run("top-level redis secret becomes the master auth-pass", func(t *testing.T) {
-		envs := buildSentinelEnv(newRR(redisSecret, nil))
+		envs := buildSentinelEnv(sentinelWithPasswords(redisSecret, nil))
 		assertSecretEnv(t, envs, "MASTER_PASSWORD", "redis-secret", "redis-password")
 		_, ok := envValue(envs, "REDIS_PASSWORD")
 		assert.False(t, ok, "REDIS_PASSWORD must not be set without spec.sentinel.redisSecret")
 	})
 
 	t.Run("sentinel redisSecret protects the sentinel port only", func(t *testing.T) {
-		envs := buildSentinelEnv(newRR(redisSecret, sentinelSecret))
+		envs := buildSentinelEnv(sentinelWithPasswords(redisSecret, sentinelSecret))
 		assertSecretEnv(t, envs, "MASTER_PASSWORD", "redis-secret", "redis-password")
 		assertSecretEnv(t, envs, "REDIS_PASSWORD", "sentinel-secret", "sentinel-password")
 		// The probes authenticate to Sentinel, not to Redis.
@@ -353,11 +335,31 @@ func TestBuildSentinelEnv(t *testing.T) {
 	})
 
 	t.Run("sentinel-only redisSecret leaves the master unauthenticated", func(t *testing.T) {
-		envs := buildSentinelEnv(newRR(nil, sentinelSecret))
+		envs := buildSentinelEnv(sentinelWithPasswords(nil, sentinelSecret))
 		assertSecretEnv(t, envs, "REDIS_PASSWORD", "sentinel-secret", "sentinel-password")
 		_, ok := envValue(envs, "MASTER_PASSWORD")
 		assert.False(t, ok, "MASTER_PASSWORD must not be set without spec.kubernetesConfig.redisSecret")
 	})
+}
+
+func sentinelWithPasswords(redisPwd, sentinelPwd *commonapi.ExistingPasswordSecret) *rrvb2.RedisReplication {
+	rr := &rrvb2.RedisReplication{
+		Spec: rrvb2.RedisReplicationSpec{
+			Sentinel: &rrvb2.Sentinel{Size: 3},
+		},
+	}
+	rr.Spec.KubernetesConfig.ExistingPasswordSecret = redisPwd
+	rr.Spec.Sentinel.ExistingPasswordSecret = sentinelPwd
+	return rr
+}
+
+func envValue(envs []corev1.EnvVar, name string) (string, bool) {
+	for _, e := range envs {
+		if e.Name == name {
+			return e.Value, true
+		}
+	}
+	return "", false
 }
 
 func assertSecretEnv(t *testing.T, envs []corev1.EnvVar, name, wantName, wantKey string) {
@@ -382,7 +384,7 @@ func assertSecretEnv(t *testing.T, envs []corev1.EnvVar, name, wantName, wantKey
 func TestConfigureSentinelPodUsesSentinelRedisSecret(t *testing.T) {
 	clientset := fake.NewSimpleClientset(&corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: "sentinel-secret", Namespace: "default"},
-		Data:       map[string][]byte{"password": []byte("s3cr3t")},
+		Data:       map[string][]byte{"password": []byte("secret\n")},
 	})
 
 	inst := &rrvb2.RedisReplication{
@@ -403,12 +405,12 @@ func TestConfigureSentinelPodUsesSentinelRedisSecret(t *testing.T) {
 	}
 	pod := corev1.Pod{Status: corev1.PodStatus{PodIP: "10.0.0.10"}}
 
-	err := r.configureSentinelPod(context.Background(), redisClient, inst, pod, "10.0.0.20", "")
+	err := r.configureSentinelPod(context.Background(), redisClient, inst, pod, &redis.ConnectionInfo{Host: "10.0.0.20", Port: "6379"})
 
 	require.NoError(t, err)
 	require.Len(t, redisClient.connections, 1)
 	assert.Equal(t, "10.0.0.10", redisClient.connections[0].Host)
-	assert.Equal(t, "s3cr3t", redisClient.connections[0].Password)
+	assert.Equal(t, "secret\n", redisClient.connections[0].Password)
 }
 
 func TestConfigureSentinelKeepsSentinelAndMasterPasswordsApart(t *testing.T) {
@@ -446,7 +448,7 @@ func TestConfigureSentinelKeepsSentinelAndMasterPasswordsApart(t *testing.T) {
 	redisClient := &fakeSentinelRedisClient{svc: svc}
 	pod := corev1.Pod{Status: corev1.PodStatus{PodIP: "10.0.0.10"}}
 
-	err = r.configureSentinelPod(context.Background(), redisClient, inst, pod, "10.0.0.20", masterPassword)
+	err = r.configureSentinelPod(context.Background(), redisClient, inst, pod, &redis.ConnectionInfo{Host: "10.0.0.20", Port: "6379", Password: masterPassword})
 
 	require.NoError(t, err)
 	require.Len(t, redisClient.connections, 1)
@@ -471,7 +473,7 @@ func TestConfigureSentinelPodWithoutSecretSendsEmptyPassword(t *testing.T) {
 	}
 	pod := corev1.Pod{Status: corev1.PodStatus{PodIP: "10.0.0.10"}}
 
-	err := r.configureSentinelPod(context.Background(), redisClient, inst, pod, "10.0.0.20", "")
+	err := r.configureSentinelPod(context.Background(), redisClient, inst, pod, &redis.ConnectionInfo{Host: "10.0.0.20", Port: "6379"})
 
 	require.NoError(t, err)
 	require.Len(t, redisClient.connections, 1)
@@ -484,98 +486,54 @@ var sentinelTLSEnvNames = []string{"TLS_MODE", "REDIS_TLS_CA_KEY", "REDIS_TLS_CE
 
 func TestBuildSentinelPodTemplateTLS(t *testing.T) {
 	tests := []struct {
-		name        string
-		tls         *commonapi.TLSConfig
-		wantVolumes []corev1.Volume
-		wantMounts  []corev1.VolumeMount
-		wantTLSEnv  map[string]string
+		name          string
+		secret        *corev1.SecretVolumeSource
+		ca, cert, key string
 	}{
-		{
-			name: "without TLS the pod has no TLS volumes, mounts or env",
-		},
-		{
-			name: "default secret keys",
-			tls: &commonapi.TLSConfig{
-				Secret: corev1.SecretVolumeSource{SecretName: "redis-tls-cert"},
-			},
-			wantVolumes: []corev1.Volume{
-				{Name: "tls-certs", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "redis-tls-cert"}}},
-				{Name: "external-config", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
-					LocalObjectReference: corev1.LocalObjectReference{Name: "example-replication-s-tls"},
-				}}},
-			},
-			wantMounts: []corev1.VolumeMount{
-				{Name: "tls-certs", MountPath: "/tls", ReadOnly: true},
-				{Name: "external-config", MountPath: "/etc/redis/external.conf.d", ReadOnly: true},
-			},
-			wantTLSEnv: map[string]string{
-				"TLS_MODE":           "true",
-				"REDIS_TLS_CA_KEY":   "/tls/ca.crt",
-				"REDIS_TLS_CA_CERT":  "/tls/ca.crt",
-				"REDIS_TLS_CERT":     "/tls/tls.crt",
-				"REDIS_TLS_CERT_KEY": "/tls/tls.key",
-			},
-		},
-		{
-			name: "custom secret keys",
-			tls: &commonapi.TLSConfig{
-				CaCertFile:  "root.pem",
-				CertKeyFile: "server.pem",
-				KeyFile:     "server-key.pem",
-				Secret:      corev1.SecretVolumeSource{SecretName: "custom-tls", DefaultMode: ptr.To(int32(0o440))},
-			},
-			wantVolumes: []corev1.Volume{
-				{Name: "tls-certs", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "custom-tls", DefaultMode: ptr.To(int32(0o440))}}},
-				{Name: "external-config", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
-					LocalObjectReference: corev1.LocalObjectReference{Name: "example-replication-s-tls"},
-				}}},
-			},
-			wantMounts: []corev1.VolumeMount{
-				{Name: "tls-certs", MountPath: "/tls", ReadOnly: true},
-				{Name: "external-config", MountPath: "/etc/redis/external.conf.d", ReadOnly: true},
-			},
-			wantTLSEnv: map[string]string{
-				"TLS_MODE":           "true",
-				"REDIS_TLS_CA_KEY":   "/tls/root.pem",
-				"REDIS_TLS_CA_CERT":  "/tls/root.pem",
-				"REDIS_TLS_CERT":     "/tls/server.pem",
-				"REDIS_TLS_CERT_KEY": "/tls/server-key.pem",
-			},
-		},
+		{name: "without TLS"},
+		{name: "default secret keys", secret: &corev1.SecretVolumeSource{SecretName: "redis-tls-cert"}},
+		{name: "custom secret keys", secret: &corev1.SecretVolumeSource{SecretName: "custom-tls", DefaultMode: ptr.To(int32(0o440))}, ca: "root.pem", cert: "server.pem", key: "server-key.pem"},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			rr := &rrvb2.RedisReplication{
-				ObjectMeta: metav1.ObjectMeta{Name: "example-replication", Namespace: "default"},
-				Spec: rrvb2.RedisReplicationSpec{
-					TLS:      tt.tls,
-					Sentinel: &rrvb2.Sentinel{Size: 3},
-				},
+			rr := newSentinelReplicationInstanceForTest()
+			if tt.secret != nil {
+				rr.Spec.TLS = &commonapi.TLSConfig{Secret: *tt.secret, CaCertFile: tt.ca, CertKeyFile: tt.cert, KeyFile: tt.key}
 			}
-
 			spec := buildSentinelPodTemplate(rr, nil).Spec
-
-			assert.Equal(t, tt.wantVolumes, spec.Volumes)
 			require.Len(t, spec.Containers, 1)
 			container := spec.Containers[0]
-			assert.Equal(t, tt.wantMounts, container.VolumeMounts)
-			for _, mount := range container.VolumeMounts {
-				assert.Empty(t, mount.SubPath, "subPath mounts never see a reissued certificate")
+			if tt.secret == nil {
+				assert.Empty(t, spec.Volumes)
+				assert.Empty(t, container.VolumeMounts)
+				assert.Empty(t, tlsEnvValues(container))
+				return
 			}
-			gotTLSEnv := map[string]string{}
-			for _, env := range container.Env {
-				if slices.Contains(sentinelTLSEnvNames, env.Name) || strings.HasPrefix(env.Name, "REDIS_TLS_") {
-					gotTLSEnv[env.Name] = env.Value
-				}
+			assert.Equal(t, []corev1.Volume{
+				{Name: "tls-certs", VolumeSource: corev1.VolumeSource{Secret: tt.secret}},
+				{Name: "external-config", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "example-replication-s-tls"}}}},
+			}, spec.Volumes)
+			assert.Equal(t, []corev1.VolumeMount{
+				{Name: "tls-certs", MountPath: "/tls", ReadOnly: true},
+				{Name: "external-config", MountPath: "/etc/redis/external.conf.d", ReadOnly: true},
+			}, container.VolumeMounts)
+			ca, cert, key := tt.ca, tt.cert, tt.key
+			if ca == "" {
+				ca, cert, key = "ca.crt", "tls.crt", "tls.key"
 			}
-			if tt.wantTLSEnv == nil {
-				assert.Empty(t, gotTLSEnv)
-			} else {
-				assert.Equal(t, tt.wantTLSEnv, gotTLSEnv)
-			}
+			assert.Equal(t, map[string]string{"TLS_MODE": "true", "REDIS_TLS_CA_KEY": "/tls/" + ca, "REDIS_TLS_CA_CERT": "/tls/" + ca, "REDIS_TLS_CERT": "/tls/" + cert, "REDIS_TLS_CERT_KEY": "/tls/" + key}, tlsEnvValues(container))
 		})
 	}
+}
+
+func tlsEnvValues(container corev1.Container) map[string]string {
+	envs := map[string]string{}
+	for _, env := range container.Env {
+		if slices.Contains(sentinelTLSEnvNames, env.Name) || strings.HasPrefix(env.Name, "REDIS_TLS_") {
+			envs[env.Name] = env.Value
+		}
+	}
+	return envs
 }
 
 func TestNewSentinelTLSConfigMap(t *testing.T) {
@@ -602,6 +560,18 @@ func TestNewSentinelTLSConfigMap(t *testing.T) {
 	require.Equal(t, []string{"redis-sentinel-additional.conf"}, slices.Collect(maps.Keys(cm.Data)))
 	assert.Equal(t, []string{"tls-replication yes", "tls-auth-clients yes"},
 		strings.Split(strings.TrimSpace(cm.Data["redis-sentinel-additional.conf"]), "\n"))
+}
+
+func assertSentinelTLS(t *testing.T, r *Reconciler, conn *redis.ConnectionInfo, wantTLS bool) {
+	t.Helper()
+	assert.Equal(t, "26379", conn.Port)
+	if !wantTLS {
+		assert.Nil(t, conn.TLSConfig)
+		return
+	}
+	require.NotNil(t, conn.TLSConfig)
+	assert.Equal(t, secretLeafDER(t, r, "redis-tls-cert"), conn.TLSConfig.Certificates[0].Certificate[0])
+	assert.NotNil(t, conn.TLSConfig.VerifyPeerCertificate)
 }
 
 func TestConfigureSentinelPodTLS(t *testing.T) {
@@ -650,7 +620,7 @@ func TestConfigureSentinelPodTLS(t *testing.T) {
 			redisClient := &fakeSentinelRedisClient{svc: svc}
 			pod := corev1.Pod{Status: corev1.PodStatus{PodIP: "10.0.0.10"}}
 
-			err := r.configureSentinelPod(context.Background(), redisClient, inst, pod, "10.0.0.20", "")
+			err := r.configureSentinelPod(context.Background(), redisClient, inst, pod, &redis.ConnectionInfo{Host: "10.0.0.20", Port: "6379"})
 
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
@@ -661,15 +631,7 @@ func TestConfigureSentinelPodTLS(t *testing.T) {
 			// MONITOR, SET and the reset check all share this one connection.
 			require.Len(t, redisClient.connections, 1)
 			assert.Equal(t, 1, svc.resets)
-			conn := redisClient.connections[0]
-			assert.Equal(t, "26379", conn.Port)
-			if !tt.wantTLS {
-				assert.Nil(t, conn.TLSConfig)
-				return
-			}
-			require.NotNil(t, conn.TLSConfig)
-			assert.Equal(t, secretLeafDER(t, r, "redis-tls-cert"), conn.TLSConfig.Certificates[0].Certificate[0])
-			assert.NotNil(t, conn.TLSConfig.VerifyPeerCertificate, "the sentinel certificate chain must be verified")
+			assertSentinelTLS(t, r, redisClient.connections[0], tt.wantTLS)
 		})
 	}
 }
@@ -703,7 +665,7 @@ func TestQuerySentinelMonitoredMasterTLS(t *testing.T) {
 			instance := newSentinelReplicationInstanceForTest()
 			instance.Spec.TLS = tt.tls
 			const candidate = "example-replication-0"
-			objects := []runtime.Object{newRunningPodForTest(instance.Namespace, candidate, "10.0.0.10", nil, true)}
+			objects := []runtime.Object{replicationSTS(instance), embeddedSentinelSTS(instance), newRunningPodForTest(instance.Namespace, candidate, "10.0.0.10", nil, true)}
 			sentinelLabels := common.GetRedisLabels(instance.SentinelStatefulSet(), common.SetupTypeSentinel, "sentinel", instance.GetLabels())
 			for i, ip := range []string{"10.0.1.10", "10.0.1.11", "10.0.1.12"} {
 				objects = append(objects, newRunningPodForTest(instance.Namespace, fmt.Sprintf("%s-%d", instance.SentinelStatefulSet(), i), ip, sentinelLabels, true))
@@ -712,7 +674,7 @@ func TestQuerySentinelMonitoredMasterTLS(t *testing.T) {
 				objects = append(objects, ca.secret(t, "redis-tls-cert", instance.Namespace, 1))
 			}
 			info := sentinelInfoMonitoring("10.0.0.10:6379")
-			redisClient := &fakeSentinelInfoClient{infoByHost: map[string]*redis.InfoSentinelResult{
+			redisClient := &fakeSentinelInfoClient{infoByHost: map[string]map[string]string{
 				"10.0.1.10": info, "10.0.1.11": info, "10.0.1.12": info,
 			}}
 			r := &Reconciler{K8sClient: fake.NewSimpleClientset(objects...)}
@@ -728,12 +690,7 @@ func TestQuerySentinelMonitoredMasterTLS(t *testing.T) {
 			assert.Equal(t, candidate, got)
 			require.Len(t, redisClient.connections, 3)
 			for _, conn := range redisClient.connections {
-				if tt.wantTLS {
-					require.NotNil(t, conn.TLSConfig, "sentinel %s", conn.Host)
-					assert.Equal(t, secretLeafDER(t, r, "redis-tls-cert"), conn.TLSConfig.Certificates[0].Certificate[0])
-				} else {
-					assert.Nil(t, conn.TLSConfig, "sentinel %s", conn.Host)
-				}
+				assertSentinelTLS(t, r, conn, tt.wantTLS)
 			}
 		})
 	}
@@ -752,11 +709,11 @@ func TestSentinelTLSConfigFollowsReissuedCertificate(t *testing.T) {
 	redisClient := &fakeSentinelRedisClient{svc: &fakeSentinelRedisService{slaves: 2, sentinels: 3}}
 	pod := corev1.Pod{Status: corev1.PodStatus{PodIP: "10.0.0.10"}}
 
-	require.NoError(t, r.configureSentinelPod(context.Background(), redisClient, inst, pod, "10.0.0.20", ""))
+	require.NoError(t, r.configureSentinelPod(context.Background(), redisClient, inst, pod, &redis.ConnectionInfo{Host: "10.0.0.20", Port: "6379"}))
 	reissued := ca.secret(t, "redis-tls-cert", "default", 2)
 	_, err := clientset.CoreV1().Secrets("default").Update(context.Background(), reissued, metav1.UpdateOptions{})
 	require.NoError(t, err)
-	require.NoError(t, r.configureSentinelPod(context.Background(), redisClient, inst, pod, "10.0.0.20", ""))
+	require.NoError(t, r.configureSentinelPod(context.Background(), redisClient, inst, pod, &redis.ConnectionInfo{Host: "10.0.0.20", Port: "6379"}))
 
 	require.Len(t, redisClient.connections, 2)
 	first := redisClient.connections[0].TLSConfig.Certificates[0].Certificate[0]
@@ -777,12 +734,12 @@ func TestSentinelTLSConfigFailsClosedWhenRenewalDropsCA(t *testing.T) {
 	redisClient := &fakeSentinelRedisClient{svc: &fakeSentinelRedisService{slaves: 2, sentinels: 3}}
 	pod := corev1.Pod{Status: corev1.PodStatus{PodIP: "10.0.0.10"}}
 
-	require.NoError(t, r.configureSentinelPod(context.Background(), redisClient, inst, pod, "10.0.0.20", ""))
+	require.NoError(t, r.configureSentinelPod(context.Background(), redisClient, inst, pod, &redis.ConnectionInfo{Host: "10.0.0.20", Port: "6379"}))
 	reissued := withoutCA(ca.secret(t, "redis-tls-cert", "default", 2))
 	_, err := clientset.CoreV1().Secrets("default").Update(context.Background(), reissued, metav1.UpdateOptions{})
 	require.NoError(t, err)
 
-	err = r.configureSentinelPod(context.Background(), redisClient, inst, pod, "10.0.0.20", "")
+	err = r.configureSentinelPod(context.Background(), redisClient, inst, pod, &redis.ConnectionInfo{Host: "10.0.0.20", Port: "6379"})
 
 	require.ErrorContains(t, err, `is missing the CA key "ca.crt"`)
 	assert.Len(t, redisClient.connections, 1, "no connection is made with the CA-less secret")
@@ -871,6 +828,7 @@ func (f *fakeSentinelRedisClient) Connect(info *redis.ConnectionInfo) redis.Serv
 }
 
 type fakeSentinelRedisService struct {
+	flags           string
 	slaves          int
 	sentinels       int
 	monitoredMaster *redis.ConnectionInfo
@@ -907,6 +865,10 @@ func (f *fakeSentinelRedisService) GetInfoSentinel(context.Context) (*redis.Info
 			{Name: masterGroupName, Slaves: f.slaves, Sentinels: f.sentinels},
 		},
 	}, nil
+}
+
+func (f *fakeSentinelRedisService) SentinelMaster(context.Context, string) (map[string]string, error) {
+	return map[string]string{"flags": f.flags}, nil
 }
 
 func (f *fakeSentinelRedisService) GetClusterInfo(context.Context) (*redis.ClusterStatus, error) {
@@ -995,4 +957,27 @@ func TestNewSentinelStatefulSetAnnotations(t *testing.T) {
 			assert.Equal(t, tt.want, sts.Spec.Template.Annotations, "pod template")
 		})
 	}
+}
+
+func TestEmbeddedSentinelResetSkipsFailoverLeader(t *testing.T) {
+	svc := &fakeSentinelRedisService{slaves: 5, sentinels: 3, flags: "master,failover_in_progress"}
+	require.NoError(t, (&Reconciler{}).sentinelResetIfNeed(context.Background(), newSentinelReplicationInstanceForTest(), svc))
+	assert.Zero(t, svc.resets)
+}
+
+func TestConfigureEmbeddedSentinelUsesMasterPodAliases(t *testing.T) {
+	inst := newSentinelReplicationInstanceForTest()
+	inst.Spec.Sentinel.ResolveHostnames = "yes"
+	inst.Spec.Sentinel.AnnounceHostnames = "no"
+	sts := embeddedSentinelSTS(inst)
+	master := newRunningPodForTest(inst.Namespace, inst.Name+"-0", "10.0.0.10", nil, true)
+	master.Status.PodIPs = []corev1.PodIP{{IP: master.Status.PodIP}, {IP: "fd00::10"}}
+	sentinel := newRunningPodForTest(inst.Namespace, sts.Name+"-0", "10.0.1.10", sts.Spec.Selector.MatchLabels, true)
+	svc := &fakeSentinelRedisService{slaves: 2, sentinels: 3}
+	r := &Reconciler{K8sClient: fake.NewSimpleClientset(sts, master, sentinel), sentinelClient: &fakeSentinelRedisClient{svc: svc}}
+	require.NoError(t, r.configureSentinel(context.Background(), inst, master.Name, nil))
+	hostname := replicationPodHostname(inst, master.Name)
+	require.NotNil(t, svc.monitoredMaster)
+	assert.Equal(t, hostname, svc.monitoredMaster.Host)
+	assert.ElementsMatch(t, []string{hostname, master.Status.PodIP, "fd00::10"}, svc.monitoredMaster.Aliases)
 }

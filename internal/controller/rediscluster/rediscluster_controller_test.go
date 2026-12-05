@@ -157,9 +157,7 @@ var _ = Describe("Redis Cluster Controller", func() {
 	Context("When pods become not ready after the cluster has been Ready", func() {
 		const degradedName = "redis-cluster-degraded-test"
 
-		// setStatefulSetReadyReplicas simulates pod readiness changes by updating the
-		// StatefulSet status, since no StatefulSet controller runs in envtest.
-		setStatefulSetReadyReplicas := func(name string, readyReplicas int32) {
+		setStatefulSetReplicas := func(name string, readyReplicas, updatedReplicas int32) {
 			Eventually(func() error {
 				sts := &appsv1.StatefulSet{}
 				if err := k8sClient.Get(context.Background(), types.NamespacedName{Name: name, Namespace: ns}, sts); err != nil {
@@ -169,7 +167,7 @@ var _ = Describe("Redis Cluster Controller", func() {
 				sts.Status.ReadyReplicas = readyReplicas
 				sts.Status.AvailableReplicas = readyReplicas
 				sts.Status.CurrentReplicas = *sts.Spec.Replicas
-				sts.Status.UpdatedReplicas = *sts.Spec.Replicas
+				sts.Status.UpdatedReplicas = updatedReplicas
 				sts.Status.ObservedGeneration = sts.Generation
 				return k8sClient.Status().Update(context.Background(), sts)
 			}, timeout, interval).Should(Succeed())
@@ -197,8 +195,8 @@ var _ = Describe("Redis Cluster Controller", func() {
 			})
 
 			By("marking the leader and follower StatefulSets as ready")
-			setStatefulSetReadyReplicas(degradedName+"-leader", 3)
-			setStatefulSetReadyReplicas(degradedName+"-follower", 3)
+			setStatefulSetReplicas(degradedName+"-leader", 3, 3)
+			setStatefulSetReplicas(degradedName+"-follower", 3, 3)
 
 			By("waiting for the operator to report all replicas as ready")
 			Eventually(getClusterStatus, timeout, interval).Should(Equal(rcvb2.RedisClusterStatus{
@@ -230,7 +228,7 @@ var _ = Describe("Redis Cluster Controller", func() {
 			}, time.Second*2, interval).Should(Equal(rcvb2.RedisClusterReady))
 
 			By("dropping one follower pod from ready")
-			setStatefulSetReadyReplicas(degradedName+"-follower", 2)
+			setStatefulSetReplicas(degradedName+"-follower", 2, 3)
 
 			By("verifying the status leaves Ready and the follower count drops")
 			Eventually(getClusterStatus, timeout, interval).Should(Equal(rcvb2.RedisClusterStatus{
@@ -241,7 +239,7 @@ var _ = Describe("Redis Cluster Controller", func() {
 			}))
 
 			By("dropping one leader pod from ready")
-			setStatefulSetReadyReplicas(degradedName+"-leader", 2)
+			setStatefulSetReplicas(degradedName+"-leader", 2, 3)
 
 			By("verifying the leader count drops as well")
 			Eventually(getClusterStatus, timeout, interval).Should(Equal(rcvb2.RedisClusterStatus{
@@ -251,11 +249,18 @@ var _ = Describe("Redis Cluster Controller", func() {
 				ReadyFollowerReplicas: 2,
 			}))
 
-			By("recovering all pods")
-			setStatefulSetReadyReplicas(degradedName+"-leader", 3)
-			setStatefulSetReadyReplicas(degradedName+"-follower", 3)
+			By("recovering all pods while the follower rollout is still in progress")
+			setStatefulSetReplicas(degradedName+"-leader", 3, 3)
+			setStatefulSetReplicas(degradedName+"-follower", 3, 2)
+			Eventually(getClusterStatus, timeout, interval).Should(Equal(rcvb2.RedisClusterStatus{
+				State:                 rcvb2.RedisClusterInitializing,
+				Reason:                rcvb2.InitializingClusterFollowerReason,
+				ReadyLeaderReplicas:   3,
+				ReadyFollowerReplicas: 3,
+			}))
 
-			By("verifying the status reports all replicas as ready again")
+			By("finishing the follower rollout without changing the ready replica counts")
+			setStatefulSetReplicas(degradedName+"-follower", 3, 3)
 			Eventually(getClusterStatus, timeout, interval).Should(Equal(rcvb2.RedisClusterStatus{
 				State:                 rcvb2.RedisClusterBootstrap,
 				Reason:                rcvb2.BootstrapClusterReason,
