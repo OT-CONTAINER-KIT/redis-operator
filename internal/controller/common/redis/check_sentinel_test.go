@@ -19,6 +19,55 @@ func sentinelMonitoringAddress(address string) map[string]string {
 	return map[string]string{"ip": address, "flags": "master", "config-epoch": "1", "port": "6379"}
 }
 
+func TestObserveSentinelsWithPlaceholderMonitors(t *testing.T) {
+	rs, _, objects := newSentinelFixture("10.0.1.10", "10.0.1.11", "10.0.1.12")
+	ctx := context.Background()
+	voters, err := StandaloneSentinelVoters(ctx, k8sfake.NewSimpleClientset(objects...), rs)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		address, otherAddress string
+		monitored             int
+		initializingHost      string
+	}{
+		{"0.0.0.0", "0.0.0.0", 0, ""},
+		{"0.0.0.0:6379", "0.0.0.0:6379", 0, ""},
+		{"::", "::", 0, ""},
+		{"[::]:6379", "[::]:6379", 0, ""},
+		{"10.0.0.10", "0.0.0.0", 1, "10.0.0.10"},
+	} {
+		t.Run(tc.address, func(t *testing.T) {
+			client := &fakeRedisClient{sentinelMasterByHost: map[string]map[string]string{
+				"10.0.1.10": sentinelMonitoringAddress(tc.address),
+				"10.0.1.11": sentinelMonitoringAddress(tc.otherAddress),
+				"10.0.1.12": sentinelMonitoringAddress(tc.otherAddress),
+			}}
+			obs, err := ObserveSentinels(ctx, client, voters, nil)
+			require.NoError(t, err)
+			assert.Equal(t, tc.monitored, obs.Monitored)
+			assert.Equal(t, voters.ExpectedSize-tc.monitored, obs.Uninitialized)
+			assert.Len(t, obs.Reports, tc.monitored)
+			assert.Empty(t, obs.ElectedHost)
+			assert.Equal(t, tc.initializingHost, obs.InitializingHost())
+			assert.False(t, obs.Pending())
+		})
+	}
+}
+
+func TestGetSentinelElectedMasterWithPlaceholderMonitors(t *testing.T) {
+	rs, _, sentinels := newSentinelFixture("10.0.1.10", "10.0.1.11", "10.0.1.12")
+	rr, pods := newReplicationFixture("10.0.0.10", "10.0.0.11", "10.0.0.12")
+	client := &fakeRedisClient{sentinelMasterByHost: map[string]map[string]string{
+		"10.0.1.10": sentinelMonitoringAddress("0.0.0.0"),
+		"10.0.1.11": sentinelMonitoringAddress("0.0.0.0"),
+		"10.0.1.12": sentinelMonitoringAddress("0.0.0.0"),
+	}}
+	c := &checker{k8s: k8sfake.NewSimpleClientset(append(sentinels, pods...)...), redis: client}
+	master, err := c.GetSentinelElectedMaster(context.Background(), rs, rr)
+	require.NoError(t, err)
+	assert.Equal(t, corev1.Pod{}, master)
+	assert.ElementsMatch(t, []string{"10.0.1.10", "10.0.1.11", "10.0.1.12"}, client.connectHosts)
+}
+
 func TestGetSentinelElectedMaster(t *testing.T) {
 	tests := []struct {
 		name         string

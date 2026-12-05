@@ -366,6 +366,43 @@ func TestReconcileDefersDemotionWhenFailoverLeaderIsMissing(t *testing.T) {
 	}
 }
 
+type bootstrapSentinel struct{ fakeSentinelRedisService }
+
+func (*bootstrapSentinel) SentinelMaster(context.Context, string) (map[string]string, error) {
+	return map[string]string{"ip": "0.0.0.0", "flags": "s_down,master,disconnected", "config-epoch": "0"}, nil
+}
+
+type bootstrapSentinels map[string]*bootstrapSentinel
+
+func (s bootstrapSentinels) Connect(conn *redis.ConnectionInfo) redis.Service {
+	return s[conn.Host]
+}
+
+func TestReconcileReplicationBootstrapsWithPlaceholderMonitors(t *testing.T) {
+	ctx := context.Background()
+	f := newRecoveryFixture(t)
+	masters := []string{pod0, pod1, pod2}
+	f.RedisReplicationTopology = topologyOf(masters, nil, nil)
+	var linkedMaster string
+	f.CreateRedisReplicationLink = func(_ context.Context, _ kubernetes.Interface, _ *rrvb2.RedisReplication, pods []string, master string) error {
+		require.ElementsMatch(t, masters, pods)
+		linkedMaster = master
+		return nil
+	}
+	sentinels := bootstrapSentinels{"10.0.1.10": {}, "10.0.1.11": {}, "10.0.1.12": {}}
+	f.sentinelClient = sentinels
+	f.ConfigureSentinel = nil
+	require.NoError(t, f.Get(ctx, client.ObjectKeyFromObject(f.inst), f.inst))
+	result, err := f.reconcileReplication(ctx, f.inst)
+	require.NoError(t, err)
+	require.Zero(t, result)
+	require.Equal(t, pod0, linkedMaster)
+	for host, sentinel := range sentinels {
+		require.NotNil(t, sentinel.monitoredMaster, host)
+		assert.Equal(t, "10.0.0.10", sentinel.monitoredMaster.Host, host)
+	}
+}
+
 func TestStandaloneSentinelBootstrapBeforeMonitoring(t *testing.T) {
 	for _, started := range []bool{false, true} {
 		t.Run(fmt.Sprintf("podsStarted=%t", started), func(t *testing.T) {

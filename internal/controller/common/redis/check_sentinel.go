@@ -167,7 +167,7 @@ func (v *SentinelVoters) query(ctx context.Context, client redis.Client, pod cor
 }
 
 func (obs *SentinelObservation) countVote(fields map[string]string, maxEpoch uint64, votes map[string]int, aliases map[string]string) uint64 {
-	if fields == nil {
+	if fields == nil || isPlaceholderAddress(fields["ip"]) {
 		obs.Uninitialized++
 		return maxEpoch
 	}
@@ -204,6 +204,11 @@ func podAddressAliases(pods []corev1.Pod) map[string]string {
 		}
 	}
 	return aliases
+}
+
+func isPlaceholderAddress(raw string) bool {
+	addr, err := netip.ParseAddr(addressHost(raw))
+	return err == nil && addr.IsUnspecified()
 }
 
 func addressHost(raw string) string {
