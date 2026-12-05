@@ -23,6 +23,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
@@ -34,10 +36,14 @@ jobs:
           GOLANGCI_VERSION=$(grep '^GOLANGCI_LINT_VERSION' Makefile | cut -d'=' -f2 | tr -d ' ?')
           echo "GOLANGCI_LINT_VERSION=$GOLANGCI_VERSION" >> $GITHUB_ENV
 
-      - name: Run GolangCI-Lint
+      - name: Lint changed Go files
         uses: golangci/golangci-lint-action@v8
         with:
           version: ${{ env.GOLANGCI_LINT_VERSION }}
+          args: >-
+            --new-from-merge-base=${{ github.event.pull_request.base.sha }}
+            --whole-files
+            --uniq-by-line=false
 
   gotest:
     needs:

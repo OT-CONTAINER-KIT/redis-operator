@@ -346,6 +346,16 @@ func repairStaleReplication(ctx context.Context, redisClient *redis.Client, make
 			continue
 		}
 
+		// A follower in a full resync reports master_link_status:down until the
+		// RDB is transferred and loaded. Re-issuing CLUSTER REPLICATE here would
+		// abort that transfer, so a large dataset could never finish syncing.
+		if replicationSyncInProgress(info) {
+			logger.V(1).Info("Follower is performing a full resync, not re-issuing CLUSTER REPLICATE",
+				"Follower", podName, "MasterNodeID", masterNodeID)
+			followerClient.Close()
+			continue
+		}
+
 		logger.Info("Follower replication link is down, re-issuing CLUSTER REPLICATE",
 			"Follower", podName, "MasterNodeID", masterNodeID)
 		if err = followerClient.ClusterReplicate(ctx, masterNodeID).Err(); err != nil {
@@ -370,6 +380,18 @@ func replicationLinkUp(info string) bool {
 		}
 	}
 	return true
+}
+
+// replicationSyncInProgress returns true when the INFO Replication output
+// contains master_sync_in_progress:1, i.e. the follower is receiving the RDB
+// of a full resync from its master.
+func replicationSyncInProgress(info string) bool {
+	for _, line := range strings.Split(info, "\r\n") {
+		if strings.HasPrefix(line, "master_sync_in_progress:") {
+			return strings.TrimPrefix(line, "master_sync_in_progress:") == "1"
+		}
+	}
+	return false
 }
 
 func getHostFromClusterNode(node clusterNodesResponse) (string, error) {
@@ -606,13 +628,14 @@ func executeFailoverCommand(ctx context.Context, client kubernetes.Interface, cr
 // (including failed/disconnected ones). This is used by the controller to
 // decide whether the cluster topology exists at all. For detecting unhealthy
 // nodes that need repair, use UnhealthyNodesInCluster instead.
-func CheckRedisNodeCount(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster, nodeType string) int32 {
-	redisClient := configureRedisClient(ctx, client, cr, cr.Name+"-leader-0")
+func CheckRedisNodeCount(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster, nodeType string) (int32, error) {
+	leader := cr.Name + "-leader-0"
+	redisClient := configureRedisClient(ctx, client, cr, leader)
 	defer redisClient.Close()
 	var redisNodeType string
 	clusterNodes, err := clusterNodes(ctx, redisClient)
 	if err != nil {
-		log.FromContext(ctx).Error(err, "failed to get cluster nodes")
+		return 0, fmt.Errorf("failed to get Redis cluster topology from %s: %w", leader, err)
 	}
 	count := len(clusterNodes)
 
@@ -635,7 +658,7 @@ func CheckRedisNodeCount(ctx context.Context, client kubernetes.Interface, cr *r
 	} else {
 		log.FromContext(ctx).V(1).Info("Total number of redis nodes are", "Nodes", strconv.Itoa(count))
 	}
-	return int32(count)
+	return int32(count), nil
 }
 
 // RedisClusterStatusHealth use `redis-cli --cluster check 127.0.0.1:6379`
@@ -793,7 +816,7 @@ func configureRedisClient(ctx context.Context, client kubernetes.Interface, cr *
 		WriteTimeout: defaultRedisClientTimeout,
 	}
 	if cr.Spec.TLS != nil {
-		opts.TLSConfig = getRedisTLSConfig(ctx, client, cr.Namespace, cr.Spec.TLS)
+		opts.TLSConfig = GetRedisTLSConfig(ctx, client, cr.Namespace, cr.Spec.TLS)
 	}
 	return redis.NewClient(opts)
 }
@@ -817,7 +840,7 @@ func configureRedisStandaloneClient(ctx context.Context, client kubernetes.Inter
 		DB:       0,
 	}
 	if cr.Spec.TLS != nil {
-		opts.TLSConfig = getRedisTLSConfig(ctx, client, cr.Namespace, cr.Spec.TLS)
+		opts.TLSConfig = GetRedisTLSConfig(ctx, client, cr.Namespace, cr.Spec.TLS)
 	}
 	return redis.NewClient(opts)
 }
@@ -989,7 +1012,7 @@ func configureRedisReplicationClientForAddress(ctx context.Context, client kuber
 		WriteTimeout: defaultRedisClientTimeout,
 	}
 	if cr.Spec.TLS != nil {
-		opts.TLSConfig = getRedisTLSConfig(ctx, client, cr.Namespace, cr.Spec.TLS)
+		opts.TLSConfig = GetRedisTLSConfig(ctx, client, cr.Namespace, cr.Spec.TLS)
 	}
 	return redis.NewClient(opts)
 }
@@ -1199,6 +1222,12 @@ func applyDynamicConfig(ctx context.Context, redisClient *redis.Client, podName 
 
 // SetRedisClusterDynamicConfig applies dynamic configuration to each Redis instance in the cluster
 func SetRedisClusterDynamicConfig(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster) error {
+	return setRedisClusterDynamicConfig(ctx, cr, func(podName string) *redis.Client {
+		return configureRedisClient(ctx, client, cr, podName)
+	})
+}
+
+func setRedisClusterDynamicConfig(ctx context.Context, cr *rcvb2.RedisCluster, makeClient func(podName string) *redis.Client) error {
 	// Get dynamic configuration
 	dynamicConfig := cr.Spec.GetRedisDynamicConfig()
 	if len(dynamicConfig) == 0 {
@@ -1218,7 +1247,7 @@ func SetRedisClusterDynamicConfig(ctx context.Context, client kubernetes.Interfa
 			podName = cr.Name + "-follower-" + strconv.Itoa(i-int(leaderReplicas))
 		}
 
-		redisClient := configureRedisClient(ctx, client, cr, podName)
+		redisClient := makeClient(podName)
 		_, err := applyDynamicConfig(ctx, redisClient, podName, dynamicConfig)
 		redisClient.Close()
 		if err != nil {
