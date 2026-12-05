@@ -13,6 +13,12 @@ type ReplicationProbe struct{}
 func (ReplicationProbe) SentinelMaster(ctx context.Context, conn ConnectionInfo, group string) (map[string]string, error) {
 	client := (&service{connectionInfo: &conn}).createClient()
 	defer client.Close()
+	return sentinelMaster(ctx, client, group)
+}
+
+// sentinelMaster returns the fields of SENTINEL MASTER, or nil when the
+// Sentinel does not monitor group.
+func sentinelMaster(ctx context.Context, client *rediscli.Client, group string) (map[string]string, error) {
 	cmd := rediscli.NewMapStringStringCmd(ctx, "SENTINEL", "MASTER", group)
 	if err := client.Process(ctx, cmd); err != nil {
 		if rediscli.HasErrorPrefix(err, "No such master") {

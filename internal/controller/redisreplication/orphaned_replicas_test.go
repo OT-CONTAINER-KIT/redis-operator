@@ -186,3 +186,13 @@ func TestReconcileSkipsRecoveryWithoutRedisEvidence(t *testing.T) {
 		})
 	}
 }
+
+func TestReconcileRetriesSoonWhenOrphanRecoveryLinkFails(t *testing.T) {
+	f := newRecoveryFixture(t)
+	f.CreateRedisReplicationLink = func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string, string) error {
+		return errors.New("dial tcp 10.0.0.11:6379: i/o timeout")
+	}
+
+	require.Equal(t, 10*time.Second, f.reconcile(t))
+	require.Empty(t, f.configured)
+}

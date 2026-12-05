@@ -202,8 +202,48 @@ func TestReconcileRedisSkipsReplicationChangesWhenTheMasterKeyCountIsUnknown(t *
 	result, err := r.reconcileRedis(context.Background(), newReplicationInstanceForTest())
 
 	require.NoError(t, err)
-	assert.Equal(t, time.Second*60, result.RequeueAfter)
+	assert.Equal(t, 10*time.Second, result.RequeueAfter)
 	assert.False(t, createCalled)
+}
+
+// A master that cannot be reached right now, such as the old address of a
+// pod being recreated, is retried soon: the replicas stay detached meanwhile.
+func TestReconcileRedisRetriesSoonWhenReattachingDisconnectedSlavesFails(t *testing.T) {
+	r := &Reconciler{
+		K8sClient:                fake.NewSimpleClientset(),
+		RedisReplicationTopology: topologyOf([]string{"example-replication-0"}, []string{"example-replication-1", "example-replication-2"}, nil),
+		RedisReplicationRealMaster: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string {
+			return ""
+		},
+		Checker: keyCountsOf(map[string]int64{"example-replication-0": 120, "example-replication-1": 120, "example-replication-2": 120}),
+		CreateRedisReplicationLink: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string, string) error {
+			return errors.New("dial tcp 10.0.0.10:6379: i/o timeout")
+		},
+	}
+
+	result, err := r.reconcileRedis(context.Background(), newReplicationInstanceForTest())
+
+	require.NoError(t, err)
+	assert.Equal(t, 10*time.Second, result.RequeueAfter)
+}
+
+func TestReconcileRedisRetriesSoonWhenLinkingSeveralMastersFails(t *testing.T) {
+	r := &Reconciler{
+		K8sClient:                fake.NewSimpleClientset(),
+		RedisReplicationTopology: topologyOf([]string{"example-replication-0", "example-replication-1"}, []string{"example-replication-2"}, nil),
+		RedisReplicationRealMaster: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string {
+			return "example-replication-1"
+		},
+		Checker: keyCountsOf(map[string]int64{"example-replication-0": 120, "example-replication-1": 120, "example-replication-2": 120}),
+		CreateRedisReplicationLink: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string, string) error {
+			return errors.New("dial tcp 10.0.0.10:6379: i/o timeout")
+		},
+	}
+
+	result, err := r.reconcileRedis(context.Background(), newReplicationInstanceForTest())
+
+	require.NoError(t, err)
+	assert.Equal(t, 10*time.Second, result.RequeueAfter)
 }
 
 func TestReconcileRedisSkipsSentinelReconfigurationWhenTopologyIsIncompleteAndMasterIsAmbiguous(t *testing.T) {
