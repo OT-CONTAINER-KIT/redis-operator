@@ -3081,3 +3081,44 @@ func TestCreateOrUpdateStateFulRequeuesOnTransientChecksumError(t *testing.T) {
 	_, ok := sts.Spec.Template.Annotations[externalConfigChecksumAnnotation]
 	assert.False(t, ok, "no checksum should be stamped when the source could not be read")
 }
+
+func TestIsStatefulSetReadyHandlesUpdateStrategies(t *testing.T) {
+	newStatefulSet := func(strategy appsv1.StatefulSetUpdateStrategy) *appsv1.StatefulSet {
+		return &appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "redis-leader", Namespace: "default", Generation: 2},
+			Spec: appsv1.StatefulSetSpec{
+				Replicas:       ptr.To[int32](3),
+				UpdateStrategy: strategy,
+			},
+			Status: appsv1.StatefulSetStatus{
+				ObservedGeneration: 2,
+				ReadyReplicas:      3,
+				UpdatedReplicas:    3,
+				CurrentRevision:    "redis-leader-84594664cd",
+				UpdateRevision:     "redis-leader-cb7469b79",
+			},
+		}
+	}
+
+	t.Run("OnDelete passes once every pod runs the update revision", func(t *testing.T) {
+		sts := newStatefulSet(appsv1.StatefulSetUpdateStrategy{Type: appsv1.OnDeleteStatefulSetStrategyType})
+		svc := NewStatefulSetService(k8sClientFake.NewSimpleClientset(sts))
+
+		assert.True(t, svc.IsStatefulSetReady(context.TODO(), sts.Namespace, sts.Name))
+	})
+
+	t.Run("OnDelete stays unready until every pod runs the update revision", func(t *testing.T) {
+		sts := newStatefulSet(appsv1.StatefulSetUpdateStrategy{Type: appsv1.OnDeleteStatefulSetStrategyType})
+		sts.Status.UpdatedReplicas = 2
+		svc := NewStatefulSetService(k8sClientFake.NewSimpleClientset(sts))
+
+		assert.False(t, svc.IsStatefulSetReady(context.TODO(), sts.Namespace, sts.Name))
+	})
+
+	t.Run("RollingUpdate still waits for CurrentRevision to catch up", func(t *testing.T) {
+		sts := newStatefulSet(appsv1.StatefulSetUpdateStrategy{Type: appsv1.RollingUpdateStatefulSetStrategyType})
+		svc := NewStatefulSetService(k8sClientFake.NewSimpleClientset(sts))
+
+		assert.False(t, svc.IsStatefulSetReady(context.TODO(), sts.Namespace, sts.Name))
+	})
+}

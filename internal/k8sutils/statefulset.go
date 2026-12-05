@@ -67,7 +67,10 @@ func (s *StatefulSetService) IsStatefulSetReady(ctx context.Context, namespace, 
 		log.FromContext(ctx).V(1).Info("StatefulSet is not ready", "Status.UpdatedReplicas", sts.Status.UpdatedReplicas, "ExpectedUpdateReplicas", expectedUpdateReplicas)
 		return false
 	}
-	if partition == 0 && sts.Status.CurrentRevision != sts.Status.UpdateRevision {
+	// Kubernetes only advances Status.CurrentRevision under the RollingUpdate
+	// strategy. With OnDelete it stays on the old revision, so the pods running
+	// the update revision above is what tells the rollout is complete.
+	if !revisionCaughtUp(sts, partition) {
 		log.FromContext(ctx).V(1).Info("StatefulSet is not ready", "Status.CurrentRevision", sts.Status.CurrentRevision, "Status.UpdateRevision", sts.Status.UpdateRevision)
 		return false
 	}
@@ -80,6 +83,16 @@ func (s *StatefulSetService) IsStatefulSetReady(ctx context.Context, namespace, 
 		return false
 	}
 	return true
+}
+
+// revisionCaughtUp reports whether the StatefulSet has finished its rollout.
+// Kubernetes only advances Status.CurrentRevision under RollingUpdate; with
+// OnDelete it stays on the old revision after every pod was replaced by hand.
+func revisionCaughtUp(sts *appsv1.StatefulSet, partition int) bool {
+	if sts.Spec.UpdateStrategy.Type == appsv1.OnDeleteStatefulSetStrategyType {
+		return true
+	}
+	return partition != 0 || sts.Status.CurrentRevision == sts.Status.UpdateRevision
 }
 
 func (s *StatefulSetService) GetStatefulSetReplicas(ctx context.Context, namespace, name string) int32 {
