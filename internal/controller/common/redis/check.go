@@ -20,6 +20,7 @@ import (
 )
 
 type Checker interface {
+	SentinelsMonitoring(ctx context.Context, rs *rsvb2.RedisSentinel, master corev1.Pod) (configured, expected int, err error)
 	GetMasterFromReplication(ctx context.Context, rr *rr.RedisReplication) (corev1.Pod, error)
 	GetReplicationKeyCounts(ctx context.Context, rr *rr.RedisReplication, podNames []string) (map[string]int64, error)
 	GetPassword(ctx context.Context, ns string, secret *commonapi.ExistingPasswordSecret) (string, error)

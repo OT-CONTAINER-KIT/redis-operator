@@ -337,7 +337,7 @@ func TestConfigureSentinelPodUsesSentinelRedisSecret(t *testing.T) {
 	}
 	pod := corev1.Pod{Status: corev1.PodStatus{PodIP: "10.0.0.10"}}
 
-	err := r.configureSentinelPod(context.Background(), redisClient, inst, pod, "10.0.0.20", "")
+	err := r.configureSentinelPod(context.Background(), redisClient, inst, pod, &redis.ConnectionInfo{Host: "10.0.0.20", Port: "6379"})
 
 	require.NoError(t, err)
 	require.Len(t, redisClient.connections, 1)
@@ -380,7 +380,7 @@ func TestConfigureSentinelKeepsSentinelAndMasterPasswordsApart(t *testing.T) {
 	redisClient := &fakeSentinelRedisClient{svc: svc}
 	pod := corev1.Pod{Status: corev1.PodStatus{PodIP: "10.0.0.10"}}
 
-	err = r.configureSentinelPod(context.Background(), redisClient, inst, pod, "10.0.0.20", masterPassword)
+	err = r.configureSentinelPod(context.Background(), redisClient, inst, pod, &redis.ConnectionInfo{Host: "10.0.0.20", Port: "6379", Password: masterPassword})
 
 	require.NoError(t, err)
 	require.Len(t, redisClient.connections, 1)
@@ -405,7 +405,7 @@ func TestConfigureSentinelPodWithoutSecretSendsEmptyPassword(t *testing.T) {
 	}
 	pod := corev1.Pod{Status: corev1.PodStatus{PodIP: "10.0.0.10"}}
 
-	err := r.configureSentinelPod(context.Background(), redisClient, inst, pod, "10.0.0.20", "")
+	err := r.configureSentinelPod(context.Background(), redisClient, inst, pod, &redis.ConnectionInfo{Host: "10.0.0.20", Port: "6379"})
 
 	require.NoError(t, err)
 	require.Len(t, redisClient.connections, 1)
@@ -552,7 +552,7 @@ func TestConfigureSentinelPodTLS(t *testing.T) {
 			redisClient := &fakeSentinelRedisClient{svc: svc}
 			pod := corev1.Pod{Status: corev1.PodStatus{PodIP: "10.0.0.10"}}
 
-			err := r.configureSentinelPod(context.Background(), redisClient, inst, pod, "10.0.0.20", "")
+			err := r.configureSentinelPod(context.Background(), redisClient, inst, pod, &redis.ConnectionInfo{Host: "10.0.0.20", Port: "6379"})
 
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
@@ -641,11 +641,11 @@ func TestSentinelTLSConfigFollowsReissuedCertificate(t *testing.T) {
 	redisClient := &fakeSentinelRedisClient{svc: &fakeSentinelRedisService{slaves: 2, sentinels: 3}}
 	pod := corev1.Pod{Status: corev1.PodStatus{PodIP: "10.0.0.10"}}
 
-	require.NoError(t, r.configureSentinelPod(context.Background(), redisClient, inst, pod, "10.0.0.20", ""))
+	require.NoError(t, r.configureSentinelPod(context.Background(), redisClient, inst, pod, &redis.ConnectionInfo{Host: "10.0.0.20", Port: "6379"}))
 	reissued := ca.secret(t, "redis-tls-cert", "default", 2)
 	_, err := clientset.CoreV1().Secrets("default").Update(context.Background(), reissued, metav1.UpdateOptions{})
 	require.NoError(t, err)
-	require.NoError(t, r.configureSentinelPod(context.Background(), redisClient, inst, pod, "10.0.0.20", ""))
+	require.NoError(t, r.configureSentinelPod(context.Background(), redisClient, inst, pod, &redis.ConnectionInfo{Host: "10.0.0.20", Port: "6379"}))
 
 	require.Len(t, redisClient.connections, 2)
 	first := redisClient.connections[0].TLSConfig.Certificates[0].Certificate[0]
@@ -666,12 +666,12 @@ func TestSentinelTLSConfigFailsClosedWhenRenewalDropsCA(t *testing.T) {
 	redisClient := &fakeSentinelRedisClient{svc: &fakeSentinelRedisService{slaves: 2, sentinels: 3}}
 	pod := corev1.Pod{Status: corev1.PodStatus{PodIP: "10.0.0.10"}}
 
-	require.NoError(t, r.configureSentinelPod(context.Background(), redisClient, inst, pod, "10.0.0.20", ""))
+	require.NoError(t, r.configureSentinelPod(context.Background(), redisClient, inst, pod, &redis.ConnectionInfo{Host: "10.0.0.20", Port: "6379"}))
 	reissued := withoutCA(ca.secret(t, "redis-tls-cert", "default", 2))
 	_, err := clientset.CoreV1().Secrets("default").Update(context.Background(), reissued, metav1.UpdateOptions{})
 	require.NoError(t, err)
 
-	err = r.configureSentinelPod(context.Background(), redisClient, inst, pod, "10.0.0.20", "")
+	err = r.configureSentinelPod(context.Background(), redisClient, inst, pod, &redis.ConnectionInfo{Host: "10.0.0.20", Port: "6379"})
 
 	require.ErrorContains(t, err, `is missing the CA key "ca.crt"`)
 	assert.Len(t, redisClient.connections, 1, "no connection is made with the CA-less secret")
@@ -895,4 +895,21 @@ func TestEmbeddedSentinelResetSkipsFailoverLeader(t *testing.T) {
 	svc := &fakeSentinelRedisService{slaves: 5, sentinels: 3, flags: "master,failover_in_progress"}
 	require.NoError(t, (&Reconciler{}).sentinelResetIfNeed(context.Background(), newSentinelReplicationInstanceForTest(), svc))
 	assert.Zero(t, svc.resets)
+}
+
+func TestConfigureEmbeddedSentinelUsesMasterPodAliases(t *testing.T) {
+	inst := newSentinelReplicationInstanceForTest()
+	inst.Spec.Sentinel.ResolveHostnames = "yes"
+	inst.Spec.Sentinel.AnnounceHostnames = "no"
+	sts := embeddedSentinelSTS(inst)
+	master := newRunningPodForTest(inst.Namespace, inst.Name+"-0", "10.0.0.10", nil, true)
+	master.Status.PodIPs = []corev1.PodIP{{IP: master.Status.PodIP}, {IP: "fd00::10"}}
+	sentinel := newRunningPodForTest(inst.Namespace, sts.Name+"-0", "10.0.1.10", sts.Spec.Selector.MatchLabels, true)
+	svc := &fakeSentinelRedisService{slaves: 2, sentinels: 3}
+	r := &Reconciler{K8sClient: fake.NewSimpleClientset(sts, master, sentinel), sentinelClient: &fakeSentinelRedisClient{svc: svc}}
+	require.NoError(t, r.configureSentinel(context.Background(), inst, master.Name, nil))
+	hostname := replicationPodHostname(inst, master.Name)
+	require.NotNil(t, svc.monitoredMaster)
+	assert.Equal(t, hostname, svc.monitoredMaster.Host)
+	assert.ElementsMatch(t, []string{hostname, master.Status.PodIP, "fd00::10"}, svc.monitoredMaster.Aliases)
 }

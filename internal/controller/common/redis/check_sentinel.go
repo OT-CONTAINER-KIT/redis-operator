@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -63,7 +64,8 @@ type SentinelVoters struct {
 	Group        string
 	Password     string
 	TLS          *tls.Config
-	usePodDNS    bool
+	Namespace    string
+	standalone   bool
 }
 
 func StandaloneSentinelVoters(ctx context.Context, k8s kubernetes.Interface, rs *rsvb2.RedisSentinel) (*SentinelVoters, error) {
@@ -85,7 +87,8 @@ func StandaloneSentinelVoters(ctx context.Context, k8s kubernetes.Interface, rs 
 		Group:        rs.Spec.RedisSentinelConfig.MasterGroupName,
 		Password:     password,
 		TLS:          cfg,
-		usePodDNS:    cfg != nil,
+		Namespace:    rs.Namespace,
+		standalone:   true,
 	}, nil
 }
 
@@ -124,7 +127,7 @@ func ObserveSentinels(ctx context.Context, client redis.Client, voters *Sentinel
 	votes := make(map[string]int)
 	aliases := podAddressAliases(candidates)
 	for _, pod := range voters.Pods {
-		if !k8sutils.IsRedisPodProbeable(&pod) {
+		if !voters.canQuery(&pod) {
 			obs.Incomplete = true
 			continue
 		}
@@ -157,25 +160,39 @@ func (obs *SentinelObservation) finishElection(votes map[string]int, quorum int)
 	}
 }
 
-func (v *SentinelVoters) query(ctx context.Context, client redis.Client, pod corev1.Pod) (map[string]string, error) {
-	host := pod.Status.PodIP
-	if v.usePodDNS {
-		host = podHostname(pod.Namespace, pod.Name)
+func isSentinelReachable(pod *corev1.Pod) bool {
+	return pod != nil && pod.Status.Phase == corev1.PodRunning && pod.Status.PodIP != "" && pod.DeletionTimestamp == nil
+}
+
+func (v *SentinelVoters) canQuery(pod *corev1.Pod) bool {
+	if v.standalone {
+		return isSentinelReachable(pod)
 	}
-	conn := &redis.ConnectionInfo{Host: host, Port: "26379", Password: v.Password, TLSConfig: v.TLS}
+	return k8sutils.IsRedisPodProbeable(pod)
+}
+
+func (v *SentinelVoters) query(ctx context.Context, client redis.Client, pod corev1.Pod) (map[string]string, error) {
+	conn := &redis.ConnectionInfo{Host: pod.Status.PodIP, Port: "26379", Password: v.Password, TLSConfig: v.TLS}
+	if v.standalone && v.TLS != nil {
+		ns := pod.Namespace
+		if ns == "" {
+			ns = v.Namespace
+		}
+		configureSentinelPodTLS(conn, &pod, podHostname(ns, pod.Name))
+	}
 	return client.Connect(conn).SentinelMaster(ctx, v.Group)
 }
 
 func (obs *SentinelObservation) countVote(fields map[string]string, maxEpoch uint64, votes map[string]int, aliases map[string]string) uint64 {
+	if redis.SentinelFailoverInProgress(fields) {
+		obs.FailoverInProgress = true
+	}
 	if fields == nil || isPlaceholderAddress(fields["ip"]) {
 		obs.Uninitialized++
 		return maxEpoch
 	}
 	obs.Monitored++
 	obs.Reports = append(obs.Reports, fields)
-	if redis.SentinelFailoverInProgress(fields) {
-		obs.FailoverInProgress = true
-	}
 	epoch, err := strconv.ParseUint(fields["config-epoch"], 10, 64)
 	if err != nil {
 		obs.Incomplete = true
@@ -200,7 +217,9 @@ func podAddressAliases(pods []corev1.Pod) map[string]string {
 	aliases := make(map[string]string, len(pods))
 	for _, pod := range pods {
 		if ip := addressHost(pod.Status.PodIP); ip != "" {
-			aliases[podHostname(pod.Namespace, pod.Name)] = ip
+			for _, alias := range podAliases(pod.Namespace, &pod) {
+				aliases[addressHost(alias)] = ip
+			}
 		}
 	}
 	return aliases
@@ -212,24 +231,67 @@ func isPlaceholderAddress(raw string) bool {
 }
 
 func addressHost(raw string) string {
-	if addr, err := netip.ParseAddrPort(raw); err == nil {
-		return addr.Addr().String()
+	if host, _, err := net.SplitHostPort(raw); err == nil {
+		raw = host
 	}
-	if addr, err := netip.ParseAddr(strings.Trim(raw, "[]")); err == nil {
-		return addr.String()
-	}
-	if strings.Contains(raw, ":") {
-		if host, _, err := net.SplitHostPort(raw); err == nil {
-			return host
-		}
-	}
-	return raw
+	return redis.NormalizeHost(strings.Trim(raw, "[]"))
 }
 
-// SentinelHostMatchesPod compares a reported master address with the pod IP and DNS name.
+func podAliases(namespace string, pod *corev1.Pod) []string {
+	var aliases []string
+	if pod.Name != "" {
+		aliases = append(aliases, podHostname(namespace, pod.Name))
+	}
+	if pod.Status.PodIP != "" {
+		aliases = append(aliases, pod.Status.PodIP)
+	}
+	for _, addr := range pod.Status.PodIPs {
+		if addr.IP != "" && !slices.Contains(aliases, addr.IP) {
+			aliases = append(aliases, addr.IP)
+		}
+	}
+	return aliases
+}
+
+// SentinelMasterConnection describes the address to monitor and all equivalent pod addresses.
+func SentinelMasterConnection(namespace string, pod *corev1.Pod, resolveHostnames string) *redis.ConnectionInfo {
+	if pod.Namespace != "" {
+		namespace = pod.Namespace
+	}
+	host := pod.Status.PodIP
+	if resolveHostnames == "yes" {
+		host = podHostname(namespace, pod.Name)
+	}
+	return &redis.ConnectionInfo{Host: host, Port: "6379", Aliases: podAliases(namespace, pod)}
+}
+
+// SentinelHostMatchesPod compares a reported master address with all addresses of the pod.
 func SentinelHostMatchesPod(host, namespace string, pod *corev1.Pod) bool {
-	host = addressHost(host)
-	return host != "" && (host == addressHost(pod.Status.PodIP) || host == podHostname(namespace, pod.Name))
+	conn := redis.ConnectionInfo{Aliases: podAliases(namespace, pod)}
+	return conn.MatchesHost(addressHost(host))
+}
+
+func (c *checker) SentinelsMonitoring(ctx context.Context, rs *rsvb2.RedisSentinel, master corev1.Pod) (configured, expected int, err error) {
+	expected = int(ptr.Deref(rs.Spec.Size, 1))
+	if rs.Spec.RedisSentinelConfig == nil {
+		return 0, expected, nil
+	}
+	ns := master.Namespace
+	if ns == "" {
+		ns = rs.Namespace
+	}
+	err = forEachSentinel(ctx, c.k8s, c.redis, rs, func(sentinel redis.Service) error {
+		fields, err := sentinel.SentinelMaster(ctx, rs.Spec.RedisSentinelConfig.MasterGroupName)
+		if err != nil {
+			return err
+		}
+		port := fields["port"]
+		if (port == "" || port == "6379") && SentinelHostMatchesPod(fields["ip"], ns, &master) {
+			configured++
+		}
+		return nil
+	})
+	return configured, expected, err
 }
 
 // GetSentinelElectedMaster verifies the monitored pod or permits Redis role discovery

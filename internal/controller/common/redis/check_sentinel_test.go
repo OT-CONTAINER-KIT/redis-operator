@@ -3,6 +3,9 @@ package redis
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	commonapi "github.com/OT-CONTAINER-KIT/redis-operator/api/common/v1beta2"
@@ -184,7 +187,10 @@ func TestStandaloneSentinelInvalidTLSNeverConnects(t *testing.T) {
 			ctx := context.Background()
 			_, err := c.GetSentinelElectedMaster(ctx, rs, rr)
 			require.ErrorIs(t, err, ErrSentinelLookup)
-			require.Error(t, h.SentinelMonitor(ctx, rs, "10.0.0.10"))
+			master := corev1.Pod{Status: corev1.PodStatus{PodIP: "10.0.0.10"}}
+			_, _, err = c.SentinelsMonitoring(ctx, rs, master)
+			require.Error(t, err)
+			require.Error(t, h.SentinelMonitor(ctx, rs, master))
 			require.Error(t, h.SentinelSet(ctx, rs, "10.0.0.10"))
 			require.Error(t, h.SentinelReset(ctx, rs, rr))
 			assert.Empty(t, client.connectHosts)
@@ -295,4 +301,76 @@ func TestStandaloneSentinelVotersTrimPassword(t *testing.T) {
 	voters, err := StandaloneSentinelVoters(context.Background(), k8sfake.NewSimpleClientset(objects...), rs)
 	require.NoError(t, err)
 	require.Equal(t, "secret", voters.Password)
+}
+
+func sentinelTLSSecret(t *testing.T, ns string) *corev1.Secret {
+	t.Helper()
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "tls", Namespace: ns}, Data: map[string][]byte{}}
+	for _, key := range []string{"ca.crt", "tls.crt", "tls.key"} {
+		data, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "tests", "testdata", "secrets", key))
+		require.NoError(t, err)
+		secret.Data[key] = data
+	}
+	return secret
+}
+
+func TestSentinelsMonitoringMatchesMasterPod(t *testing.T) {
+	rs, _, objects := newSentinelFixture("10.0.1.10", "10.0.1.11", "10.0.1.12", "10.0.1.13", "10.0.1.14")
+	unready := objects[2].(*corev1.Pod)
+	unready.Status.Conditions = nil
+	objects[5].(*corev1.Pod).DeletionTimestamp = ptr.To(metav1.Now())
+	rs.Spec.TLS = &commonapi.TLSConfig{Secret: corev1.SecretVolumeSource{SecretName: "tls"}}
+	objects = append(objects, sentinelTLSSecret(t, rs.Namespace))
+	master := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "redis-0"}, Status: corev1.PodStatus{
+		PodIP: "10.0.0.10", PodIPs: []corev1.PodIP{{IP: "fd00::10"}},
+	}}
+	host := func(i int) string { return podHostname(rs.Namespace, objects[i].(*corev1.Pod).Name) }
+	client := &fakeRedisClient{sentinelMasterByHost: map[string]map[string]string{
+		host(1):              {"ip": "::ffff:10.0.0.10"},
+		unready.Status.PodIP: sentinelMonitoringAddress(strings.ToUpper(podHostname(rs.Namespace, master.Name)) + "."),
+		host(3):              sentinelMonitoringAddress("fd00:0:0:0:0:0:0:10"),
+		host(4):              {"ip": master.Status.PodIP, "port": "6380"},
+		host(5):              sentinelMonitoringAddress(master.Status.PodIP),
+	}}
+	c := &checker{k8s: k8sfake.NewSimpleClientset(objects...), redis: client}
+	configured, expected, err := c.SentinelsMonitoring(context.Background(), rs, master)
+	require.NoError(t, err)
+	assert.Equal(t, 3, configured)
+	assert.Equal(t, 5, expected)
+	require.Equal(t, []string{host(1), unready.Status.PodIP, host(3), host(4)}, client.connectHosts)
+	require.NotNil(t, client.connections[1].TLSConfig)
+	assert.Equal(t, host(2), client.connections[1].TLSConfig.ServerName)
+}
+
+func TestObserveStandaloneSentinelFailoverBeforeReadiness(t *testing.T) {
+	rs, _, objects := newSentinelFixture("10.0.1.10", "10.0.1.11")
+	objects[1].(*corev1.Pod).Status.Conditions = nil
+	objects[2].(*corev1.Pod).DeletionTimestamp = ptr.To(metav1.Now())
+	rs.Spec.TLS = &commonapi.TLSConfig{Secret: corev1.SecretVolumeSource{SecretName: "tls"}}
+	objects = append(objects, sentinelTLSSecret(t, rs.Namespace))
+	ctx := context.Background()
+	voters, err := StandaloneSentinelVoters(ctx, k8sfake.NewSimpleClientset(objects...), rs)
+	require.NoError(t, err)
+	voters.Pods[0].Namespace = ""
+	report := sentinelMonitoringAddress("10.0.0.10")
+	report["flags"] = "master,failover_in_progress"
+	client := &fakeRedisClient{sentinelMasterByHost: map[string]map[string]string{"10.0.1.10": report}}
+	for _, serverName := range []string{"", "configured.example"} {
+		voters.TLS.ServerName = serverName
+		obs, err := ObserveSentinels(ctx, client, voters, nil)
+		require.NoError(t, err)
+		assert.True(t, obs.FailoverInProgress)
+		assert.True(t, obs.Incomplete)
+		require.Len(t, client.connections, 1)
+		conn := client.connections[0]
+		assert.Equal(t, "10.0.1.10", conn.Host)
+		require.NotSame(t, voters.TLS, conn.TLSConfig)
+		assert.Equal(t, serverName, voters.TLS.ServerName)
+		want := serverName
+		if want == "" {
+			want = podHostname(rs.Namespace, voters.Pods[0].Name)
+		}
+		assert.Equal(t, want, conn.TLSConfig.ServerName)
+		client.connections = nil
+	}
 }

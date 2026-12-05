@@ -392,26 +392,20 @@ func (r *Reconciler) configureSentinel(ctx context.Context, inst *rrvb2.RedisRep
 	if err != nil {
 		return fmt.Errorf("get master pod: %w", err)
 	}
-	var monitorAddr string
-	if inst.Spec.Sentinel.ResolveHostnames == "yes" {
-		monitorAddr = replicationPodHostname(inst, masterPodName)
-	} else {
-		monitorAddr = masterPod.Status.PodIP
-	}
-
-	if monitorAddr == "" {
+	master := redishealer.SentinelMasterConnection(inst.Namespace, masterPod, inst.Spec.Sentinel.ResolveHostnames)
+	if master.Host == "" {
 		return fmt.Errorf("master pod IP not ready")
 	}
 
-	masterPassword, err := r.masterPassword(ctx, inst)
+	master.Password, err = r.masterPassword(ctx, inst)
 	if err != nil {
 		return fmt.Errorf("get master password secret: %w", err)
 	}
 
-	return r.configureSentinelPods(ctx, inst, monitorAddr, masterPassword, unreachable)
+	return r.configureSentinelPods(ctx, inst, master, unreachable)
 }
 
-func (r *Reconciler) configureSentinelPods(ctx context.Context, inst *rrvb2.RedisReplication, monitorAddr, masterPassword string, unreachable []string) error {
+func (r *Reconciler) configureSentinelPods(ctx context.Context, inst *rrvb2.RedisReplication, master *redis.ConnectionInfo, unreachable []string) error {
 	sentinelPods, err := redishealer.PodsOfStatefulSet(ctx, r.K8sClient, inst.Namespace, inst.SentinelStatefulSet())
 	if err != nil {
 		return fmt.Errorf("get sentinel pods: %w", err)
@@ -423,7 +417,7 @@ func (r *Reconciler) configureSentinelPods(ctx context.Context, inst *rrvb2.Redi
 		if !k8sutils.IsRedisPodProbeable(&pod) || slices.Contains(unreachable, pod.Name) {
 			continue
 		}
-		if err := r.configureSentinelPod(ctx, redisClient, inst, pod, monitorAddr, masterPassword); err != nil {
+		if err := r.configureSentinelPod(ctx, redisClient, inst, pod, master); err != nil {
 			errs = append(errs, fmt.Errorf("configure sentinel pod %s: %w", pod.Name, err))
 		}
 	}
@@ -435,8 +429,7 @@ func (r *Reconciler) configureSentinelPod(
 	redisClient redis.Client,
 	inst *rrvb2.RedisReplication,
 	sentinelPod corev1.Pod,
-	masterAddr string,
-	masterPassword string,
+	master *redis.ConnectionInfo,
 ) error {
 	sentinelPassword, err := r.sentinelPassword(ctx, inst)
 	if err != nil {
@@ -456,16 +449,10 @@ func (r *Reconciler) configureSentinelPod(
 
 	sentinelService := redisClient.Connect(sentinelConnInfo)
 
-	masterConnInfo := &redis.ConnectionInfo{
-		Host:     masterAddr,
-		Port:     "6379",
-		Password: masterPassword,
-	}
-
 	quorum := int(inst.Spec.Sentinel.Size/2) + 1
 	if err := sentinelService.SentinelMonitor(
 		ctx,
-		masterConnInfo,
+		master,
 		masterGroupName,
 		fmt.Sprintf("%d", quorum),
 	); err != nil {

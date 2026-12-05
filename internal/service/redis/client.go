@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -18,7 +20,8 @@ const (
 
 type ConnectionInfo struct {
 	// Host is the IP address or hostname for connection
-	Host string
+	Host    string
+	Aliases []string
 	// Port is the port for redis or sentinel
 	Port     string
 	Password string
@@ -34,6 +37,25 @@ type ClusterStatus struct {
 // GetAddress returns the connection address
 func (c *ConnectionInfo) GetAddress() string {
 	return net.JoinHostPort(c.Host, c.Port)
+}
+
+// NormalizeHost returns the canonical IP address or DNS name used to match Sentinel reports.
+func NormalizeHost(host string) string {
+	host = strings.TrimSuffix(host, ".")
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Unmap().String()
+	}
+	return strings.ToLower(host)
+}
+
+// MatchesHost reports whether Sentinel resolved the master to one of its known addresses.
+func (c *ConnectionInfo) MatchesHost(host string) bool {
+	host = NormalizeHost(host)
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		return false
+	}
+	matches := func(alias string) bool { return NormalizeHost(alias) == host }
+	return matches(c.Host) || slices.ContainsFunc(c.Aliases, matches)
 }
 
 type Client interface {
@@ -246,12 +268,15 @@ func sentinelMonitor(ctx context.Context, client *rediscli.Client, master *Conne
 }
 
 func removeMismatchedMonitor(ctx context.Context, client *rediscli.Client, monitored map[string]string, master *ConnectionInfo, masterGroupName string) (bool, error) {
+	if SentinelFailoverInProgress(monitored) {
+		return true, nil
+	}
 	ip, hasIP := monitored["ip"]
 	port, hasPort := monitored["port"]
 	if !hasIP || !hasPort || port == "" {
 		return false, fmt.Errorf("read the master sentinel monitors: incomplete reply missing ip or port")
 	}
-	if ip == master.Host && port == master.Port {
+	if port == master.Port && master.MatchesHost(ip) {
 		return true, nil
 	}
 	return false, client.Do(ctx, "SENTINEL", "REMOVE", masterGroupName).Err()
