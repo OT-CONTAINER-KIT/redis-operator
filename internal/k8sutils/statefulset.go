@@ -267,11 +267,8 @@ func patchStatefulSet(ctx context.Context, storedStateful, newStateful *appsv1.S
 
 	log.FromContext(ctx).V(1).Info("Changes detected in statefulset, updating...", "patch", string(patchResult.Patch), "VCT modified", vctModified)
 
-	// Merge missing annotations from the stored object into the new object.
-	mergeAnnotations(storedStateful, newStateful)
-
-	// Set the last applied annotation for future patch comparisons.
-	if err := patch.DefaultAnnotator.SetLastAppliedAnnotation(newStateful); err != nil {
+	// Set the last applied annotation for future patch comparisons and keep the stored annotations.
+	if err := setLastAppliedAndMergeAnnotations(storedStateful, newStateful); err != nil {
 		log.FromContext(ctx).Error(err, "Failed to set last applied annotation for redis statefulset")
 		return err
 	}
@@ -300,18 +297,6 @@ func storageHasVolumeClaimTemplate(storage *commonapi.Storage) bool {
 // hasVolumeClaimTemplates checks if the StatefulSet has VolumeClaimTemplates and if their counts match.
 func hasVolumeClaimTemplates(new, stored *appsv1.StatefulSet) bool {
 	return len(new.Spec.VolumeClaimTemplates) >= 1 && len(new.Spec.VolumeClaimTemplates) == len(stored.Spec.VolumeClaimTemplates)
-}
-
-// mergeAnnotations merges annotations from the stored object into the new object if missing.
-func mergeAnnotations(stored, new *appsv1.StatefulSet) {
-	if new.Annotations == nil {
-		new.Annotations = make(map[string]string)
-	}
-	for key, value := range stored.Annotations {
-		if _, exists := new.Annotations[key]; !exists {
-			new.Annotations[key] = value
-		}
-	}
 }
 
 // generateStatefulSetsDef generates the statefulsets definition of Redis
