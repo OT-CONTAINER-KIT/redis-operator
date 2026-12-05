@@ -4,6 +4,8 @@ apiVersion: chainsaw.kyverno.io/v1alpha1
 kind: Test
 metadata:
   name: acl-user-redis-cluster
+  labels:
+    e2e.redis.opstreelabs.in/scope: cluster
 spec:
   steps:
     - try:
