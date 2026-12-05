@@ -2,6 +2,9 @@ package k8sutils
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"path"
 	"sort"
@@ -22,6 +25,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -181,21 +185,28 @@ type initContainerParameters struct {
 	SecurityContext       *corev1.SecurityContext
 }
 
-// CreateOrUpdateStateFul method will create or update Redis service
+// CreateOrUpdateStateFul creates or updates the Redis StatefulSet. Missing required configuration
+// can delay pod startup but must not trigger replacement of existing pods.
 func CreateOrUpdateStateFul(ctx context.Context, cl kubernetes.Interface, namespace string, stsMeta metav1.ObjectMeta, params statefulSetParameters, ownerDef metav1.OwnerReference, initcontainerParams initContainerParameters, containerParams containerParameters, sidecars *[]commonapi.Sidecar) error {
-	storedStateful, err := GetStatefulSet(ctx, cl, namespace, stsMeta.Name)
-	statefulSetDef := generateStatefulSetsDef(stsMeta, params, ownerDef, initcontainerParams, containerParams, getSidecars(sidecars))
-	if err != nil {
-		if err := patch.DefaultAnnotator.SetLastAppliedAnnotation(statefulSetDef); err != nil { //nolint:gocritic
-			log.FromContext(ctx).Error(err, "Unable to patch redis statefulset with comparison object")
-			return err
-		}
-		if apierrors.IsNotFound(err) {
-			return createStatefulSet(ctx, cl, namespace, statefulSetDef)
-		}
+	stored, err := GetStatefulSet(ctx, cl, namespace, stsMeta.Name)
+	if err != nil && !apierrors.IsNotFound(err) {
 		return err
 	}
-	return patchStatefulSet(ctx, storedStateful, statefulSetDef, namespace, params.RecreateStatefulSet, params.RecreateStatefulsetStrategy, cl)
+	desired := generateStatefulSetsDef(stsMeta, params, ownerDef, initcontainerParams, containerParams, getSidecars(sidecars))
+	sourceErr := stampConfigSources(ctx, cl, namespace, desired.Spec.Template.Annotations, params, containerParams)
+	if stored != nil {
+		if sourceErr != nil {
+			return client.IgnoreNotFound(sourceErr)
+		}
+		return patchStatefulSet(ctx, stored, desired, namespace, params.RecreateStatefulSet, params.RecreateStatefulsetStrategy, cl)
+	}
+	if err := patch.DefaultAnnotator.SetLastAppliedAnnotation(desired); err != nil {
+		return err
+	}
+	if err := createStatefulSet(ctx, cl, namespace, desired); err != nil {
+		return err
+	}
+	return client.IgnoreNotFound(sourceErr)
 }
 
 // patchStatefulSet patches the Redis StatefulSet by applying changes while maintaining atomicity.
@@ -444,6 +455,40 @@ func getExternalConfig(configMapName string) []corev1.Volume {
 			},
 		},
 	}
+}
+
+func stampConfigSources(ctx context.Context, cl kubernetes.Interface, namespace string, annotations map[string]string, params statefulSetParameters, container containerParameters) error {
+	if name := ptr.Deref(params.ExternalConfig, ""); name != "" {
+		cm, err := cl.CoreV1().ConfigMaps(namespace).Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		annotations[common.AnnotationKeyExternalConfigChecksum] = computeConfigMapChecksum(cm)
+	}
+	var password *commonapi.ExistingPasswordSecret
+	if ptr.Deref(container.EnabledPassword, false) {
+		password = &commonapi.ExistingPasswordSecret{Name: container.SecretName}
+	}
+	refs := common.ReferencedSecrets(container.TLSConfig, container.ACLConfig, password, container.SentinelPasswordSecret)
+	return refs.StampVersions(ctx, cl.CoreV1().Secrets(namespace), annotations)
+}
+
+func computeConfigMapChecksum(cm *corev1.ConfigMap) string {
+	if cm == nil {
+		return ""
+	}
+	payload, err := json.Marshal(struct {
+		Data       map[string]string `json:"data,omitempty"`
+		BinaryData map[string][]byte `json:"binaryData,omitempty"`
+	}{
+		Data:       cm.Data,
+		BinaryData: cm.BinaryData,
+	})
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(payload)
+	return hex.EncodeToString(sum[:])
 }
 
 // createPVCTemplate will create the persistent volume claim template

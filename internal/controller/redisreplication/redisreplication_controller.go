@@ -36,6 +36,7 @@ const (
 type Reconciler struct {
 	client.Client
 	k8sutils.StatefulSet
+	recoveryProbe              replicationProbe
 	Healer                     redishealer.Healer
 	Checker                    redishealer.Checker
 	K8sClient                  kubernetes.Interface
@@ -244,38 +245,7 @@ func (r *Reconciler) observedRedisReplicationMaster(ctx context.Context, instanc
 	case 0:
 		return "", false
 	case 1:
-		candidate := topology.Masters[0]
-		if topology.Complete() {
-			return candidate, true
-		}
-		if r.redisReplicationRealMaster(ctx, instance, topology.Masters) == candidate {
-			return candidate, true
-		}
-		if instance.EnableSentinel() {
-			monitored, err := r.sentinelMonitoredMaster(ctx, instance, topology.Masters)
-			if err != nil {
-				log.FromContext(ctx).Error(err, "Not trusting the only observed master: the topology is incomplete, the pod has no attached replicas and sentinel could not be asked",
-					"candidate", candidate,
-					"unobservedPods", topology.Unobserved)
-				return "", false
-			}
-			if monitored == candidate {
-				return candidate, true
-			}
-			log.FromContext(ctx).Info("Not trusting the only observed master: the topology is incomplete, the pod has no attached replicas and sentinel does not report it as master",
-				"candidate", candidate,
-				"statusMasterNode", instance.Status.MasterNode,
-				"unobservedPods", topology.Unobserved)
-			return "", false
-		}
-		if candidate == instance.Status.MasterNode {
-			return candidate, true
-		}
-		log.FromContext(ctx).Info("Not trusting the only observed master: the topology is incomplete, the pod has no attached replicas and it is not the recorded master",
-			"candidate", candidate,
-			"statusMasterNode", instance.Status.MasterNode,
-			"unobservedPods", topology.Unobserved)
-		return "", false
+		return r.observedSingleMaster(ctx, instance, topology)
 	default:
 		realMaster := r.redisReplicationRealMaster(ctx, instance, topology.Masters)
 		if realMaster == "" && instance.EnableSentinel() {
@@ -291,6 +261,41 @@ func (r *Reconciler) observedRedisReplicationMaster(ctx context.Context, instanc
 		}
 		return realMaster, realMaster != ""
 	}
+}
+
+func (r *Reconciler) observedSingleMaster(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology) (string, bool) {
+	candidate := topology.Masters[0]
+	if topology.Complete() {
+		return candidate, true
+	}
+	if r.redisReplicationRealMaster(ctx, instance, topology.Masters) == candidate {
+		return candidate, true
+	}
+	if instance.EnableSentinel() {
+		monitored, err := r.sentinelMonitoredMaster(ctx, instance, topology.Masters)
+		if err != nil {
+			log.FromContext(ctx).Error(err, "Not trusting the only observed master: the topology is incomplete, the pod has no attached replicas and sentinel could not be asked",
+				"candidate", candidate,
+				"unobservedPods", topology.Unobserved)
+			return "", false
+		}
+		if monitored == candidate {
+			return candidate, true
+		}
+		log.FromContext(ctx).Info("Not trusting the only observed master: the topology is incomplete, the pod has no attached replicas and sentinel does not report it as master",
+			"candidate", candidate,
+			"statusMasterNode", instance.Status.MasterNode,
+			"unobservedPods", topology.Unobserved)
+		return "", false
+	}
+	if candidate == instance.Status.MasterNode {
+		return candidate, true
+	}
+	log.FromContext(ctx).Info("Not trusting the only observed master: the topology is incomplete, the pod has no attached replicas and it is not the recorded master",
+		"candidate", candidate,
+		"statusMasterNode", instance.Status.MasterNode,
+		"unobservedPods", topology.Unobserved)
+	return "", false
 }
 
 type reconciler struct {
@@ -321,23 +326,29 @@ func (r *Reconciler) reconcileResources(ctx context.Context, instance *rrvb2.Red
 	if err := k8sutils.ReconcileReplicationPodDisruptionBudget(ctx, instance, instance.Spec.PodDisruptionBudget, r.K8sClient); err != nil {
 		return intctrlutil.RequeueAfter(ctx, time.Second*60, "")
 	}
-	if instance.EnableSentinel() {
-		svc := newSentinelService(instance)
-		_, err := service.Reconcile(ctx, r.Client, svc, instance)
-		if err != nil {
+	if !instance.EnableSentinel() {
+		return intctrlutil.Reconciled()
+	}
+	svc := newSentinelService(instance)
+	_, err := service.Reconcile(ctx, r.Client, svc, instance)
+	if err != nil {
+		return intctrlutil.RequeueE(ctx, err, "")
+	}
+	// The Sentinel pods mount this ConfigMap, so it must exist before them.
+	if instance.Spec.TLS != nil {
+		if _, err := configmap.Reconcile(ctx, r.Client, newSentinelTLSConfigMap(instance), instance); err != nil {
 			return intctrlutil.RequeueE(ctx, err, "")
 		}
-		// The Sentinel pods mount this ConfigMap, so it must exist before them.
-		if instance.Spec.TLS != nil {
-			if _, err := configmap.Reconcile(ctx, r.Client, newSentinelTLSConfigMap(instance), instance); err != nil {
-				return intctrlutil.RequeueE(ctx, err, "")
-			}
-		}
-		sts := newSentinelStatefulSet(instance, svc.Name)
-		_, err = statefulset.Reconcile(ctx, r.Client, sts, instance)
-		if err != nil {
-			return intctrlutil.RequeueE(ctx, err, "")
-		}
+	}
+	sts := newSentinelStatefulSet(instance, svc.Name)
+	secrets := common.ReferencedSecrets(instance.Spec.TLS, nil, instance.Spec.KubernetesConfig.ExistingPasswordSecret, instance.Spec.Sentinel.ExistingPasswordSecret)
+	sourceErr := secrets.StampVersions(ctx, r.K8sClient.CoreV1().Secrets(instance.Namespace), sts.Spec.Template.Annotations)
+	if err := client.IgnoreNotFound(sourceErr); err != nil {
+		return intctrlutil.RequeueE(ctx, err, "failed to read embedded Sentinel secrets")
+	}
+	_, err = statefulset.Reconcile(ctx, r.Client, sts, instance, sourceErr == nil)
+	if err != nil {
+		return intctrlutil.RequeueE(ctx, err, "")
 	}
 	return intctrlutil.Reconciled()
 }
@@ -513,103 +524,79 @@ func (r *Reconciler) reconcileRedis(ctx context.Context, instance *rrvb2.RedisRe
 		}
 	}
 
-	var realMaster string
 	topology, err := r.redisReplicationTopology(ctx, instance)
 	if err != nil {
 		return intctrlutil.RequeueE(ctx, err, "")
 	}
-	masterNodes, slaveNodes := topology.Masters, topology.Slaves
-	observedPods := topology.Observed()
-	incompleteTopology := !topology.Complete()
-	realMaster, masterPositivelyIdentified := r.observedRedisReplicationMaster(ctx, instance, topology)
-	if len(masterNodes) > 1 {
-		log.FromContext(ctx).Info("Creating redis replication by executing replication creation commands")
+	return r.reconcileReplicationTopology(ctx, instance, topology)
+}
 
-		// Cascading fallback when no pod currently has connected_slaves > 0.
-		// Only bootstrap from a complete topology with no slaves so a master is
-		// never elected from a partial view of the pods.
-		if realMaster == "" && len(slaveNodes) == 0 && !incompleteTopology {
-			// Reuse the last-known master from Status.MasterNode if it is still
-			// running, so a full restart does not arbitrarily move the master.
-			if instance.Status.MasterNode != "" && k8sutils.IsPodRunning(ctx, r.K8sClient, instance.Namespace, instance.Status.MasterNode) {
-				log.FromContext(ctx).Info("No master with attached slaves found, falling back to Status.MasterNode",
-					"statusMasterNode", instance.Status.MasterNode)
-				realMaster = instance.Status.MasterNode
-			}
-
-			// Elect a new master based on redis offset. This is a best-effort attempt to pick the most up-to-date master.
-			if realMaster == "" {
-				bestMaster := k8sutils.GetRedisReplicationBestMaster(ctx, r.K8sClient, instance, masterNodes)
-				if bestMaster != "" {
-					log.FromContext(ctx).Info("No master with attached slaves found, falling back to best master based on Redis offset",
-						"bestMaster", bestMaster)
-					realMaster = bestMaster
-				}
-			}
-
-			// Last resort: all pods are standalone masters (fresh cluster or full restart).
-			// Arbitrarily pick masterNodes[0] as the new master to bootstrap replication.
-			// This choice is stable within a reconcile cycle and will be corrected by
-			// Status.MasterNode on subsequent cycles once replication is established.
-			if realMaster == "" {
-				log.FromContext(ctx).Info("No real master found via slave count or Status.MasterNode; "+
-					"electing first master node as bootstrap master", "podName", masterNodes[0])
-				realMaster = masterNodes[0]
-			}
-		}
-		if incompleteTopology {
-			log.FromContext(ctx).Info("Skipping replication reconfiguration because the observed topology is incomplete",
-				"observedPods", observedPods,
-				"unobservedPods", topology.Unobserved)
-		} else if realMaster == "" {
-			log.FromContext(ctx).Info("Skipping replication reconfiguration because the current master could not be identified")
-		} else if err := r.createRedisReplicationLink(ctx, instance, masterNodes, realMaster); err != nil {
-			log.FromContext(ctx).Error(err, "Failed to create redis replication link",
-				"master", realMaster, "masters", masterNodes)
-			return intctrlutil.RequeueAfter(ctx, replicationLinkRetry(err), "")
-		}
-	} else if len(masterNodes) == 1 && len(slaveNodes) > 0 {
-		currentRealMaster := r.redisReplicationRealMaster(ctx, instance, masterNodes)
-
-		if currentRealMaster == "" && !instance.EnableSentinel() {
-			log.FromContext(ctx).Info("Detected disconnected slaves, reconfiguring replication",
-				"master", realMaster, "slaves", slaveNodes)
-
-			if incompleteTopology {
-				log.FromContext(ctx).Info("Skipping master-slave reconfiguration because the observed topology is incomplete",
-					"observedPods", observedPods,
-					"unobservedPods", topology.Unobserved)
-			} else {
-				allPods := append(masterNodes, slaveNodes...)
-				if err := r.createRedisReplicationLink(ctx, instance, allPods, realMaster); err != nil {
-					log.FromContext(ctx).Error(err, "Failed to reconfigure master-slave replication",
-						"master", realMaster, "slaves", slaveNodes)
-					return intctrlutil.RequeueAfter(ctx, replicationLinkRetry(err), "")
-				}
-				log.FromContext(ctx).Info("Successfully reconfigured slave replication")
-			}
+func (r *Reconciler) reconcileReplicationTopology(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology) (ctrl.Result, error) {
+	master, identified := r.observedRedisReplicationMaster(ctx, instance, topology)
+	configureSentinel := instance.EnableSentinel() && (topology.Complete() || identified)
+	var err error
+	if topology.Complete() {
+		switch {
+		case len(topology.Masters) > 1:
+			master, err = r.reconcileMultipleMasters(ctx, instance, topology, master)
+		case len(topology.Masters) == 1 && len(topology.Slaves) > 0:
+			configureSentinel, err = r.reconcileDisconnectedReplicas(ctx, instance, topology, master)
 		}
 	}
-
-	monitoring.RedisReplicationReplicasSizeMismatch.WithLabelValues(instance.Namespace, instance.Name).Set(0)
-	if instance.Spec.Size != nil && int(*instance.Spec.Size) != observedPods {
-		monitoring.RedisReplicationReplicasSizeMismatch.WithLabelValues(instance.Namespace, instance.Name).Set(1)
+	if err != nil {
+		log.FromContext(ctx).Error(err, "Failed to configure Redis replication", "master", master)
+		return intctrlutil.RequeueAfter(ctx, replicationLinkRetry(err), "")
 	}
-
-	monitoring.RedisReplicationReplicasSizeCurrent.WithLabelValues(instance.Namespace, instance.Name).Set(float64(observedPods))
-	monitoring.RedisReplicationReplicasSizeDesired.WithLabelValues(instance.Namespace, instance.Name).Set(float64(*instance.Spec.Size))
-
-	if instance.EnableSentinel() {
-		if incompleteTopology && !masterPositivelyIdentified {
-			log.FromContext(ctx).Info("Skipping sentinel reconfiguration because topology is incomplete and the master is ambiguous",
-				"observedPods", observedPods,
-				"unobservedPods", topology.Unobserved)
-		} else if err := r.configureReplicationSentinel(ctx, instance, realMaster); err != nil {
+	recordReplicationSize(instance, topology.Observed())
+	if configureSentinel {
+		if err := r.configureReplicationSentinel(ctx, instance, master); err != nil {
 			log.FromContext(ctx).Error(err, "failed to configure sentinel")
 		}
 	}
-
 	return intctrlutil.Reconciled()
+}
+
+func (r *Reconciler) reconcileMultipleMasters(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, master string) (string, error) {
+	if master == "" && len(topology.Slaves) == 0 {
+		master = r.bootstrapReplicationMaster(ctx, instance, topology.Masters)
+	}
+	if master == "" {
+		return "", nil
+	}
+	return master, r.createRedisReplicationLink(ctx, instance, topology.Masters, master)
+}
+
+func (r *Reconciler) bootstrapReplicationMaster(ctx context.Context, instance *rrvb2.RedisReplication, masters []string) string {
+	if recorded := instance.Status.MasterNode; recorded != "" && k8sutils.IsPodRunning(ctx, r.K8sClient, instance.Namespace, recorded) {
+		log.FromContext(ctx).Info("Bootstrapping replication from the recorded master", "master", recorded)
+		return recorded
+	}
+	if best := k8sutils.GetRedisReplicationBestMaster(ctx, r.K8sClient, instance, masters); best != "" {
+		log.FromContext(ctx).Info("Bootstrapping replication from the best replication offset", "master", best)
+		return best
+	}
+	log.FromContext(ctx).Info("Bootstrapping replication from the first standalone master", "master", masters[0])
+	return masters[0]
+}
+
+func (r *Reconciler) reconcileDisconnectedReplicas(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, master string) (bool, error) {
+	if r.redisReplicationRealMaster(ctx, instance, topology.Masters) != "" {
+		return instance.EnableSentinel(), nil
+	}
+	if instance.EnableSentinel() {
+		return r.recoverOrphanedReplicas(ctx, instance, topology, master)
+	}
+	return false, r.createRedisReplicationLink(ctx, instance, append(topology.Masters, topology.Slaves...), master)
+}
+
+func recordReplicationSize(instance *rrvb2.RedisReplication, observed int) {
+	mismatch := 0.0
+	if int(*instance.Spec.Size) != observed {
+		mismatch = 1
+	}
+	monitoring.RedisReplicationReplicasSizeMismatch.WithLabelValues(instance.Namespace, instance.Name).Set(mismatch)
+	monitoring.RedisReplicationReplicasSizeCurrent.WithLabelValues(instance.Namespace, instance.Name).Set(float64(observed))
+	monitoring.RedisReplicationReplicasSizeDesired.WithLabelValues(instance.Namespace, instance.Name).Set(float64(*instance.Spec.Size))
 }
 
 // reconcileStatus update status and label.
@@ -646,10 +633,18 @@ func (r *Reconciler) updateStatus(ctx context.Context, rr *rrvb2.RedisReplicatio
 	return common.UpdateStatus(ctx, r.Client, copy)
 }
 
+func configSourceKeys(instance *rrvb2.RedisReplication) []string {
+	secrets := common.ReferencedSecrets(instance.Spec.TLS, instance.Spec.ACL, instance.Spec.KubernetesConfig.ExistingPasswordSecret, embeddedSentinelPassword(instance))
+	return common.ConfigSourceKeys(secrets, common.AdditionalConfigMap(instance.Spec.RedisConfig))
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager, opts controller.Options) error {
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&rrvb2.RedisReplication{}).
-		WithOptions(opts).
-		Complete(r)
+		WithOptions(opts)
+	if err := common.WatchConfigSources(mgr, b, &rrvb2.RedisReplication{}, &rrvb2.RedisReplicationList{}, configSourceKeys); err != nil {
+		return err
+	}
+	return b.Complete(r)
 }
