@@ -268,8 +268,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return intctrlutil.RequeueAfter(ctx, time.Second*10, "StatefulSet is not ready yet")
 	}
 
-	// Mark the cluster status as bootstrapping if all the leader and follower nodes are ready
-	if instance.Status.ReadyLeaderReplicas != leaderReplicas || instance.Status.ReadyFollowerReplicas != followerReplicas {
+	readyCountsMatch := instance.Status.ReadyLeaderReplicas == leaderReplicas &&
+		instance.Status.ReadyFollowerReplicas == followerReplicas
+	if instance.Status.State == rcvb2.RedisClusterInitializing || !readyCountsMatch {
 		requeue, err := r.updateStatus(ctx, instance, rcvb2.RedisClusterStatus{
 			State:                 rcvb2.RedisClusterBootstrap,
 			Reason:                rcvb2.BootstrapClusterReason,
@@ -440,7 +441,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	// Mark the cluster status as ready if all the leader and follower nodes are ready
 	// and the cluster is not already in Ready state (to avoid unnecessary status updates)
-	if instance.Status.ReadyLeaderReplicas == leaderReplicas && instance.Status.ReadyFollowerReplicas == followerReplicas && instance.Status.State != rcvb2.RedisClusterReady {
+	if readyCountsMatch && instance.Status.State != rcvb2.RedisClusterReady {
 		monitoring.RedisClusterHealthy.WithLabelValues(instance.Namespace, instance.Name).Set(0)
 		if k8sutils.RedisClusterStatusHealth(ctx, r.K8sClient, instance) {
 			monitoring.RedisClusterHealthy.WithLabelValues(instance.Namespace, instance.Name).Set(1)
