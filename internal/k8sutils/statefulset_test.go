@@ -3,7 +3,10 @@ package k8sutils
 import (
 	"context"
 	"fmt"
+	"os"
+	"os/exec"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -19,8 +22,11 @@ import (
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	apimachinerytypes "k8s.io/apimachinery/pkg/types"
 	k8sClientFake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 )
 
@@ -187,7 +193,7 @@ func TestGenerateReplicationPreStopContent(t *testing.T) {
 
 	// Failover targets the injected service, port and master group rather than
 	// values derived in shell, so they stay correct across names/topologies.
-	assert.Contains(t, script, `redis-cli -h "my-replication-s-hl" -p 26379 SENTINEL FAILOVER customMaster`)
+	assert.Contains(t, script, `sentinel_cli -h "my-replication-s-hl" -p 26379 SENTINEL FAILOVER customMaster`)
 	// The demotion wait is bounded by WaitSeconds, not a hardcoded 30, and by a
 	// wall-clock deadline rather than an iteration count.
 	assert.Contains(t, script, "DEADLINE=$(( $(date +%s) + 20 ))")
@@ -265,6 +271,169 @@ func TestGenerateClusterPreStopThreadsTLSIntoEveryCall(t *testing.T) {
 		assert.Contains(t, script, want)
 	}
 	assert.Equal(t, 4, strings.Count(script, "--tls --cert"), "every redis-cli call should be TLS-enabled")
+}
+
+func TestGenerateReplicationPreStopTLS(t *testing.T) {
+	tests := []struct {
+		name         string
+		enableTLS    bool
+		wantFailover string
+		wantTLSCalls int
+	}{
+		{
+			name:         "without TLS",
+			enableTLS:    false,
+			wantFailover: `FAILOVER_RESULT=$(sentinel_cli -h "my-replication-s-hl" -p 26379 SENTINEL FAILOVER mymaster 2>&1)`,
+		},
+		{
+			// The embedded Sentinel only listens on TLS and requires a client
+			// certificate, so the failover call needs the same flags as the
+			// local calls or the hook never fails over.
+			name:         "with TLS",
+			enableTLS:    true,
+			wantFailover: `FAILOVER_RESULT=$(sentinel_cli -h "my-replication-s-hl" -p 26379` + GenerateTLSArgs(true) + ` SENTINEL FAILOVER mymaster 2>&1)`,
+			wantTLSCalls: 3,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			script := GeneratePreStopCommand(PreStopConfig{
+				Role:               "replication",
+				EnableTLS:          tt.enableTLS,
+				SentinelService:    "my-replication-s-hl",
+				SentinelMasterName: "mymaster",
+				SentinelPort:       26379,
+				WaitSeconds:        20,
+			})
+
+			assert.Contains(t, script, tt.wantFailover)
+			// The local ROLE check, the failover and the demotion wait.
+			assert.Equal(t, tt.wantTLSCalls, strings.Count(script, "--tls --cert"))
+			if !tt.enableTLS {
+				assert.NotContains(t, script, "--tls")
+				assert.NotContains(t, script, "REDIS_TLS_")
+			}
+		})
+	}
+}
+
+func TestGenerateContainerDefSentinelAuthEnv(t *testing.T) {
+	sentinelSecret := &common.ExistingPasswordSecret{Name: ptr.To("sentinel-secret"), Key: ptr.To("password")}
+	wantEnv := corev1.EnvVar{
+		Name: sentinelCLIAuthEnv,
+		ValueFrom: &corev1.EnvVarSource{
+			SecretKeyRef: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: "sentinel-secret"},
+				Key:                  "password",
+			},
+		},
+	}
+	tests := []struct {
+		name    string
+		params  containerParameters
+		wantSet bool
+	}{
+		{
+			name: "replication with embedded sentinel and sentinel password",
+			params: containerParameters{
+				Role: "replication", SentinelService: "my-replication-s-hl", SentinelMasterName: "mymaster",
+				SentinelPasswordSecret: sentinelSecret,
+			},
+			wantSet: true,
+		},
+		{
+			name: "replication with embedded sentinel without sentinel password",
+			params: containerParameters{
+				Role: "replication", SentinelService: "my-replication-s-hl", SentinelMasterName: "mymaster",
+			},
+		},
+		{
+			// No Sentinel service means no hook, so nothing reads the variable.
+			name:   "replication without sentinel",
+			params: containerParameters{Role: "replication", SentinelPasswordSecret: sentinelSecret},
+		},
+		{
+			name:   "cluster",
+			params: containerParameters{Role: "cluster", SentinelPasswordSecret: sentinelSecret},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.params.Image = "redis:latest"
+			containers := generateContainerDef("redis", tt.params, false, false, false, nil, nil, nil, nil)
+			require.NotEmpty(t, containers)
+			if tt.wantSet {
+				assert.Contains(t, containers[0].Env, wantEnv)
+				return
+			}
+			for _, env := range containers[0].Env {
+				assert.NotEqual(t, sentinelCLIAuthEnv, env.Name)
+			}
+		})
+	}
+}
+
+// TestSentinelCLIAuth runs sentinel_cli in a real shell against a fake
+// redis-cli that reports the REDISCLI_AUTH it was started with.
+func TestSentinelCLIAuth(t *testing.T) {
+	binDir := t.TempDir()
+	fakeCLI := `#!/bin/sh
+if [ -n "${REDISCLI_AUTH+x}" ]; then echo "auth=[$REDISCLI_AUTH]"; else echo "auth unset"; fi
+echo "args=$*"
+`
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "redis-cli"), []byte(fakeCLI), 0o755))
+
+	tests := []struct {
+		name     string
+		env      []string
+		wantAuth string
+	}{
+		{
+			// Distinct passwords: Sentinel must get its own, trimmed like REDISCLI_AUTH.
+			name:     "sentinel password replaces the redis password",
+			env:      []string{"REDISCLI_AUTH=redis-pass", sentinelCLIAuthEnv + "=sentinel-pass\n"},
+			wantAuth: "auth=[sentinel-pass]",
+		},
+		{
+			// A password-less Sentinel rejects any AUTH, so the Redis password must not leak through.
+			name:     "no sentinel password unsets the redis password",
+			env:      []string{"REDISCLI_AUTH=redis-pass"},
+			wantAuth: "auth unset",
+		},
+		{
+			name:     "empty sentinel password unsets the redis password",
+			env:      []string{"REDISCLI_AUTH=redis-pass", sentinelCLIAuthEnv + "="},
+			wantAuth: "auth unset",
+		},
+		{
+			name:     "no passwords at all",
+			wantAuth: "auth unset",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			script := sentinelCLIFunc + `
+sentinel_cli -h "svc" -p 26379 SENTINEL FAILOVER mymaster
+echo "outer=[${REDISCLI_AUTH:-}]"`
+			cmd := exec.CommandContext(t.Context(), "sh", "-c", script)
+			cmd.Env = append([]string{"PATH=" + binDir + string(os.PathListSeparator) + os.Getenv("PATH")}, tt.env...)
+			out, err := cmd.CombinedOutput()
+			require.NoError(t, err, string(out))
+
+			lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+			require.Len(t, lines, 3, string(out))
+			assert.Equal(t, tt.wantAuth, lines[0])
+			assert.Equal(t, "args=-h svc -p 26379 SENTINEL FAILOVER mymaster", lines[1])
+			// The local redis-cli calls after the failover still need the Redis password.
+			wantOuter := "outer=[]"
+			for _, kv := range tt.env {
+				if v, ok := strings.CutPrefix(kv, "REDISCLI_AUTH="); ok {
+					wantOuter = "outer=[" + v + "]"
+				}
+			}
+			assert.Equal(t, wantOuter, lines[2])
+		})
+	}
 }
 
 func TestGenerateClusterPreStopClampsZeroWait(t *testing.T) {
@@ -1675,6 +1844,44 @@ func TestGenerateTLSEnvironmentVariables(t *testing.T) {
 	assert.ElementsMatch(t, envVars, expectedEnvVars, "EnvVars generated for TLS config are not as expected")
 }
 
+func TestGenerateSentinelTLSEnvironmentVariables(t *testing.T) {
+	tests := []struct {
+		name      string
+		tlsConfig *common.TLSConfig
+		want      []corev1.EnvVar
+	}{
+		{
+			name:      "explicit keys",
+			tlsConfig: &common.TLSConfig{CaCertFile: "test_ca.crt", CertKeyFile: "test_tls.crt", KeyFile: "test_tls.key"},
+			want: []corev1.EnvVar{
+				{Name: "TLS_MODE", Value: "true"},
+				{Name: "REDIS_TLS_CA_KEY", Value: "/tls/test_ca.crt"},
+				{Name: "REDIS_TLS_CA_CERT", Value: "/tls/test_ca.crt"},
+				{Name: "REDIS_TLS_CERT", Value: "/tls/test_tls.crt"},
+				{Name: "REDIS_TLS_CERT_KEY", Value: "/tls/test_tls.key"},
+			},
+		},
+		{
+			// Unlike the Redis pods, Sentinel always gets a CA path: the
+			// entrypoint writes it to tls-ca-cert-file unconditionally.
+			name:      "default keys still set the CA",
+			tlsConfig: &common.TLSConfig{},
+			want: []corev1.EnvVar{
+				{Name: "TLS_MODE", Value: "true"},
+				{Name: "REDIS_TLS_CA_KEY", Value: "/tls/ca.crt"},
+				{Name: "REDIS_TLS_CA_CERT", Value: "/tls/ca.crt"},
+				{Name: "REDIS_TLS_CERT", Value: "/tls/tls.crt"},
+				{Name: "REDIS_TLS_CERT_KEY", Value: "/tls/tls.key"},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, GenerateSentinelTLSEnvironmentVariables(tt.tlsConfig))
+		})
+	}
+}
+
 func TestGenerateTLSEnvironmentVariables_NoExplicitCA(t *testing.T) {
 	tlsConfig := &common.TLSConfig{
 		CertKeyFile: "test_tls.crt",
@@ -2599,6 +2806,50 @@ func TestStatefulSetSelectorLabels(t *testing.T) {
 	}
 }
 
+func TestGenerateInitContainerDefMountsDataDirWhenPersistent(t *testing.T) {
+	originalEnabled := features.Enabled(features.GenerateConfigInInitContainer)
+	require.NoError(t, features.MutableFeatureGate.Set("GenerateConfigInInitContainer=true"))
+	t.Cleanup(func() {
+		require.NoError(t, features.MutableFeatureGate.Set(fmt.Sprintf("GenerateConfigInInitContainer=%t", originalEnabled)))
+	})
+
+	for _, tt := range []struct {
+		name        string
+		persistence *bool
+	}{
+		{name: "persistent with ACL PVC", persistence: ptr.To(true)},
+		{name: "persistence disabled", persistence: ptr.To(false)},
+		{name: "persistence unspecified"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			params := containerParameters{
+				PersistenceEnabled: tt.persistence,
+				ACLConfig:          &common.ACLConfig{PersistentVolumeClaim: ptr.To("acl-pvc")},
+			}
+			containers := generateInitContainerDef("", "redis", initContainerParameters{}, nil, nil, params, ptr.To("v7"))
+			require.Len(t, containers, 1)
+			var dataMounts []corev1.VolumeMount
+			for _, mount := range containers[0].VolumeMounts {
+				if mount.Name == "redis" {
+					dataMounts = append(dataMounts, mount)
+				}
+				if mount.ReadOnly {
+					assert.False(t, strings.HasPrefix("/data/redis", mount.MountPath+"/"), "read-only parent blocks the ACL mountpoint")
+				}
+			}
+			assert.Contains(t, containers[0].VolumeMounts, corev1.VolumeMount{Name: "acl-pvc", MountPath: "/data/redis", ReadOnly: true})
+			rootEnv := corev1.EnvVar{Name: consts.ENV_KEY_AOF_DATA_ROOT, Value: "/aof-data"}
+			if ptr.Deref(tt.persistence, false) {
+				assert.Equal(t, []corev1.VolumeMount{{Name: "redis", MountPath: "/aof-data/data", ReadOnly: true}}, dataMounts)
+				assert.Contains(t, containers[0].Env, rootEnv)
+			} else {
+				assert.Empty(t, dataMounts)
+				assert.NotContains(t, containers[0].Env, rootEnv)
+			}
+		})
+	}
+}
+
 func TestGenerateInitContainerDefMountsACLFile(t *testing.T) {
 	originalEnabled := features.Enabled(features.GenerateConfigInInitContainer)
 	require.NoError(t, features.MutableFeatureGate.Set("GenerateConfigInInitContainer=true"))
@@ -2652,4 +2903,208 @@ func TestGenerateInitContainerDefMountsACLFile(t *testing.T) {
 			assert.Equal(t, tt.wantMount, aclMounts[0])
 		})
 	}
+}
+
+func TestComputeConfigMapChecksum(t *testing.T) {
+	// nil ConfigMap yields an empty checksum.
+	assert.Empty(t, computeConfigMapChecksum(nil))
+
+	base := &corev1.ConfigMap{Data: map[string]string{"redis.conf": "maxmemory 100mb", "extra.conf": "appendonly yes"}}
+	// Reordered keys must produce an identical checksum (map iteration order
+	// must not affect the digest).
+	reordered := &corev1.ConfigMap{Data: map[string]string{"extra.conf": "appendonly yes", "redis.conf": "maxmemory 100mb"}}
+	assert.Equal(t, computeConfigMapChecksum(base), computeConfigMapChecksum(reordered))
+	assert.NotEmpty(t, computeConfigMapChecksum(base))
+
+	// Changing a value changes the checksum.
+	changed := &corev1.ConfigMap{Data: map[string]string{"redis.conf": "maxmemory 200mb", "extra.conf": "appendonly yes"}}
+	assert.NotEqual(t, computeConfigMapChecksum(base), computeConfigMapChecksum(changed))
+
+	// BinaryData is included in the checksum.
+	withBinary := &corev1.ConfigMap{
+		Data:       map[string]string{"redis.conf": "maxmemory 100mb", "extra.conf": "appendonly yes"},
+		BinaryData: map[string][]byte{"blob": []byte("payload")},
+	}
+	assert.NotEqual(t, computeConfigMapChecksum(base), computeConfigMapChecksum(withBinary))
+}
+
+func TestCreateOrUpdateStateFulKeepsTemplateWhenConfigIsUnavailable(t *testing.T) {
+	ctx := context.Background()
+	meta := metav1.ObjectMeta{Name: "redis", Namespace: "default"}
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "config", Namespace: meta.Namespace}}
+	cl := k8sClientFake.NewSimpleClientset(cm)
+	params := statefulSetParameters{Replicas: ptr.To(int32(1)), ExternalConfig: &cm.Name}
+	container := containerParameters{Image: "redis:7"}
+	apply := func() error {
+		return CreateOrUpdateStateFul(ctx, cl, meta.Namespace, meta, params, metav1.OwnerReference{Name: meta.Name, UID: "redis"}, initContainerParameters{}, container, nil)
+	}
+	template := func() corev1.PodTemplateSpec {
+		t.Helper()
+		sts, err := cl.AppsV1().StatefulSets(meta.Namespace).Get(ctx, meta.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		return sts.Spec.Template
+	}
+
+	require.NoError(t, apply())
+	before := template()
+	require.NotEmpty(t, before.Annotations[externalConfigChecksumAnnotation])
+	require.NoError(t, cl.CoreV1().ConfigMaps(meta.Namespace).Delete(ctx, cm.Name, metav1.DeleteOptions{}))
+	container.Image = "redis:8"
+	require.NoError(t, apply())
+	assert.Equal(t, before, template())
+
+	cl.PrependReactor("get", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, kerrors.NewServiceUnavailable("temporary failure")
+	})
+	require.True(t, kerrors.IsServiceUnavailable(apply()))
+	assert.Equal(t, before, template())
+}
+
+// externalConfigChecksumAnnotation mirrors common.AnnotationKeyExternalConfigChecksum.
+// It is duplicated as a literal here on purpose so the test fails if the wire value
+// of the annotation key ever changes unintentionally.
+const externalConfigChecksumAnnotation = "redis.opstreelabs.in/external-config-checksum"
+
+func TestCreateOrUpdateStateFulExternalConfigChecksum(t *testing.T) {
+	ns := "test-ns"
+	cmName := "redis-external-config"
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: cmName, Namespace: ns},
+		Data:       map[string]string{"redis.conf": "maxmemory 100mb"},
+	}
+	client := k8sClientFake.NewSimpleClientset(cm)
+
+	stsMeta := metav1.ObjectMeta{Name: "test-sts", Namespace: ns}
+	params := statefulSetParameters{
+		Replicas:       ptr.To(int32(1)),
+		ExternalConfig: ptr.To(cmName),
+	}
+	ownerDef := metav1.OwnerReference{Name: "test-sts", UID: "test-uid"}
+	containerParams := containerParameters{Image: "redis:latest"}
+
+	// First reconcile creates the StatefulSet with a checksum annotation on the pod template.
+	require.NoError(t, CreateOrUpdateStateFul(context.TODO(), client, ns, stsMeta, params, ownerDef, initContainerParameters{}, containerParams, nil))
+
+	sts, err := client.AppsV1().StatefulSets(ns).Get(context.TODO(), "test-sts", metav1.GetOptions{})
+	require.NoError(t, err)
+	firstChecksum := sts.Spec.Template.Annotations[externalConfigChecksumAnnotation]
+	assert.NotEmpty(t, firstChecksum, "expected external config checksum annotation on pod template")
+
+	// Editing the ConfigMap must change the checksum and roll the StatefulSet.
+	cm.Data["redis.conf"] = "maxmemory 200mb"
+	_, err = client.CoreV1().ConfigMaps(ns).Update(context.TODO(), cm, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	require.NoError(t, CreateOrUpdateStateFul(context.TODO(), client, ns, stsMeta, params, ownerDef, initContainerParameters{}, containerParams, nil))
+
+	sts, err = client.AppsV1().StatefulSets(ns).Get(context.TODO(), "test-sts", metav1.GetOptions{})
+	require.NoError(t, err)
+	secondChecksum := sts.Spec.Template.Annotations[externalConfigChecksumAnnotation]
+	assert.NotEmpty(t, secondChecksum)
+	assert.NotEqual(t, firstChecksum, secondChecksum, "checksum annotation must change when the ConfigMap content changes")
+}
+
+func TestCreateOrUpdateStateFulNoExternalConfigChecksum(t *testing.T) {
+	ns := "test-ns"
+	client := k8sClientFake.NewSimpleClientset()
+
+	stsMeta := metav1.ObjectMeta{Name: "test-sts", Namespace: ns}
+	params := statefulSetParameters{Replicas: ptr.To(int32(1))} // ExternalConfig nil
+	containerParams := containerParameters{Image: "redis:latest"}
+
+	require.NoError(t, CreateOrUpdateStateFul(context.TODO(), client, ns, stsMeta, params, metav1.OwnerReference{Name: "test-sts"}, initContainerParameters{}, containerParams, nil))
+
+	sts, err := client.AppsV1().StatefulSets(ns).Get(context.TODO(), "test-sts", metav1.GetOptions{})
+	require.NoError(t, err)
+	_, ok := sts.Spec.Template.Annotations[externalConfigChecksumAnnotation]
+	assert.False(t, ok, "no checksum annotation should be set when ExternalConfig is nil")
+}
+
+// TestCreateOrUpdateStateFulClusterPerStatefulSetChecksum mirrors the cluster path,
+// where leader and follower are generated as separate StatefulSets each with their
+// own external config ConfigMap, and asserts they get independent checksums.
+func TestCreateOrUpdateStateFulClusterPerStatefulSetChecksum(t *testing.T) {
+	ns := "test-ns"
+	leaderCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "leader-config", Namespace: ns},
+		Data:       map[string]string{"redis.conf": "maxmemory 100mb"},
+	}
+	followerCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "follower-config", Namespace: ns},
+		Data:       map[string]string{"redis.conf": "maxmemory 200mb"},
+	}
+	client := k8sClientFake.NewSimpleClientset(leaderCM, followerCM)
+	containerParams := containerParameters{Image: "redis:latest"}
+
+	create := func(name, cmName string) *appsv1.StatefulSet {
+		meta := metav1.ObjectMeta{Name: name, Namespace: ns}
+		params := statefulSetParameters{Replicas: ptr.To(int32(1)), ExternalConfig: ptr.To(cmName)}
+		require.NoError(t, CreateOrUpdateStateFul(context.TODO(), client, ns, meta, params, metav1.OwnerReference{Name: name, UID: apimachinerytypes.UID("uid-" + name)}, initContainerParameters{}, containerParams, nil))
+		sts, err := client.AppsV1().StatefulSets(ns).Get(context.TODO(), name, metav1.GetOptions{})
+		require.NoError(t, err)
+		return sts
+	}
+
+	leaderSts := create("test-leader", "leader-config")
+	followerSts := create("test-follower", "follower-config")
+
+	leaderChecksum := leaderSts.Spec.Template.Annotations[externalConfigChecksumAnnotation]
+	followerChecksum := followerSts.Spec.Template.Annotations[externalConfigChecksumAnnotation]
+	assert.NotEmpty(t, leaderChecksum)
+	assert.NotEmpty(t, followerChecksum)
+	assert.NotEqual(t, leaderChecksum, followerChecksum, "leader and follower reference different ConfigMaps and must get different checksums")
+}
+
+func TestCreateOrUpdateStateFulSecretVersions(t *testing.T) {
+	ctx := context.Background()
+	const ns = "test-ns"
+	tls := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "tls", Namespace: ns, ResourceVersion: "11"}}
+	auth := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "auth", Namespace: ns, ResourceVersion: "12"}}
+	cl := k8sClientFake.NewSimpleClientset(tls, auth)
+	meta := metav1.ObjectMeta{Name: "redis", Namespace: ns}
+	params := statefulSetParameters{Replicas: ptr.To(int32(1))}
+	container := containerParameters{
+		Image: "redis:7", TLSConfig: &common.TLSConfig{Secret: corev1.SecretVolumeSource{SecretName: tls.Name}},
+		EnabledPassword: ptr.To(true), SecretName: &auth.Name, SecretKey: ptr.To("password"),
+	}
+	apply := func() error {
+		return CreateOrUpdateStateFul(ctx, cl, ns, meta, params, metav1.OwnerReference{Name: meta.Name, UID: "redis"}, initContainerParameters{}, container, nil)
+	}
+	template := func() corev1.PodTemplateSpec {
+		t.Helper()
+		sts, err := cl.AppsV1().StatefulSets(ns).Get(ctx, meta.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		return sts.Spec.Template
+	}
+	require.NoError(t, apply())
+	before := template()
+	assert.JSONEq(t, `{"tls":"11","auth":"12"}`, before.Annotations["redis.opstreelabs.in/secret-versions"])
+	require.NoError(t, cl.CoreV1().Secrets(ns).Delete(ctx, auth.Name, metav1.DeleteOptions{}))
+	require.NoError(t, apply())
+	assert.Equal(t, before, template())
+}
+
+// TestCreateOrUpdateStateFulRequeuesOnTransientChecksumError verifies that a transient
+// source-lookup failure still applies the StatefulSet but surfaces an error, so the
+// controller requeues and converges (important for the standalone controller, which
+// has no periodic requeue).
+func TestCreateOrUpdateStateFulRequeuesOnTransientChecksumError(t *testing.T) {
+	ns := "test-ns"
+	client := k8sClientFake.NewSimpleClientset()
+	client.PrependReactor("get", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, kerrors.NewServiceUnavailable("apiserver is having a moment")
+	})
+
+	meta := metav1.ObjectMeta{Name: "test-sts", Namespace: ns}
+	params := statefulSetParameters{Replicas: ptr.To(int32(1)), ExternalConfig: ptr.To("redis-external-config")}
+	containerParams := containerParameters{Image: "redis:latest"}
+
+	err := CreateOrUpdateStateFul(context.TODO(), client, ns, meta, params, metav1.OwnerReference{Name: "test-sts", UID: "test-uid"}, initContainerParameters{}, containerParams, nil)
+	require.Error(t, err, "a transient checksum lookup error must be surfaced so the reconcile requeues")
+
+	// The StatefulSet is still applied (without the checksum, which will be stamped on retry).
+	sts, getErr := client.AppsV1().StatefulSets(ns).Get(context.TODO(), "test-sts", metav1.GetOptions{})
+	require.NoError(t, getErr)
+	_, ok := sts.Spec.Template.Annotations[externalConfigChecksumAnnotation]
+	assert.False(t, ok, "no checksum should be stamped when the source could not be read")
 }
