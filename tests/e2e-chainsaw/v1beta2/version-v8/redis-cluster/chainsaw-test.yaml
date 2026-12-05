@@ -1,0 +1,62 @@
+---
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: redis-cluster-v8
+  labels:
+    e2e.redis.opstreelabs.in/scope: cluster
+spec:
+  steps:
+    - name: Deploy a v8 Redis cluster
+      try:
+        - apply:
+            file: secret.yaml
+        - apply:
+            file: cluster.yaml
+        - assert:
+            file: ready-cluster.yaml
+        - assert:
+            file: ready-sts.yaml
+
+    - name: Assert hostname-based cluster discovery is enabled on v8
+      try:
+        - script:
+            shell: bash
+            timeout: 60s
+            content: |
+              set -euo pipefail
+
+              redis_cli() {
+                kubectl exec -n "${NAMESPACE}" redis-cluster-v8-leader-0 -c redis-cluster-v8-leader -- redis-cli "$@"
+              }
+
+              ANNOUNCE=$(redis_cli config get cluster-announce-hostname)
+              echo "cluster-announce-hostname => ${ANNOUNCE}"
+              if [[ "${ANNOUNCE}" != *"redis-cluster-v8-leader-headless"* ]]; then
+                echo "expected cluster-announce-hostname to contain the leader headless FQDN"
+                exit 1
+              fi
+
+              NODES=$(redis_cli cluster nodes)
+              echo "${NODES}"
+              if [[ "${NODES}" != *"redis-cluster-v8-leader-headless"* ]]; then
+                echo "expected CLUSTER NODES to advertise leader headless FQDNs"
+                exit 1
+              fi
+
+              echo "v8 hostname-based cluster discovery verified"
+            check:
+              (contains($stdout, 'v8 hostname-based cluster discovery verified')): true
+
+    - name: redis-cluster-v8-uninstall
+      try:
+        - delete:
+            ref:
+              name: redis-cluster-v8
+              kind: RedisCluster
+              apiVersion: redis.redis.opstreelabs.in/v1beta2
+        - error:
+            file: ready-cluster.yaml
+        - error:
+            file: ready-sts.yaml

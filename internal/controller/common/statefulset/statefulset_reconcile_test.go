@@ -211,7 +211,7 @@ func TestReconcileKeepsTheChangesOfOthers(t *testing.T) {
 	cl := fake.NewClientBuilder().WithScheme(scheme.Scheme).Build()
 	key := types.NamespacedName{Namespace: "default", Name: "redis-replication-s"}
 
-	_, err := Reconcile(ctx, cl, newTestStatefulSet("redis-sentinel:v7"), owner)
+	_, err := Reconcile(ctx, cl, newTestStatefulSet("redis-sentinel:v7"), owner, true)
 	require.NoError(t, err)
 	var live appsv1.StatefulSet
 	require.NoError(t, cl.Get(ctx, key, &live))
@@ -222,14 +222,14 @@ func TestReconcileKeepsTheChangesOfOthers(t *testing.T) {
 	require.NoError(t, cl.Update(ctx, &live))
 	reloadedVersion := live.ResourceVersion
 
-	_, err = Reconcile(ctx, cl, newTestStatefulSet("redis-sentinel:v7"), owner)
+	_, err = Reconcile(ctx, cl, newTestStatefulSet("redis-sentinel:v7"), owner, true)
 	require.NoError(t, err)
 	require.NoError(t, cl.Get(ctx, key, &live))
 	assert.Contains(t, live.Spec.Template.Annotations, reloaderAnnotation, "the restart Reloader started is not reverted")
 	assert.Equal(t, reloadedVersion, live.ResourceVersion, "nothing to update")
 
 	// An upgrade of the operator changes the spec: it is applied as a whole.
-	_, err = Reconcile(ctx, cl, newTestStatefulSet("redis-sentinel:v8"), owner)
+	_, err = Reconcile(ctx, cl, newTestStatefulSet("redis-sentinel:v8"), owner, true)
 	require.NoError(t, err)
 	require.NoError(t, cl.Get(ctx, key, &live))
 	assert.Equal(t, "redis-sentinel:v8", live.Spec.Template.Spec.Containers[0].Image)

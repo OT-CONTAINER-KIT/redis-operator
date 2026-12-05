@@ -2,7 +2,9 @@ package redissentinel
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
@@ -10,9 +12,9 @@ import (
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/redis"
 	intctrlutil "github.com/OT-CONTAINER-KIT/redis-operator/internal/controllerutil"
-	"github.com/OT-CONTAINER-KIT/redis-operator/internal/envs"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/k8sutils"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -23,6 +25,7 @@ import (
 
 const (
 	RedisSentinelFinalizer = "redisSentinelFinalizer"
+	sentinelResyncInterval = 30 * time.Second
 )
 
 // RedisSentinelReconciler reconciles a RedisSentinel object
@@ -32,6 +35,7 @@ type RedisSentinelReconciler struct {
 	Healer             redis.Healer
 	K8sClient          kubernetes.Interface
 	ReplicationWatcher *intctrlutil.ResourceWatcher
+	lastReset          sync.Map
 }
 
 func (r *RedisSentinelReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -43,6 +47,7 @@ func (r *RedisSentinelReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	if k8sutils.IsDeleted(instance) {
+		r.lastReset.Delete(req.NamespacedName)
 		if err := k8sutils.HandleRedisSentinelFinalizer(ctx, r.Client, instance, RedisSentinelFinalizer); err != nil {
 			return intctrlutil.RequeueE(ctx, err, "")
 		}
@@ -129,7 +134,10 @@ func (r *RedisSentinelReconciler) reconcileSentinel(ctx context.Context, instanc
 		return intctrlutil.RequeueE(ctx, err, "")
 	}
 
-	master, err := r.Checker.GetMasterFromReplication(ctx, rr)
+	master, err := r.monitoredMaster(ctx, instance, rr)
+	if errors.Is(err, redis.ErrElectedMasterUnverified) || errors.Is(err, redis.ErrSentinelUnconverged) {
+		return intctrlutil.RequeueAfter(ctx, 5*time.Second, err.Error())
+	}
 	if err != nil {
 		return intctrlutil.RequeueE(ctx, err, "")
 	}
@@ -137,22 +145,47 @@ func (r *RedisSentinelReconciler) reconcileSentinel(ctx context.Context, instanc
 		log.FromContext(ctx).Info("no reachable master found in Redis Replication, requeueing", "redisReplication", rr.Name)
 		return intctrlutil.RequeueAfter(ctx, time.Second*10, "")
 	}
-	var monitorAddr string
-	if instance.Spec.RedisSentinelConfig.ResolveHostnames == "yes" {
-		monitorAddr = fmt.Sprintf("%s.%s.%s.svc.%s", master.Name, common.GetHeadlessServiceNameFromPodName(master.Name), rr.Namespace, envs.GetServiceDNSDomain())
-	} else {
-		monitorAddr = master.Status.PodIP
+	return r.configureSentinels(ctx, instance, rr, master)
+}
+
+func (r *RedisSentinelReconciler) configureSentinels(ctx context.Context, instance *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication, master corev1.Pod) (ctrl.Result, error) {
+	monitorAddr := redis.SentinelMasterConnection(instance.Namespace, &master, instance.Spec.RedisSentinelConfig.ResolveHostnames).Host
+	key := client.ObjectKeyFromObject(instance)
+	version := fmt.Sprintf("%d/%s/%s", instance.Generation, rr.ResourceVersion, monitorAddr)
+	monitorErr := r.Healer.SentinelMonitor(ctx, instance, master)
+	setErr := r.Healer.SentinelSet(ctx, instance, monitorAddr)
+	var resetErr error
+	if cached, _ := r.lastReset.Load(key); cached != version {
+		resetErr = r.Healer.SentinelReset(ctx, instance, rr)
 	}
-	if err := r.Healer.SentinelMonitor(ctx, instance, monitorAddr); err != nil {
+	if err := errors.Join(monitorErr, setErr, resetErr); err != nil {
+		r.lastReset.Delete(key)
 		return intctrlutil.RequeueE(ctx, err, "")
 	}
-	if err := r.Healer.SentinelSet(ctx, instance, monitorAddr); err != nil {
-		return intctrlutil.RequeueE(ctx, err, "")
+	if r.Checker != nil {
+		configured, expected, err := r.Checker.SentinelsMonitoring(ctx, instance, master)
+		if err != nil || configured < expected {
+			r.lastReset.Delete(key)
+			return intctrlutil.RequeueAfter(ctx, sentinelResyncInterval, "Waiting for Sentinels to monitor the master",
+				"master", monitorAddr, "configured", configured, "expected", expected, "error", err)
+		}
 	}
-	if err := r.Healer.SentinelReset(ctx, instance, rr); err != nil {
-		return intctrlutil.RequeueE(ctx, err, "")
+	r.lastReset.Store(key, version)
+	return intctrlutil.RequeueAfter(ctx, sentinelResyncInterval, "")
+}
+
+func (r *RedisSentinelReconciler) monitoredMaster(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication) (corev1.Pod, error) {
+	pod, err := r.Checker.GetSentinelElectedMaster(ctx, rs, rr)
+	if errors.Is(err, redis.ErrElectedMasterUnverified) || errors.Is(err, redis.ErrSentinelUnconverged) || errors.Is(err, redis.ErrSentinelLookup) {
+		return corev1.Pod{}, err
 	}
-	return intctrlutil.Reconciled()
+	if err != nil {
+		log.FromContext(ctx).Error(err, "could not ask Sentinel which master it monitors")
+	}
+	if pod.Name != "" {
+		return pod, nil
+	}
+	return r.Checker.GetMasterFromReplication(ctx, rr)
 }
 
 func (r *RedisSentinelReconciler) reconcilePDB(ctx context.Context, instance *rsvb2.RedisSentinel) (ctrl.Result, error) {
@@ -169,12 +202,24 @@ func (r *RedisSentinelReconciler) reconcileService(ctx context.Context, instance
 	return intctrlutil.Reconciled()
 }
 
+func configSourceKeys(instance *rsvb2.RedisSentinel) []string {
+	var configMap *string
+	if config := instance.Spec.RedisSentinelConfig; config != nil {
+		configMap = config.AdditionalSentinelConfig
+	}
+	secrets := common.ReferencedSecrets(instance.Spec.TLS, nil, instance.Spec.KubernetesConfig.ExistingPasswordSecret)
+	return common.ConfigSourceKeys(secrets, configMap)
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *RedisSentinelReconciler) SetupWithManager(mgr ctrl.Manager, opts controller.Options) error {
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&rsvb2.RedisSentinel{}).
 		Owns(&appsv1.StatefulSet{}).
 		WithOptions(opts).
-		Watches(&rrvb2.RedisReplication{}, r.ReplicationWatcher).
-		Complete(r)
+		Watches(&rrvb2.RedisReplication{}, r.ReplicationWatcher)
+	if err := common.WatchConfigSources(mgr, b, &rsvb2.RedisSentinel{}, &rsvb2.RedisSentinelList{}, configSourceKeys); err != nil {
+		return err
+	}
+	return b.Complete(r)
 }
