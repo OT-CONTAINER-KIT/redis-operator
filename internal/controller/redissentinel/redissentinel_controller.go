@@ -169,12 +169,24 @@ func (r *RedisSentinelReconciler) reconcileService(ctx context.Context, instance
 	return intctrlutil.Reconciled()
 }
 
+func configSourceKeys(instance *rsvb2.RedisSentinel) []string {
+	var configMap *string
+	if config := instance.Spec.RedisSentinelConfig; config != nil {
+		configMap = config.AdditionalSentinelConfig
+	}
+	secrets := common.ReferencedSecrets(instance.Spec.TLS, nil, instance.Spec.KubernetesConfig.ExistingPasswordSecret)
+	return common.ConfigSourceKeys(secrets, configMap)
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *RedisSentinelReconciler) SetupWithManager(mgr ctrl.Manager, opts controller.Options) error {
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&rsvb2.RedisSentinel{}).
 		Owns(&appsv1.StatefulSet{}).
 		WithOptions(opts).
-		Watches(&rrvb2.RedisReplication{}, r.ReplicationWatcher).
-		Complete(r)
+		Watches(&rrvb2.RedisReplication{}, r.ReplicationWatcher)
+	if err := common.WatchConfigSources(mgr, b, &rsvb2.RedisSentinel{}, &rsvb2.RedisSentinelList{}, configSourceKeys); err != nil {
+		return err
+	}
+	return b.Complete(r)
 }

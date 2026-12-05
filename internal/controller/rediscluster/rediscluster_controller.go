@@ -578,11 +578,19 @@ func (r *Reconciler) getStatefulSetReadyReplicas(ctx context.Context, namespace,
 	return sts.Status.ReadyReplicas
 }
 
+func configSourceKeys(instance *rcvb2.RedisCluster) []string {
+	secrets := common.ReferencedSecrets(instance.Spec.TLS, instance.Spec.ACL, instance.Spec.KubernetesConfig.ExistingPasswordSecret)
+	return common.ConfigSourceKeys(secrets, common.AdditionalConfigMap(instance.Spec.RedisLeader.RedisConfig), common.AdditionalConfigMap(instance.Spec.RedisFollower.RedisConfig))
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager, opts controller.Options) error {
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&rcvb2.RedisCluster{}).
 		Owns(&appsv1.StatefulSet{}).
-		WithOptions(opts).
-		Complete(r)
+		WithOptions(opts)
+	if err := common.WatchConfigSources(mgr, b, &rcvb2.RedisCluster{}, &rcvb2.RedisClusterList{}, configSourceKeys); err != nil {
+		return err
+	}
+	return b.Complete(r)
 }

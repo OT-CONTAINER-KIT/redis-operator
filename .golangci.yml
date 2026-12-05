@@ -9,16 +9,22 @@ linters:
     - bidichk
     - bodyclose
     - containedctx
+    - cyclop
     - decorder
     - dogsled
     - durationcheck
     - errname
+    - funlen
     - gochecknoinits
+    - gocognit
+    - gocyclo
     - goprintffuncname
     - grouper
     - importas
+    - maintidx
     - makezero
     - misspell
+    - nestif
     - noctx
     - nolintlint
     - nosprintfhostport

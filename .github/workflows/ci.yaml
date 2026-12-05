@@ -11,7 +11,6 @@ permissions:
   contents: read
 
 env:
-  GOLANG_VERSION: 1.25.0
   APPLICATION_NAME: redis-operator
   DockerImagName: docker.io/opstree/redis-operator
   BuildDocs: true
@@ -23,10 +22,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: ${{ env.GOLANG_VERSION }}
+          go-version-file: go.mod
           cache: false
 
       - name: Get golangci-lint version from Makefile
@@ -34,10 +35,14 @@ jobs:
           GOLANGCI_VERSION=$(grep '^GOLANGCI_LINT_VERSION' Makefile | cut -d'=' -f2 | tr -d ' ?')
           echo "GOLANGCI_LINT_VERSION=$GOLANGCI_VERSION" >> $GITHUB_ENV
 
-      - name: Run GolangCI-Lint
+      - name: Lint changed Go files
         uses: golangci/golangci-lint-action@v8
         with:
           version: ${{ env.GOLANGCI_LINT_VERSION }}
+          args: >-
+            --new-from-merge-base=${{ github.event.pull_request.base.sha }}
+            --whole-files
+            --uniq-by-line=false
 
   gotest:
     needs:
@@ -49,7 +54,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: ${{ env.GOLANG_VERSION }}
+          go-version-file: go.mod
       - name: Install integration test dependencies
         run: make integration-test-setup
       - name: Run Go Tests with coverage
@@ -165,7 +170,7 @@ jobs:
       - name: Setup Go Environment
         uses: actions/setup-go@v5
         with:
-          go-version: ${{ env.GOLANG_VERSION }}
+          go-version-file: go.mod
       - name: Set GOARCH
         run: echo "GOARCH=${{ matrix.arch }}" >> $GITHUB_ENV
       - name: Build Go Binary
