@@ -2,6 +2,7 @@ package redissentinel
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/envs"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/k8sutils"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -129,7 +131,10 @@ func (r *RedisSentinelReconciler) reconcileSentinel(ctx context.Context, instanc
 		return intctrlutil.RequeueE(ctx, err, "")
 	}
 
-	master, err := r.Checker.GetMasterFromReplication(ctx, rr)
+	master, err := r.monitoredMaster(ctx, instance, rr)
+	if errors.Is(err, redis.ErrElectedMasterUnverified) || errors.Is(err, redis.ErrSentinelUnconverged) {
+		return intctrlutil.RequeueAfter(ctx, 5*time.Second, err.Error())
+	}
 	if err != nil {
 		return intctrlutil.RequeueE(ctx, err, "")
 	}
@@ -137,6 +142,10 @@ func (r *RedisSentinelReconciler) reconcileSentinel(ctx context.Context, instanc
 		log.FromContext(ctx).Info("no reachable master found in Redis Replication, requeueing", "redisReplication", rr.Name)
 		return intctrlutil.RequeueAfter(ctx, time.Second*10, "")
 	}
+	return r.configureSentinels(ctx, instance, rr, master)
+}
+
+func (r *RedisSentinelReconciler) configureSentinels(ctx context.Context, instance *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication, master corev1.Pod) (ctrl.Result, error) {
 	var monitorAddr string
 	if instance.Spec.RedisSentinelConfig.ResolveHostnames == "yes" {
 		monitorAddr = fmt.Sprintf("%s.%s.%s.svc.%s", master.Name, common.GetHeadlessServiceNameFromPodName(master.Name), rr.Namespace, envs.GetServiceDNSDomain())
@@ -153,6 +162,20 @@ func (r *RedisSentinelReconciler) reconcileSentinel(ctx context.Context, instanc
 		return intctrlutil.RequeueE(ctx, err, "")
 	}
 	return intctrlutil.Reconciled()
+}
+
+func (r *RedisSentinelReconciler) monitoredMaster(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication) (corev1.Pod, error) {
+	pod, err := r.Checker.GetSentinelElectedMaster(ctx, rs, rr)
+	if errors.Is(err, redis.ErrElectedMasterUnverified) || errors.Is(err, redis.ErrSentinelUnconverged) || errors.Is(err, redis.ErrSentinelLookup) {
+		return corev1.Pod{}, err
+	}
+	if err != nil {
+		log.FromContext(ctx).Error(err, "could not ask Sentinel which master it monitors")
+	}
+	if pod.Name != "" {
+		return pod, nil
+	}
+	return r.Checker.GetMasterFromReplication(ctx, rr)
 }
 
 func (r *RedisSentinelReconciler) reconcilePDB(ctx context.Context, instance *rsvb2.RedisSentinel) (ctrl.Result, error) {
