@@ -135,15 +135,21 @@ func TestReconcileSentinelFallsBackToTheMasterWithReplicasWhenSentinelCannotBeAs
 }
 
 type fakeChecker struct {
-	master        corev1.Pod
-	electedMaster corev1.Pod
-	electedErr    error
-	fallbackCalls int
+	configured, expected int
+	monitoringErr        error
+	master               corev1.Pod
+	electedMaster        corev1.Pod
+	electedErr           error
+	fallbackCalls        int
 }
 
 func (f *fakeChecker) GetMasterFromReplication(context.Context, *rrvb2.RedisReplication) (corev1.Pod, error) {
 	f.fallbackCalls++
 	return f.master, nil
+}
+
+func (f *fakeChecker) SentinelsMonitoring(context.Context, *rsvb2.RedisSentinel, corev1.Pod) (int, int, error) {
+	return f.configured, f.expected, f.monitoringErr
 }
 
 func (f *fakeChecker) GetSentinelElectedMaster(context.Context, *rsvb2.RedisSentinel, *rrvb2.RedisReplication) (corev1.Pod, error) {
@@ -163,22 +169,24 @@ func (f *fakeChecker) GetReplicationKeyCounts(context.Context, *rrvb2.RedisRepli
 }
 
 type fakeHealer struct {
-	resets           int
-	monitoredMasters []string
+	sets, resets                 int
+	monitorErr, setErr, resetErr error
+	monitoredMasters             []string
 }
 
-func (f *fakeHealer) SentinelMonitor(_ context.Context, _ *rsvb2.RedisSentinel, master string) error {
-	f.monitoredMasters = append(f.monitoredMasters, master)
-	return nil
+func (f *fakeHealer) SentinelMonitor(_ context.Context, _ *rsvb2.RedisSentinel, master corev1.Pod) error {
+	f.monitoredMasters = append(f.monitoredMasters, master.Status.PodIP)
+	return f.monitorErr
 }
 
 func (f *fakeHealer) SentinelSet(context.Context, *rsvb2.RedisSentinel, string) error {
-	return nil
+	f.sets++
+	return f.setErr
 }
 
 func (f *fakeHealer) SentinelReset(context.Context, *rsvb2.RedisSentinel, *rrvb2.RedisReplication) error {
 	f.resets++
-	return nil
+	return f.resetErr
 }
 
 func (f *fakeHealer) UpdateRedisRoleLabel(context.Context, string, map[string]string, *commonapi.ExistingPasswordSecret, *commonapi.TLSConfig, string) error {
@@ -256,8 +264,8 @@ func TestReconcileSentinelRepairsMonitoring(t *testing.T) {
 		fallbackProbes int
 		retry          time.Duration
 	}{
-		{"one initialized voter", map[string]string{"10.0.1.10": redisIP}, 0, 0},
-		{"retired master IP", map[string]string{"10.0.1.10": "10.0.0.9", "10.0.1.11": "10.0.0.9", "10.0.1.12": "10.0.0.9"}, 1, 0},
+		{"one initialized voter", map[string]string{"10.0.1.10": redisIP}, 0, 30 * time.Second},
+		{"retired master IP", map[string]string{"10.0.1.10": "10.0.0.9", "10.0.1.11": "10.0.0.9", "10.0.1.12": "10.0.0.9"}, 1, 30 * time.Second},
 		{"unverified minority", map[string]string{"10.0.1.10": "10.0.0.9"}, 0, 5 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -269,7 +277,7 @@ func TestReconcileSentinelRepairsMonitoring(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.retry, result.RequeueAfter)
 			require.Equal(t, tc.fallbackProbes, c.fallbackProbes)
-			if tc.retry == 0 {
+			if tc.retry == 30*time.Second {
 				require.Equal(t, []string{redisIP}, healer.monitoredMasters)
 			} else {
 				require.Empty(t, healer.monitoredMasters)
@@ -302,4 +310,72 @@ func installElectionPods(t *testing.T, r *RedisSentinelReconciler, rs *rsvb2.Red
 	}
 	r.K8sClient = fake.NewSimpleClientset(objects...)
 	r.Checker = redischecker.NewCheckerWithRedisClient(r.K8sClient, c)
+}
+
+func TestConfigureSentinelsPeriodicResyncAndResetInputs(t *testing.T) {
+	master := podWithIP("redis-0", "10.0.0.10")
+	healer := &fakeHealer{}
+	checker := &fakeChecker{configured: 3, expected: 3}
+	r, rs := failoverInProgressSentinelReconciler(t, checker, healer)
+	rr := &rrvb2.RedisReplication{}
+	reconcile := func(wantResets int) {
+		t.Helper()
+		result, err := r.configureSentinels(context.Background(), rs, rr, master)
+		require.NoError(t, err)
+		require.Equal(t, 30*time.Second, result.RequeueAfter)
+		require.Equal(t, wantResets, healer.resets)
+	}
+	reconcile(1)
+	reconcile(1)
+	rs.Generation++
+	reconcile(2)
+	rr.ResourceVersion = "2"
+	reconcile(3)
+	master.Status.PodIP = "10.0.0.11"
+	reconcile(4)
+	require.Len(t, healer.monitoredMasters, 5)
+	require.Equal(t, 5, healer.sets)
+}
+
+func TestConfigureSentinelsRetriesUntilConverged(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		configured int
+		checkErr   error
+	}{
+		{"missing voter", 2, nil}, {"check failed", 0, errors.New("sentinel master failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checker := &fakeChecker{configured: tc.configured, expected: 3, monitoringErr: tc.checkErr}
+			healer := &fakeHealer{}
+			r, rs := failoverInProgressSentinelReconciler(t, checker, healer)
+			rr := &rrvb2.RedisReplication{}
+			master := podWithIP("redis-0", "10.0.0.10")
+			for _, wantResets := range []int{1, 2, 2} {
+				result, err := r.configureSentinels(context.Background(), rs, rr, master)
+				require.NoError(t, err)
+				assert.Equal(t, 30*time.Second, result.RequeueAfter)
+				assert.Equal(t, wantResets, healer.resets)
+				checker.configured, checker.monitoringErr = 3, nil
+			}
+		})
+	}
+}
+
+func TestConfigureSentinelsAttemptsAllOperationsAfterErrors(t *testing.T) {
+	healer := &fakeHealer{monitorErr: errors.New("pod-0 monitor failed"), setErr: errors.New("pod-0 set failed"), resetErr: errors.New("pod-0 reset failed")}
+	r, rs := failoverInProgressSentinelReconciler(t, &fakeChecker{configured: 3, expected: 3}, healer)
+	rr := &rrvb2.RedisReplication{}
+	master := podWithIP("redis-0", "10.0.0.10")
+	_, err := r.configureSentinels(context.Background(), rs, rr, master)
+	require.ErrorIs(t, err, healer.monitorErr)
+	require.ErrorIs(t, err, healer.setErr)
+	require.ErrorIs(t, err, healer.resetErr)
+	assert.Equal(t, 1, healer.sets)
+	assert.Equal(t, 1, healer.resets)
+	healer.monitorErr, healer.setErr, healer.resetErr = nil, nil, nil
+	result, err := r.configureSentinels(context.Background(), rs, rr, master)
+	require.NoError(t, err)
+	assert.Equal(t, 30*time.Second, result.RequeueAfter)
+	assert.Equal(t, 2, healer.resets)
 }

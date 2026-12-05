@@ -344,3 +344,22 @@ func TestSentinelMonitorReturnsMonitorErrors(t *testing.T) {
 func TestSentinelMonitorWithoutConnectionDoesNothing(t *testing.T) {
 	assert.NoError(t, NewClient().Connect(nil).SentinelMonitor(context.Background(), monitoredMaster, "mymaster", "2"))
 }
+
+func TestSentinelMonitorPreservesEquivalentMasterAndActiveFailover(t *testing.T) {
+	const hostname = "redis-0.redis-headless.default.svc.cluster.local"
+	master := &ConnectionInfo{Host: hostname, Port: "6379", Aliases: []string{"10.0.0.10", "fd00::10"}}
+	for _, tc := range []struct{ name, host, flags string }{
+		{"resolved pod IP", "10.0.0.10", "master"},
+		{"IPv4 mapped IPv6", "::ffff:10.0.0.10", "master"},
+		{"expanded IPv6", "fd00:0000:0000:0000:0000:0000:0000:0010", "master"},
+		{"absolute DNS name", strings.ToUpper(hostname) + ".", "master"},
+		{"different master during failover", "10.0.0.99", "master,failover_in_progress"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reply := fmt.Sprintf("%%3\r\n+ip\r\n+%s\r\n+port\r\n+6379\r\n+flags\r\n+%s\r\n", tc.host, tc.flags)
+			srv := startFakeSentinelServer(t, reply)
+			require.NoError(t, sentinelMonitor(context.Background(), newTestSentinelClient(t, srv.addr, 3), master, "mymaster", "2"))
+			assert.Equal(t, [][]string{{"SENTINEL", "MASTER", "mymaster"}}, srv.recordedCommands())
+		})
+	}
+}

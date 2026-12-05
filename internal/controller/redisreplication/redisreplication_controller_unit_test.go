@@ -1296,6 +1296,10 @@ func (f *fakeChecker) GetMasterFromReplication(context.Context, *rrvb2.RedisRepl
 	return corev1.Pod{}, nil
 }
 
+func (f *fakeChecker) SentinelsMonitoring(context.Context, *rsvb2.RedisSentinel, corev1.Pod) (int, int, error) {
+	return 0, 0, nil
+}
+
 func (f *fakeChecker) GetSentinelElectedMaster(context.Context, *rsvb2.RedisSentinel, *rrvb2.RedisReplication) (corev1.Pod, error) {
 	return corev1.Pod{}, nil
 }
@@ -1355,7 +1359,7 @@ type fakeHealer struct {
 	master       string
 }
 
-func (f *fakeHealer) SentinelMonitor(context.Context, *rsvb2.RedisSentinel, string) error {
+func (f *fakeHealer) SentinelMonitor(context.Context, *rsvb2.RedisSentinel, corev1.Pod) error {
 	return nil
 }
 

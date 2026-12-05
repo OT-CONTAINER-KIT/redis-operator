@@ -14,7 +14,6 @@ import (
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
 	rsvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redissentinel/v1beta2"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common"
-	"github.com/OT-CONTAINER-KIT/redis-operator/internal/envs"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/k8sutils"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
 	rediscli "github.com/redis/go-redis/v9"
@@ -29,7 +28,7 @@ import (
 )
 
 type Healer interface {
-	SentinelMonitor(ctx context.Context, rs *rsvb2.RedisSentinel, master string) error
+	SentinelMonitor(ctx context.Context, rs *rsvb2.RedisSentinel, master v1.Pod) error
 	// SentinelSet sets the config for a specific master
 	// See: https://redis.io/docs/latest/operate/oss_and_stack/management/sentinel/#reconfiguring-sentinel-at-runtime
 	SentinelSet(ctx context.Context, rs *rsvb2.RedisSentinel, master string) error
@@ -198,25 +197,25 @@ func isTLSVerificationError(err error) bool {
 		errors.As(err, &unknownAuthorityErr) || errors.As(err, &hostnameErr) || errors.As(err, &certInvalidErr)
 }
 
-func (h *healer) forEachSentinel(ctx context.Context, rs *rsvb2.RedisSentinel, action func(redis.Service) error) error {
-	pods, err := PodsOfStatefulSet(ctx, h.k8s, rs.Namespace, rs.GetStatefulSetName())
+func forEachSentinel(ctx context.Context, k8s kubernetes.Interface, client redis.Client, rs *rsvb2.RedisSentinel, action func(redis.Service) error) error {
+	pods, err := PodsOfStatefulSet(ctx, k8s, rs.Namespace, rs.GetStatefulSetName())
 	if err != nil {
 		return err
 	}
-	password, err := GetPassword(ctx, h.k8s, rs.Namespace, rs.Spec.KubernetesConfig.ExistingPasswordSecret)
+	password, err := GetPassword(ctx, k8s, rs.Namespace, rs.Spec.KubernetesConfig.ExistingPasswordSecret)
 	if err != nil {
 		return err
 	}
 	var errs []error
 	for _, pod := range pods {
-		if !k8sutils.IsRedisPodProbeable(&pod) {
+		if !isSentinelReachable(&pod) {
 			continue
 		}
-		conn, err := SentinelConnectionInfo(ctx, h.k8s, pod, password, rs.Spec.TLS, rs.Namespace)
-		if err != nil {
-			return err
+		conn, err := SentinelConnectionInfo(ctx, k8s, pod, password, rs.Spec.TLS, rs.Namespace)
+		if err == nil {
+			err = action(client.Connect(conn))
 		}
-		if err := action(h.redis.Connect(conn)); err != nil {
+		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -228,7 +227,7 @@ func (h *healer) forEachSentinel(ctx context.Context, rs *rsvb2.RedisSentinel, a
 
 func (h *healer) SentinelSet(ctx context.Context, rs *rsvb2.RedisSentinel, master string) error {
 	cfg := rs.Spec.RedisSentinelConfig
-	return h.forEachSentinel(ctx, rs, func(sentinel redis.Service) error {
+	return forEachSentinel(ctx, h.k8s, h.redis, rs, func(sentinel redis.Service) error {
 		for key, value := range map[string]string{
 			"down-after-milliseconds": cfg.DownAfterMilliseconds,
 			"parallel-syncs":          cfg.ParallelSyncs,
@@ -248,7 +247,7 @@ func (h *healer) SentinelSet(ctx context.Context, rs *rsvb2.RedisSentinel, maste
 func (h *healer) SentinelReset(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication) error {
 	slaves := int(rr.Spec.GetReplicationCounts("replication")) - 1
 	sentinels := int(rs.Spec.GetSentinelCounts("sentinel"))
-	return h.forEachSentinel(ctx, rs, func(sentinel redis.Service) error {
+	return forEachSentinel(ctx, h.k8s, h.redis, rs, func(sentinel redis.Service) error {
 		return resetStaleSentinel(ctx, sentinel, rs.Spec.RedisSentinelConfig.MasterGroupName, slaves, sentinels)
 	})
 }
@@ -272,9 +271,12 @@ func resetStaleSentinel(ctx context.Context, sentinel redis.Service, group strin
 	return sentinel.SentinelReset(ctx, group)
 }
 
-func (h *healer) SentinelMonitor(ctx context.Context, rs *rsvb2.RedisSentinel, master string) error {
+func (h *healer) SentinelMonitor(ctx context.Context, rs *rsvb2.RedisSentinel, master v1.Pod) error {
 	cfg := rs.Spec.RedisSentinelConfig
-	conn := &redis.ConnectionInfo{Host: master, Port: "6379"}
+	conn := SentinelMasterConnection(rs.Namespace, &master, cfg.ResolveHostnames)
+	if conn.Host == "" {
+		return fmt.Errorf("master pod %q has no monitor address", master.Name)
+	}
 	if source := cfg.RedisReplicationPassword; source != nil && source.SecretKeyRef != nil {
 		ref := source.SecretKeyRef
 		password, err := GetPassword(ctx, h.k8s, rs.Namespace, &commonapi.ExistingPasswordSecret{Name: &ref.Name, Key: &ref.Key})
@@ -283,16 +285,18 @@ func (h *healer) SentinelMonitor(ctx context.Context, rs *rsvb2.RedisSentinel, m
 		}
 		conn.Password = password
 	}
-	return h.forEachSentinel(ctx, rs, func(sentinel redis.Service) error {
+	return forEachSentinel(ctx, h.k8s, h.redis, rs, func(sentinel redis.Service) error {
 		return sentinel.SentinelMonitor(ctx, conn, cfg.MasterGroupName, cfg.Quorum)
 	})
 }
 
-// SentinelConnectionInfo returns the connection to a Sentinel pod, the same
-// way the RedisSentinel controller reaches it: over TLS, by the pod DNS name,
-// when tlsConfig is set.
+// SentinelConnectionInfo returns the dial address and credentials for a standalone Sentinel pod.
 func SentinelConnectionInfo(ctx context.Context, k8sClient kubernetes.Interface, pod v1.Pod, password string, tlsConfig *commonapi.TLSConfig, namespace string) (*redis.ConnectionInfo, error) {
-	return createConnectionInfo(ctx, pod, password, tlsConfig, k8sClient, namespace, "26379")
+	conn, err := createConnectionInfo(ctx, pod, password, tlsConfig, k8sClient, namespace, "26379")
+	if err == nil && conn.TLSConfig != nil {
+		configureSentinelPodTLS(conn, &pod, conn.Host)
+	}
+	return conn, err
 }
 
 func createConnectionInfo(ctx context.Context, pod v1.Pod, password string, tlsConfig *commonapi.TLSConfig, k8sClient kubernetes.Interface, namespace, port string) (*redis.ConnectionInfo, error) {
@@ -303,13 +307,28 @@ func createConnectionInfo(ctx context.Context, pod v1.Pod, password string, tlsC
 	if err != nil {
 		return nil, err
 	}
-	host := pod.Status.PodIP
+	conn := &redis.ConnectionInfo{Host: pod.Status.PodIP, Port: port, Password: password, TLSConfig: cfg}
 	if cfg != nil {
-		host = podHostname(namespace, pod.Name)
+		conn.Host = podHostname(namespace, pod.Name)
 	}
-	return &redis.ConnectionInfo{Host: host, Port: port, Password: password, TLSConfig: cfg}, nil
+	return conn, nil
+}
+
+func configureSentinelPodTLS(conn *redis.ConnectionInfo, pod *v1.Pod, hostname string) {
+	conn.TLSConfig = conn.TLSConfig.Clone()
+	if conn.TLSConfig.ServerName == "" {
+		conn.TLSConfig.ServerName = hostname
+	}
+	conn.Host = hostname
+	if pod.Status.PodIP != "" && !k8sutils.IsRedisPodProbeable(pod) {
+		conn.Host = pod.Status.PodIP
+	}
 }
 
 func podHostname(namespace, name string) string {
-	return fmt.Sprintf("%s.%s.%s.svc.%s", name, common.GetHeadlessServiceNameFromPodName(name), namespace, envs.GetServiceDNSDomain())
+	if name == "" {
+		return ""
+	}
+	pod := k8sutils.RedisDetails{PodName: name, Namespace: namespace}
+	return pod.FQDN()
 }

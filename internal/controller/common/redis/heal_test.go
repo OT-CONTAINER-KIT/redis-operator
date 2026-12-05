@@ -645,19 +645,33 @@ func TestSentinelResetSkipsSentinelsWithoutMasterGroup(t *testing.T) {
 	assert.Equal(t, []string{"10.0.1.12"}, redisClient.resetHosts)
 }
 
-func TestSentinelMonitorSkipsUnreadySentinelsAndReportsUnreachableOnes(t *testing.T) {
-	rs, _, objects := newSentinelFixture("10.0.1.10", "10.0.1.11")
-	labels := map[string]string{"app": rs.GetStatefulSetName()}
-	objects = append(objects, newLabeledRedisPod(rs.GetStatefulSetName()+"-2", labels, "10.0.1.12", corev1.PodRunning, false))
+func TestSentinelMonitorConfiguresUnreadySentinelsAndReportsUnreachableOnes(t *testing.T) {
+	rs, rr, objects := newSentinelFixture("10.0.1.10", "10.0.1.11", "10.0.1.12", "10.0.1.13")
+	rs.Spec.RedisSentinelConfig.ResolveHostnames = "yes"
+	rs.Spec.RedisSentinelConfig.DownAfterMilliseconds = "5000"
+	unready := objects[3].(*corev1.Pod)
+	unready.Status.Conditions = nil
+	objects[4].(*corev1.Pod).DeletionTimestamp = ptr.To(metav1.Now())
 	redisClient := &fakeRedisClient{
-		errByHost: map[string]error{"10.0.1.10": errors.New("dial tcp 10.0.1.10:26379: i/o timeout")},
+		errByHost:          map[string]error{"10.0.1.10": errors.New("dial timeout")},
+		sentinelInfoByHost: map[string]*redisservice.InfoSentinelResult{"10.0.1.11": sentinelInfo(8, 4), "10.0.1.12": sentinelInfo(8, 4)},
 	}
 	h := &healer{redis: redisClient, k8s: k8sfake.NewSimpleClientset(objects...)}
-
-	err := h.SentinelMonitor(context.Background(), rs, "10.0.0.10")
-
-	require.ErrorContains(t, err, rs.GetStatefulSetName()+"-0")
-	assert.Equal(t, []string{"10.0.1.11"}, redisClient.monitorHosts)
+	master := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "redis-0"}, Status: corev1.PodStatus{
+		PodIP: "10.0.0.10", PodIPs: []corev1.PodIP{{IP: "10.0.0.10"}, {IP: "fd00::10"}},
+	}}
+	ctx := context.Background()
+	hostname := podHostname(rs.Namespace, master.Name)
+	require.ErrorContains(t, h.SentinelMonitor(ctx, rs, master), rs.GetStatefulSetName()+"-0")
+	require.ErrorContains(t, h.SentinelSet(ctx, rs, hostname), rs.GetStatefulSetName()+"-0")
+	require.ErrorContains(t, h.SentinelReset(ctx, rs, rr), rs.GetStatefulSetName()+"-0")
+	healthy := []string{"10.0.1.11", "10.0.1.12"}
+	assert.Equal(t, healthy, redisClient.monitorHosts)
+	assert.Equal(t, healthy, redisClient.setHosts)
+	assert.Equal(t, healthy, redisClient.resetHosts)
+	require.NotNil(t, redisClient.monitoredMaster)
+	assert.Equal(t, hostname, redisClient.monitoredMaster.Host)
+	assert.ElementsMatch(t, []string{"10.0.0.10", "fd00::10", hostname}, redisClient.monitoredMaster.Aliases)
 }
 
 func TestIsConnectivityError(t *testing.T) {
@@ -703,6 +717,8 @@ func TestIsConnectivityError(t *testing.T) {
 }
 
 type fakeRedisClient struct {
+	connections        []*redisservice.ConnectionInfo
+	monitoredMaster    *redisservice.ConnectionInfo
 	connectHosts       []string
 	isMasterByHost     map[string]bool
 	replicasByHost     map[string]int
@@ -720,6 +736,7 @@ type fakeRedisClient struct {
 }
 
 func (f *fakeRedisClient) Connect(info *redisservice.ConnectionInfo) redisservice.Service {
+	f.connections = append(f.connections, info)
 	f.connectHosts = append(f.connectHosts, info.Host)
 	return &fakeRedisService{client: f, host: info.Host}
 }
@@ -750,7 +767,8 @@ func (f *fakeRedisService) GetKeyCount(context.Context) (int64, error) {
 	return f.client.keyCountByHost[f.host], nil
 }
 
-func (f *fakeRedisService) SentinelMonitor(context.Context, *redisservice.ConnectionInfo, string, string) error {
+func (f *fakeRedisService) SentinelMonitor(_ context.Context, master *redisservice.ConnectionInfo, _, _ string) error {
+	f.client.monitoredMaster = master
 	if err := f.client.errByHost[f.host]; err != nil {
 		return err
 	}
@@ -863,4 +881,19 @@ func newLabeledRedisPod(name string, labels map[string]string, podIP string, pha
 			},
 		},
 	}
+}
+
+func TestSentinelMonitorDialsNotReadyTLSPodByIP(t *testing.T) {
+	rs, _, objects := newSentinelFixture("10.0.1.10")
+	pod := objects[1].(*corev1.Pod)
+	pod.Status.Conditions = nil
+	rs.Spec.TLS = &commonapi.TLSConfig{Secret: corev1.SecretVolumeSource{SecretName: "tls"}}
+	objects = append(objects, sentinelTLSSecret(t, rs.Namespace))
+	client := &fakeRedisClient{}
+	h := &healer{redis: client, k8s: k8sfake.NewSimpleClientset(objects...)}
+	require.NoError(t, h.SentinelMonitor(context.Background(), rs, corev1.Pod{Status: corev1.PodStatus{PodIP: "10.0.0.10"}}))
+	require.Len(t, client.connections, 1)
+	assert.Equal(t, pod.Status.PodIP, client.connections[0].Host)
+	require.NotNil(t, client.connections[0].TLSConfig)
+	assert.Equal(t, podHostname(rs.Namespace, pod.Name), client.connections[0].TLSConfig.ServerName)
 }
