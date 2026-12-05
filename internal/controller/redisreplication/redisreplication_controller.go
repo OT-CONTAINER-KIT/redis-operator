@@ -8,6 +8,7 @@ import (
 
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common"
+	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/configmap"
 	redishealer "github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/redis"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/service"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/statefulset"
@@ -294,8 +295,19 @@ func (r *Reconciler) reconcileResources(ctx context.Context, instance *rrvb2.Red
 		if err != nil {
 			return intctrlutil.RequeueE(ctx, err, "")
 		}
+		// The Sentinel pods mount this ConfigMap, so it must exist before them.
+		if instance.Spec.TLS != nil {
+			if _, err := configmap.Reconcile(ctx, r.Client, newSentinelTLSConfigMap(instance), instance); err != nil {
+				return intctrlutil.RequeueE(ctx, err, "")
+			}
+		}
 		sts := newSentinelStatefulSet(instance, svc.Name)
-		_, err = statefulset.Reconcile(ctx, r.Client, sts, instance)
+		secrets := common.ReferencedSecrets(instance.Spec.TLS, nil, instance.Spec.KubernetesConfig.ExistingPasswordSecret, instance.Spec.Sentinel.ExistingPasswordSecret)
+		sourceErr := secrets.StampVersions(ctx, r.K8sClient.CoreV1().Secrets(instance.Namespace), sts.Spec.Template.Annotations)
+		if err := client.IgnoreNotFound(sourceErr); err != nil {
+			return intctrlutil.RequeueE(ctx, err, "failed to read embedded Sentinel secrets")
+		}
+		_, err = statefulset.Reconcile(ctx, r.Client, sts, instance, sourceErr == nil)
 		if err != nil {
 			return intctrlutil.RequeueE(ctx, err, "")
 		}
@@ -377,11 +389,16 @@ func (r *Reconciler) configureSentinelPod(
 	if err != nil {
 		return err
 	}
+	sentinelTLS, err := r.sentinelTLSConfig(ctx, inst)
+	if err != nil {
+		return err
+	}
 
 	sentinelConnInfo := &redis.ConnectionInfo{
-		Host:     sentinelPod.Status.PodIP,
-		Port:     "26379",
-		Password: sentinelPassword,
+		Host:      sentinelPod.Status.PodIP,
+		Port:      "26379",
+		Password:  sentinelPassword,
+		TLSConfig: sentinelTLS,
 	}
 
 	sentinelService := redisClient.Connect(sentinelConnInfo)
@@ -602,10 +619,18 @@ func (r *Reconciler) updateStatus(ctx context.Context, rr *rrvb2.RedisReplicatio
 	return common.UpdateStatus(ctx, r.Client, copy)
 }
 
+func configSourceKeys(instance *rrvb2.RedisReplication) []string {
+	secrets := common.ReferencedSecrets(instance.Spec.TLS, instance.Spec.ACL, instance.Spec.KubernetesConfig.ExistingPasswordSecret, embeddedSentinelPassword(instance))
+	return common.ConfigSourceKeys(secrets, common.AdditionalConfigMap(instance.Spec.RedisConfig))
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager, opts controller.Options) error {
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&rrvb2.RedisReplication{}).
-		WithOptions(opts).
-		Complete(r)
+		WithOptions(opts)
+	if err := common.WatchConfigSources(mgr, b, &rrvb2.RedisReplication{}, &rrvb2.RedisReplicationList{}, configSourceKeys); err != nil {
+		return err
+	}
+	return b.Complete(r)
 }
