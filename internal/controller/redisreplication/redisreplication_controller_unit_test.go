@@ -407,30 +407,14 @@ func TestReconcileRedisAttachesReturningMasterUnderTheMasterSentinelMonitors(t *
 	assert.Equal(t, "example-replication-1", gotSentinelMaster)
 }
 
-// With every pod observed a lone master is conclusive on its own.
-func TestReconcileRedisConfiguresSentinelForLoneMasterWhenTopologyIsComplete(t *testing.T) {
-	sentinelCalled := false
-	var gotMaster string
-	r := &Reconciler{
-		StatefulSet:              &fakeStatefulSetService{},
-		K8sClient:                fake.NewSimpleClientset(),
-		RedisReplicationTopology: topologyOf([]string{"example-replication-1"}, []string{"example-replication-0", "example-replication-2"}, nil),
-		RedisReplicationRealMaster: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string {
-			return ""
-		},
-		ConfigureSentinel: func(_ context.Context, _ *rrvb2.RedisReplication, master string) error {
-			sentinelCalled = true
-			gotMaster = master
-			return nil
-		},
+func TestReconcileConfiguresUninitializedSentinelsForLoneMaster(t *testing.T) {
+	f := newRecoveryFixture(t)
+	for host := range f.sentinel {
+		f.sentinel[host] = nil
 	}
-
-	result, err := r.reconcileRedis(context.Background(), newSentinelReplicationInstanceForTest())
-
-	require.NoError(t, err)
-	assert.Equal(t, ctrl.Result{}, result)
-	assert.True(t, sentinelCalled)
-	assert.Equal(t, "example-replication-1", gotMaster)
+	require.Equal(t, 30*time.Second, f.reconcile(t))
+	require.Equal(t, []string{f.inst.Name + "-1"}, f.configured)
+	require.Empty(t, f.writes)
 }
 
 // Every pod answered and every one of them is a replica: there is no master,
@@ -765,26 +749,27 @@ func TestReconcileStatusLeavesMasterUnsetWhenOnlyAStandaloneMasterIsObservedDuri
 	assert.Empty(t, updated.Status.MasterNode)
 }
 
-// The rule itself, branch by branch, including which checks settle the answer
-// before Sentinel has to be asked.
-func TestObservedRedisReplicationMaster(t *testing.T) {
-	const (
-		pod0 = "example-replication-0"
-		pod1 = "example-replication-1"
-		pod2 = "example-replication-2"
-	)
-	tests := []struct {
-		name           string
-		sentinel       bool
-		recorded       string
-		topology       k8sutils.RedisReplicationTopology
-		realMaster     string
-		sentinelMaster string
-		sentinelErr    error
-		wantMaster     string
-		wantConfirmed  bool
-		wantAsked      bool
-	}{
+type observedMasterCase struct {
+	name           string
+	sentinel       bool
+	recorded       string
+	topology       k8sutils.RedisReplicationTopology
+	realMaster     string
+	sentinelMaster string
+	sentinelErr    error
+	wantMaster     string
+	wantConfirmed  bool
+	wantAsked      bool
+}
+
+const (
+	pod0 = "example-replication-0"
+	pod1 = "example-replication-1"
+	pod2 = "example-replication-2"
+)
+
+func loneMasterCases() []observedMasterCase {
+	return []observedMasterCase{
 		{
 			name:     "no master observed",
 			topology: k8sutils.RedisReplicationTopology{Slaves: []string{pod1, pod2}, Unobserved: []string{pod0}},
@@ -819,6 +804,11 @@ func TestObservedRedisReplicationMaster(t *testing.T) {
 			name:     "without sentinel a standalone pod during bootstrap is a candidate only",
 			topology: k8sutils.RedisReplicationTopology{Masters: []string{pod0}, Unobserved: []string{pod1, pod2}},
 		},
+	}
+}
+
+func sentinelMasterCases() []observedMasterCase {
+	return []observedMasterCase{
 		{
 			name:          "with sentinel a complete topology is conclusive without asking",
 			sentinel:      true,
@@ -863,6 +853,11 @@ func TestObservedRedisReplicationMaster(t *testing.T) {
 			sentinelErr: errors.New("sentinel unreachable"),
 			wantAsked:   true,
 		},
+	}
+}
+
+func multipleMasterCases() []observedMasterCase {
+	return []observedMasterCase{
 		{
 			name:          "several masters resolve through attached replicas",
 			topology:      k8sutils.RedisReplicationTopology{Masters: []string{pod0, pod1}, Slaves: []string{pod2}},
@@ -909,6 +904,11 @@ func TestObservedRedisReplicationMaster(t *testing.T) {
 			wantAsked:   true,
 		},
 	}
+}
+
+func TestObservedRedisReplicationMaster(t *testing.T) {
+	tests := append(loneMasterCases(), sentinelMasterCases()...)
+	tests = append(tests, multipleMasterCases()...)
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -940,22 +940,18 @@ func TestObservedRedisReplicationMaster(t *testing.T) {
 	}
 }
 
-func TestQuerySentinelMonitoredMaster(t *testing.T) {
-	const (
-		pod0 = "example-replication-0"
-		pod1 = "example-replication-1"
-	)
-	instance := newSentinelReplicationInstanceForTest()
-	pod1Hostname := replicationPodHostname(instance, pod1)
+type sentinelQueryCase struct {
+	name         string
+	candidates   []string
+	pod1IP       string
+	sentinelInfo map[string]*redis.InfoSentinelResult
+	sentinelErr  map[string]error
+	want         string
+}
 
-	tests := []struct {
-		name         string
-		candidates   []string
-		pod1IP       string
-		sentinelInfo map[string]*redis.InfoSentinelResult
-		sentinelErr  map[string]error
-		want         string
-	}{
+func candidateAddressCases() []sentinelQueryCase {
+	pod1Hostname := replicationPodHostname(newSentinelReplicationInstanceForTest(), pod1)
+	return []sentinelQueryCase{
 		{
 			name:       "a quorum reports the candidate by IP",
 			candidates: []string{pod1},
@@ -998,6 +994,11 @@ func TestQuerySentinelMonitoredMaster(t *testing.T) {
 			},
 			want: pod1,
 		},
+	}
+}
+
+func sentinelVoteCases() []sentinelQueryCase {
+	return []sentinelQueryCase{
 		{
 			name:       "another master group is ignored",
 			candidates: []string{pod1},
@@ -1039,6 +1040,11 @@ func TestQuerySentinelMonitoredMaster(t *testing.T) {
 			want: "",
 		},
 	}
+}
+
+func TestQuerySentinelMonitoredMaster(t *testing.T) {
+	instance := newSentinelReplicationInstanceForTest()
+	tests := append(candidateAddressCases(), sentinelVoteCases()...)
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
