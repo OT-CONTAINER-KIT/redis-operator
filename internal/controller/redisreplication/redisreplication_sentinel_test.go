@@ -913,3 +913,33 @@ func TestConfigureEmbeddedSentinelUsesMasterPodAliases(t *testing.T) {
 	assert.Equal(t, hostname, svc.monitoredMaster.Host)
 	assert.ElementsMatch(t, []string{hostname, master.Status.PodIP, "fd00::10"}, svc.monitoredMaster.Aliases)
 }
+
+// The Sentinel StatefulSet and Service select their pods by fixed labels: a
+// label added to the RedisReplication, copied to the pods, must not change the
+// immutable StatefulSet selector nor leave the Service without endpoints.
+func TestSentinelSelectorIgnoresResourceLabels(t *testing.T) {
+	rr := &rrvb2.RedisReplication{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "example-replication",
+			Namespace: "default",
+			Labels:    map[string]string{"kustomize.toolkit.fluxcd.io/name": "apps"},
+		},
+		Spec: rrvb2.RedisReplicationSpec{Sentinel: &rrvb2.Sentinel{Size: 3}},
+	}
+	want := map[string]string{
+		"app":              rr.SentinelStatefulSet(),
+		"redis_setup_type": "sentinel",
+		"role":             "sentinel",
+	}
+
+	svc := newSentinelService(rr)
+	assert.Equal(t, want, svc.Spec.Selector)
+	assert.Equal(t, "apps", svc.Labels["kustomize.toolkit.fluxcd.io/name"])
+
+	sts := newSentinelStatefulSet(rr, svc.Name)
+	assert.Equal(t, want, sts.Spec.Selector.MatchLabels)
+	assert.Equal(t, "apps", sts.Spec.Template.Labels["kustomize.toolkit.fluxcd.io/name"], "the pods still carry the labels")
+	for k, v := range want {
+		assert.Equal(t, v, sts.Spec.Template.Labels[k], "the selector matches the pods")
+	}
+}

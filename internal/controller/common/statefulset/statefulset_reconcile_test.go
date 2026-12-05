@@ -235,3 +235,75 @@ func TestReconcileKeepsTheChangesOfOthers(t *testing.T) {
 	assert.Equal(t, "redis-sentinel:v8", live.Spec.Template.Spec.Containers[0].Image)
 	assert.NotContains(t, live.Spec.Template.Annotations, reloaderAnnotation)
 }
+
+// TestReconcileRecreatesOnSelectorChange checks that a StatefulSet whose
+// selector differs from the expected one, immutable in the API, is deleted and
+// created again rather than updated in vain on every reconcile.
+func TestReconcileRecreatesOnSelectorChange(t *testing.T) {
+	ctx := context.Background()
+	owner := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "redis-replication", Namespace: "default", UID: "owner-uid"}}
+	cl := fake.NewClientBuilder().WithScheme(scheme.Scheme).Build()
+	key := types.NamespacedName{Namespace: "default", Name: "redis-replication-s"}
+
+	withLabel := func(value string, selector map[string]string) appsv1.StatefulSet {
+		sts := newTestStatefulSet("redis-sentinel:v7")
+		sts.Spec.Template.Labels = map[string]string{"app": "redis-replication-s", "team": value}
+		sts.Spec.Selector.MatchLabels = selector
+		if selector == nil {
+			sts.Spec.Selector.MatchLabels = sts.Spec.Template.Labels
+		}
+		return sts
+	}
+
+	// An operator selecting the pods by the labels of the custom resource.
+	_, err := Reconcile(ctx, cl, withLabel("a", nil), owner, true)
+	require.NoError(t, err)
+	var live appsv1.StatefulSet
+	require.NoError(t, cl.Get(ctx, key, &live))
+	// The fake client sets no UID: a marker on the live object tells whether
+	// it was created again.
+	mark := func() {
+		require.NoError(t, cl.Get(ctx, key, &live))
+		live.Annotations["test/marker"] = "live"
+		require.NoError(t, cl.Update(ctx, &live))
+	}
+	mark()
+
+	stable := map[string]string{"app": "redis-replication-s"}
+	_, err = Reconcile(ctx, cl, withLabel("b", stable), owner, true)
+	require.NoError(t, err)
+	require.NoError(t, cl.Get(ctx, key, &live))
+	assert.Equal(t, stable, live.Spec.Selector.MatchLabels, "the selector is the stable one")
+	assert.NotContains(t, live.Annotations, "test/marker", "the StatefulSet was created again")
+	assert.Equal(t, "b", live.Spec.Template.Labels["team"])
+
+	// A label change no longer touches the selector: a plain update.
+	mark()
+	_, err = Reconcile(ctx, cl, withLabel("c", stable), owner, true)
+	require.NoError(t, err)
+	require.NoError(t, cl.Get(ctx, key, &live))
+	assert.Contains(t, live.Annotations, "test/marker", "updated in place")
+	assert.Equal(t, "c", live.Spec.Template.Labels["team"])
+}
+
+func TestReconcileHeldDoesNotRecreate(t *testing.T) {
+	ctx := context.Background()
+	owner := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "redis-replication", Namespace: "default", UID: "owner-uid"}}
+	cl := fake.NewClientBuilder().WithScheme(scheme.Scheme).Build()
+	key := types.NamespacedName{Namespace: "default", Name: "redis-replication-s"}
+
+	_, err := Reconcile(ctx, cl, newTestStatefulSet("redis-sentinel:v7"), owner, true)
+	require.NoError(t, err)
+	var live appsv1.StatefulSet
+	require.NoError(t, cl.Get(ctx, key, &live))
+	live.Annotations["test/marker"] = "live"
+	require.NoError(t, cl.Update(ctx, &live))
+
+	changed := newTestStatefulSet("redis-sentinel:v7")
+	changed.Spec.Selector.MatchLabels = map[string]string{"app": "other"}
+	_, err = Reconcile(ctx, cl, changed, owner, false)
+	require.NoError(t, err)
+	var after appsv1.StatefulSet
+	require.NoError(t, cl.Get(ctx, key, &after))
+	assert.Contains(t, after.Annotations, "test/marker", "updates held: the StatefulSet is kept")
+}

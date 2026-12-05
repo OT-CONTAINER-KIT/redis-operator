@@ -10,6 +10,8 @@ import (
 	"github.com/banzaicloud/k8s-objectmatcher/patch"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -24,9 +26,16 @@ type Params struct {
 	MinReadySeconds int32
 	ServiceName     string
 	PodTemplateSpec corev1.PodTemplateSpec
+	// SelectorLabels select the pods of the StatefulSet. They default to the
+	// pod template labels, but should stay fixed: the selector is immutable.
+	SelectorLabels map[string]string
 }
 
 func New(params Params) appsv1.StatefulSet {
+	selector := params.SelectorLabels
+	if selector == nil {
+		selector = params.PodTemplateSpec.Labels
+	}
 	return appsv1.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        params.Name,
@@ -38,7 +47,7 @@ func New(params Params) appsv1.StatefulSet {
 			Replicas:        ptr.To(params.Replicas),
 			MinReadySeconds: params.MinReadySeconds,
 			Selector: &metav1.LabelSelector{
-				MatchLabels: params.PodTemplateSpec.Labels,
+				MatchLabels: maps.Copy(selector),
 			},
 			Template: params.PodTemplateSpec,
 		},
@@ -49,6 +58,11 @@ func New(params Params) appsv1.StatefulSet {
 func Reconcile(ctx context.Context, k8sClient client.Client, expected appsv1.StatefulSet, owner client.Object, updateExisting bool) (appsv1.StatefulSet, error) {
 	if err := recordAppliedSpec(&expected); err != nil {
 		return expected, fmt.Errorf("record the applied spec of statefulset %s/%s: %w", expected.Namespace, expected.Name, err)
+	}
+	if updateExisting {
+		if err := deleteOnSelectorChange(ctx, k8sClient, &expected); err != nil {
+			return expected, err
+		}
 	}
 	var replaceSpec bool
 	reconciled, err := reconciler.Reconcile(ctx, reconciler.Params{
@@ -86,6 +100,31 @@ func Reconcile(ctx context.Context, k8sClient client.Client, expected appsv1.Sta
 		return expected, err
 	}
 	return *sts, err
+}
+
+// deleteOnSelectorChange deletes the live StatefulSet, orphaning its pods,
+// when its selector differs from the expected one. The selector is immutable:
+// updating it would fail on every reconcile. Reconcile then creates the
+// StatefulSet again, which adopts the orphaned pods its selector matches
+// instead of restarting them.
+func deleteOnSelectorChange(ctx context.Context, k8sClient client.Client, expected *appsv1.StatefulSet) error {
+	var live appsv1.StatefulSet
+	err := k8sClient.Get(ctx, client.ObjectKeyFromObject(expected), &live)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("get statefulset %s/%s: %w", expected.Namespace, expected.Name, err)
+	}
+	if equality.Semantic.DeepEqual(live.Spec.Selector, expected.Spec.Selector) {
+		return nil
+	}
+	log.FromContext(ctx).Info("Selector of the statefulset changed, recreating it and keeping its pods",
+		"namespace", expected.Namespace, "name", expected.Name)
+	if err := k8sClient.Delete(ctx, &live, client.PropagationPolicy(metav1.DeletePropagationOrphan)); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("delete statefulset %s/%s to change its selector: %w", expected.Namespace, expected.Name, err)
+	}
+	return nil
 }
 
 // recordAppliedSpec stores the spec of expected in its last-applied

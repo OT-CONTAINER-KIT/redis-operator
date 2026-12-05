@@ -41,7 +41,7 @@ func newSentinelService(rr *rrvb2.RedisReplication) corev1.Service {
 		},
 		Spec: corev1.ServiceSpec{
 			ClusterIP: "None",
-			Selector:  labels,
+			Selector:  common.GetRedisSelectorLabels(rr.SentinelStatefulSet(), common.SetupTypeSentinel, "sentinel"),
 			Ports: []corev1.ServicePort{
 				{
 					Name:       "sentinel",
@@ -118,6 +118,7 @@ func newSentinelStatefulSet(rr *rrvb2.RedisReplication, svcName string) appsv1.S
 		MinReadySeconds: ptr.Deref(rr.Spec.Sentinel.MinReadySeconds, 0),
 		ServiceName:     svcName,
 		PodTemplateSpec: buildSentinelPodTemplate(rr, labels),
+		SelectorLabels:  common.GetRedisSelectorLabels(rr.SentinelStatefulSet(), common.SetupTypeSentinel, "sentinel"),
 	})
 }
 
