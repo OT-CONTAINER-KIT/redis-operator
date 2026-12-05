@@ -562,6 +562,157 @@ func TestUpdateRedisRoleLabelPropagatesContextCancellation(t *testing.T) {
 	}
 }
 
+func roleTestPod(name, ip, role string) *corev1.Pod {
+	pod := newLabeledRedisPod(name, map[string]string{"app": "redis"}, ip, corev1.PodRunning, true)
+	pod.Labels[common.RedisRoleLabelKey] = role
+	return pod
+}
+
+func roleOfPod(t *testing.T, pods *k8sfake.Clientset, name string) string {
+	t.Helper()
+	pod, err := pods.CoreV1().Pods("default").Get(t.Context(), name, metav1.GetOptions{})
+	require.NoError(t, err)
+	return pod.Labels[common.RedisRoleLabelKey]
+}
+
+func TestExclusiveRoleCutover(t *testing.T) {
+	for _, oldLabel := range []string{common.RedisRoleLabelMaster, common.RedisRoleLabelSlave} {
+		t.Run(oldLabel, func(t *testing.T) {
+			elected := roleTestPod("redis-0", "10.0.0.10", common.RedisRoleLabelSlave)
+			returning := roleTestPod("redis-1", "10.0.0.11", oldLabel)
+			pods := k8sfake.NewSimpleClientset(elected, returning)
+			probes := &fakeRedisClient{isMasterByHost: map[string]bool{elected.Status.PodIP: true, returning.Status.PodIP: true}, errByHost: map[string]error{}}
+			h := &healer{k8s: pods, redis: probes}
+			var patches []string
+			pods.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				name := action.(k8stesting.PatchAction).GetName()
+				patches = append(patches, name)
+				if name == returning.Name {
+					probes.errByHost[elected.Status.PodIP] = dialError()
+				}
+				return false, nil, nil
+			})
+
+			require.NoError(t, h.UpdateRedisRoleLabel(t.Context(), "default", nil, nil, nil, elected.Name))
+			require.ElementsMatch(t, []string{elected.Status.PodIP, returning.Status.PodIP}, probes.roleProbes)
+			require.Equal(t, []string{returning.Name, elected.Name}, patches)
+			require.Empty(t, roleOfPod(t, pods, returning.Name))
+			require.Equal(t, common.RedisRoleLabelMaster, roleOfPod(t, pods, elected.Name))
+
+			delete(probes.errByHost, elected.Status.PodIP)
+			probes.isMasterByHost[returning.Status.PodIP] = false
+			require.NoError(t, h.UpdateRedisRoleLabel(t.Context(), "default", nil, nil, nil, elected.Name))
+			require.Equal(t, common.RedisRoleLabelSlave, roleOfPod(t, pods, returning.Name))
+		})
+	}
+}
+
+func TestExclusiveCutoverReclassifiesDemotedPodBeforePublishing(t *testing.T) {
+	elected := roleTestPod("redis-0", "10.0.0.10", common.RedisRoleLabelSlave)
+	demoted := roleTestPod("redis-1", "10.0.0.11", common.RedisRoleLabelMaster)
+	pods := k8sfake.NewSimpleClientset(elected, demoted)
+	h := &healer{k8s: pods, redis: &fakeRedisClient{isMasterByHost: map[string]bool{elected.Status.PodIP: true}}}
+	require.NoError(t, h.UpdateRedisRoleLabel(t.Context(), "default", nil, nil, nil, elected.Name))
+	var patched []string
+	for _, action := range pods.Actions() {
+		if patch, ok := action.(k8stesting.PatchAction); ok {
+			patched = append(patched, patch.GetName())
+		}
+	}
+	require.Equal(t, []string{demoted.Name, elected.Name}, patched)
+	require.Equal(t, common.RedisRoleLabelSlave, roleOfPod(t, pods, demoted.Name))
+	require.Equal(t, common.RedisRoleLabelMaster, roleOfPod(t, pods, elected.Name))
+}
+
+func TestExclusiveRolesWaitForIdentifiedMaster(t *testing.T) {
+	for _, state := range []string{"missing", "unready", "replica", "auth error", "cancelled"} {
+		t.Run(state, func(t *testing.T) {
+			candidate := roleTestPod("redis-0", "10.0.0.10", common.RedisRoleLabelSlave)
+			old := roleTestPod("redis-1", "10.0.0.11", common.RedisRoleLabelMaster)
+			masterName := candidate.Name
+			probes := &fakeRedisClient{isMasterByHost: map[string]bool{candidate.Status.PodIP: true}}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			switch state {
+			case "missing":
+				masterName = "redis-2"
+			case "unready":
+				candidate.Status.Phase = corev1.PodPending
+			case "replica":
+				probes.isMasterByHost[candidate.Status.PodIP] = false
+			case "auth error":
+				probes.errByHost = map[string]error{candidate.Status.PodIP: redisServerError("NOAUTH")}
+			case "cancelled":
+				cancel()
+			}
+			pods := k8sfake.NewSimpleClientset(old, candidate)
+			h := &healer{k8s: pods, redis: probes}
+			err := h.UpdateRedisRoleLabel(ctx, "default", nil, nil, nil, masterName)
+			require.ErrorIs(t, err, ctx.Err())
+			for _, action := range pods.Actions() {
+				require.NotEqual(t, "patch", action.GetVerb())
+			}
+		})
+	}
+}
+
+func TestExclusiveRolesRequireConflictingLabelRemoval(t *testing.T) {
+	resource := schema.GroupResource{Resource: "pods"}
+	for _, tc := range []struct {
+		name     string
+		probeErr error
+		patchErr error
+	}{
+		{name: "auth", probeErr: redisServerError("NOAUTH")},
+		{name: "tls", probeErr: &tls.CertificateVerificationError{Err: errors.New("untrusted CA")}},
+		{name: "patch forbidden", patchErr: apierrors.NewForbidden(resource, "redis-1", errors.New("denied"))},
+		{name: "pod deleted", patchErr: apierrors.NewNotFound(resource, "redis-1")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := roleTestPod("redis-1", "10.0.0.11", common.RedisRoleLabelMaster)
+			elected := roleTestPod("redis-0", "10.0.0.10", common.RedisRoleLabelSlave)
+			probes := &fakeRedisClient{
+				isMasterByHost: map[string]bool{elected.Status.PodIP: true, old.Status.PodIP: true},
+				errByHost:      map[string]error{old.Status.PodIP: tc.probeErr},
+			}
+			pods := k8sfake.NewSimpleClientset(old, elected)
+			pods.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if tc.patchErr == nil || action.(k8stesting.PatchAction).GetName() != old.Name {
+					return false, nil, nil
+				}
+				if apierrors.IsNotFound(tc.patchErr) {
+					require.NoError(t, pods.Tracker().Delete(action.GetResource(), old.Namespace, old.Name))
+				}
+				return true, nil, tc.patchErr
+			})
+			h := &healer{k8s: pods, redis: probes}
+			err := h.UpdateRedisRoleLabel(t.Context(), "default", nil, nil, nil, elected.Name)
+			if apierrors.IsNotFound(tc.patchErr) {
+				require.NoError(t, err)
+				require.Equal(t, common.RedisRoleLabelMaster, roleOfPod(t, pods, elected.Name))
+				return
+			}
+			if tc.probeErr != nil {
+				require.ErrorIs(t, err, tc.probeErr)
+			} else {
+				require.ErrorIs(t, err, tc.patchErr)
+			}
+			require.Equal(t, common.RedisRoleLabelMaster, roleOfPod(t, pods, old.Name))
+			require.Equal(t, common.RedisRoleLabelSlave, roleOfPod(t, pods, elected.Name))
+		})
+	}
+}
+
+func TestUnspecifiedMasterPublishesBothObservedMasters(t *testing.T) {
+	first := roleTestPod("redis-0", "10.0.0.10", common.RedisRoleLabelSlave)
+	second := roleTestPod("redis-1", "10.0.0.11", common.RedisRoleLabelSlave)
+	pods := k8sfake.NewSimpleClientset(first, second)
+	h := &healer{k8s: pods, redis: &fakeRedisClient{isMasterByHost: map[string]bool{first.Status.PodIP: true, second.Status.PodIP: true}}}
+	require.NoError(t, h.UpdateRedisRoleLabel(t.Context(), "default", nil, nil, nil, ""))
+	require.Equal(t, common.RedisRoleLabelMaster, roleOfPod(t, pods, first.Name))
+	require.Equal(t, common.RedisRoleLabelMaster, roleOfPod(t, pods, second.Name))
+}
+
 func TestSentinelResetSkipsSentinelsWithCompleteTopology(t *testing.T) {
 	rs, rr, objects := newSentinelFixture("10.0.1.10", "10.0.1.11", "10.0.1.12")
 	redisClient := &fakeRedisClient{
@@ -720,6 +871,7 @@ type fakeRedisClient struct {
 	connections        []*redisservice.ConnectionInfo
 	monitoredMaster    *redisservice.ConnectionInfo
 	connectHosts       []string
+	roleProbes         []string
 	isMasterByHost     map[string]bool
 	replicasByHost     map[string]int
 	errByHost          map[string]error
@@ -747,6 +899,7 @@ type fakeRedisService struct {
 }
 
 func (f *fakeRedisService) IsMaster(context.Context) (bool, error) {
+	f.client.roleProbes = append(f.client.roleProbes, f.host)
 	if err := f.client.errByHost[f.host]; err != nil {
 		return false, err
 	}
@@ -800,6 +953,10 @@ func (f *fakeRedisService) GetInfoSentinel(context.Context) (*redisservice.InfoS
 		return info, nil
 	}
 	return &redisservice.InfoSentinelResult{}, nil
+}
+
+func (f *fakeRedisService) SentinelReplicas(context.Context, string) ([]string, error) {
+	panic("unexpected Sentinel replica lookup")
 }
 
 func (f *fakeRedisService) SentinelMaster(context.Context, string) (map[string]string, error) {

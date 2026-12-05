@@ -868,6 +868,10 @@ func (f *fakeSentinelRedisService) GetInfoSentinel(context.Context) (*redis.Info
 	}, nil
 }
 
+func (f *fakeSentinelRedisService) SentinelReplicas(context.Context, string) ([]string, error) {
+	panic("unexpected Sentinel replica lookup")
+}
+
 func (f *fakeSentinelRedisService) SentinelMaster(context.Context, string) (map[string]string, error) {
 	return map[string]string{"flags": f.flags}, nil
 }

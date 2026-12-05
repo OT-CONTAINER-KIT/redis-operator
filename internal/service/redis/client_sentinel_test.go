@@ -96,3 +96,36 @@ func TestSentinelFailoverInProgress(t *testing.T) {
 	}
 	assert.False(t, SentinelFailoverInProgress(nil))
 }
+
+func TestSentinelReplicasReadsRESP2AndRESP3(t *testing.T) {
+	for _, tc := range []struct{ name, reply string }{
+		{"RESP2", "*2\r\n*4\r\n+ip\r\n+Redis-0.Example.\r\n+port\r\n+6379\r\n*4\r\n+ip\r\n+2001:db8::1\r\n+port\r\n+6380\r\n"},
+		{"RESP3", "*2\r\n%2\r\n+ip\r\n+Redis-0.Example.\r\n+port\r\n:6379\r\n%2\r\n+ip\r\n+2001:db8::1\r\n+port\r\n:6380\r\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, srv := testSentinelService(t, tc.reply)
+			replicas, err := svc.SentinelReplicas(t.Context(), "mymaster")
+			require.NoError(t, err)
+			require.Equal(t, []string{"redis-0.example:6379", "[2001:db8::1]:6380"}, replicas)
+			require.Equal(t, [][]string{{"SENTINEL", "REPLICAS", "mymaster"}}, srv.recordedCommands())
+		})
+	}
+}
+
+func TestSentinelReplicasDistinguishesEmptyFromFailedLookup(t *testing.T) {
+	svc, _ := testSentinelService(t, "*0\r\n")
+	replicas, err := svc.SentinelReplicas(t.Context(), "mymaster")
+	require.NoError(t, err)
+	require.Empty(t, replicas)
+	for _, reply := range []string{
+		"-ERR No such master with that name\r\n",
+		"*1\r\n*3\r\n+ip\r\n+redis-0\r\n+port\r\n",
+		"*1\r\n%1\r\n+ip\r\n+redis-0\r\n",
+		"*1\r\n%1\r\n+port\r\n:6379\r\n",
+	} {
+		svc, _ := testSentinelService(t, reply)
+		replicas, err := svc.SentinelReplicas(t.Context(), "mymaster")
+		require.Error(t, err)
+		require.Empty(t, replicas)
+	}
+}

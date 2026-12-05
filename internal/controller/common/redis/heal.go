@@ -34,16 +34,9 @@ type Healer interface {
 	SentinelSet(ctx context.Context, rs *rsvb2.RedisSentinel, master string) error
 	SentinelReset(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication) error
 
-	// UpdateRedisRoleLabel checks each Running and Ready pod and updates its `redis-role`
-	// label to match the pod's real role.
-	//
-	// If a pod can't be reached, its label is normally left as is. The one exception is a pod
-	// labeled as master that is unreachable while another pod already answers as master and
-	// either has replicas attached or is masterPod, the pod the caller has positively identified
-	// as the master (through Sentinel, say, after a failover that left it no replica to attach).
-	// In that case the old master label is removed, because keeping it could point the master
-	// service at a dead pod. If that removal fails, an error is returned so the caller retries.
-	// Pass an empty masterPod when no master has been identified.
+	// UpdateRedisRoleLabel publishes a confirmed masterPod exclusively and labels observed replicas.
+	// With no identified master it publishes each pod's observed role and clears unreachable
+	// master labels only when another master has attached replicas.
 	UpdateRedisRoleLabel(ctx context.Context, ns string, podLabels map[string]string, secret *commonapi.ExistingPasswordSecret, tlsConfig *commonapi.TLSConfig, masterPod string) error
 }
 
@@ -68,16 +61,32 @@ func (h *healer) UpdateRedisRoleLabel(ctx context.Context, ns string, podLabels 
 	if err != nil {
 		return err
 	}
+	connect := func(pod v1.Pod) (redis.Service, error) {
+		conn, err := createConnectionInfo(ctx, pod, password, tlsConfig, h.k8s, ns, "6379")
+		if err != nil {
+			return nil, err
+		}
+		return h.redis.Connect(conn), nil
+	}
+	if masterPod != "" {
+		return h.publishExclusiveRoles(ctx, ns, pods.Items, masterPod, connect)
+	}
+	return h.publishObservedRoles(ctx, ns, pods.Items, connect)
+}
+
+type podRoleConnection func(v1.Pod) (redis.Service, error)
+
+func (h *healer) publishObservedRoles(ctx context.Context, ns string, pods []v1.Pod, connect podRoleConnection) error {
 	var roles roleLabelSweep
-	for _, pod := range pods.Items {
+	for _, pod := range pods {
 		if !k8sutils.IsRedisPodProbeable(&pod) {
 			continue
 		}
-		conn, err := createConnectionInfo(ctx, pod, password, tlsConfig, h.k8s, ns, "6379")
+		svc, err := connect(pod)
 		if err != nil {
 			return err
 		}
-		if err := h.probeRoleLabel(ctx, pod, h.redis.Connect(conn), masterPod, &roles); err != nil {
+		if err := h.probeRoleLabel(ctx, pod, svc, &roles); err != nil {
 			return err
 		}
 	}
@@ -92,7 +101,7 @@ type roleLabelSweep struct {
 	unreachable     []string
 }
 
-func (h *healer) probeRoleLabel(ctx context.Context, pod v1.Pod, svc redis.Service, masterPod string, roles *roleLabelSweep) error {
+func (h *healer) probeRoleLabel(ctx context.Context, pod v1.Pod, svc redis.Service, roles *roleLabelSweep) error {
 	master, err := svc.IsMaster(ctx)
 	if err != nil {
 		log.FromContext(ctx).Error(err, "failed to check redis role", "pod", pod.Name)
@@ -102,12 +111,103 @@ func (h *healer) probeRoleLabel(ctx context.Context, pod v1.Pod, svc redis.Servi
 		return ctx.Err()
 	}
 	if master && !roles.masterConfirmed {
-		roles.masterConfirmed = pod.Name == masterPod || hasAttachedReplicas(ctx, svc, pod.Name)
+		roles.masterConfirmed = hasAttachedReplicas(ctx, svc, pod.Name)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	return h.updateRoleLabel(ctx, pod, master)
+}
+
+type exclusiveRoles struct {
+	master   *v1.Pod
+	demoted  []v1.Pod
+	replicas []v1.Pod
+	remove   []string
+	conflict error
+}
+
+func (h *healer) publishExclusiveRoles(ctx context.Context, ns string, pods []v1.Pod, masterPod string, connect podRoleConnection) error {
+	var roles exclusiveRoles
+	for i := range pods {
+		if err := roles.observe(ctx, &pods[i], masterPod, connect); err != nil {
+			return err
+		}
+	}
+	if ctx.Err() != nil || roles.master == nil {
+		return ctx.Err()
+	}
+	if roles.conflict != nil {
+		return roles.conflict
+	}
+	return h.applyExclusiveRoles(ctx, ns, &roles)
+}
+
+func (h *healer) applyExclusiveRoles(ctx context.Context, ns string, roles *exclusiveRoles) error {
+	for _, name := range roles.remove {
+		if err := h.removeRoleLabel(ctx, ns, name); err != nil {
+			return err
+		}
+	}
+	if err := h.labelReplicas(ctx, roles.demoted); err != nil {
+		return err
+	}
+	if err := h.updateRoleLabel(ctx, *roles.master, true); err != nil {
+		return err
+	}
+	return h.labelReplicas(ctx, roles.replicas)
+}
+
+func (h *healer) labelReplicas(ctx context.Context, replicas []v1.Pod) error {
+	for _, pod := range replicas {
+		if err := h.updateRoleLabel(ctx, pod, false); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+func (roles *exclusiveRoles) observe(ctx context.Context, pod *v1.Pod, masterPod string, connect podRoleConnection) error {
+	if !k8sutils.IsRedisPodProbeable(pod) {
+		roles.removeMasterLabel(pod)
+		return ctx.Err()
+	}
+	svc, err := connect(*pod)
+	if err != nil {
+		return err
+	}
+	master, err := svc.IsMaster(ctx)
+	if err != nil {
+		log.FromContext(ctx).Error(err, "failed to check redis role", "pod", pod.Name)
+		if pod.Labels[common.RedisRoleLabelKey] == common.RedisRoleLabelMaster && !isConnectivityError(err) {
+			roles.conflict = fmt.Errorf("cannot verify conflicting master %s: %w", pod.Name, err)
+		}
+		roles.removeMasterLabel(pod)
+		return ctx.Err()
+	}
+	roles.record(pod, masterPod, master)
+	return ctx.Err()
+}
+
+func (roles *exclusiveRoles) record(pod *v1.Pod, masterPod string, master bool) {
+	switch {
+	case master && pod.Name == masterPod:
+		roles.master = pod
+	case master:
+		if _, labeled := pod.Labels[common.RedisRoleLabelKey]; labeled {
+			roles.remove = append(roles.remove, pod.Name)
+		}
+	case pod.Labels[common.RedisRoleLabelKey] == common.RedisRoleLabelMaster:
+		roles.demoted = append(roles.demoted, *pod)
+	default:
+		roles.replicas = append(roles.replicas, *pod)
+	}
+}
+
+func (roles *exclusiveRoles) removeMasterLabel(pod *v1.Pod) {
+	if pod.Labels[common.RedisRoleLabelKey] == common.RedisRoleLabelMaster {
+		roles.remove = append(roles.remove, pod.Name)
+	}
 }
 
 func hasAttachedReplicas(ctx context.Context, svc redis.Service, pod string) bool {
@@ -139,18 +239,25 @@ func (h *healer) updateRoleLabel(ctx context.Context, pod v1.Pod, master bool) e
 }
 
 func (h *healer) removeStaleLabels(ctx context.Context, ns string, stale []string) error {
-	patch := []byte(fmt.Sprintf(`{"metadata":{"labels":{"%s":null}}}`, common.RedisRoleLabelKey))
 	var errs []error
 	for _, name := range stale {
-		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			_, err := h.k8s.CoreV1().Pods(ns).Patch(ctx, name, types.MergePatchType, patch, metav1.PatchOptions{})
-			return err
-		})
-		if err != nil && !apierrors.IsNotFound(err) {
-			errs = append(errs, fmt.Errorf("failed to remove stale master role label from pod %s: %w", name, err))
+		if err := h.removeRoleLabel(ctx, ns, name); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (h *healer) removeRoleLabel(ctx context.Context, ns, name string) error {
+	patch := []byte(fmt.Sprintf(`{"metadata":{"labels":{"%s":null}}}`, common.RedisRoleLabelKey))
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		_, err := h.k8s.CoreV1().Pods(ns).Patch(ctx, name, types.MergePatchType, patch, metav1.PatchOptions{})
+		return err
+	})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("failed to remove stale role label from pod %s: %w", name, err)
+	}
+	return nil
 }
 
 // isConnectivityError reports whether err means the pod was unreachable.
