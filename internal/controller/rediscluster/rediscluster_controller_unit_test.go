@@ -261,3 +261,46 @@ func TestReconcileRetriesWhenClusterTopologyIsUnavailable(t *testing.T) {
 	})
 	require.ErrorContains(t, err, "failed to get Redis cluster topology")
 }
+
+func TestCanCreateCluster(t *testing.T) {
+	tests := []struct {
+		name          string
+		slotsAssigned bool
+		checkErr      error
+		wantCreate    bool
+		wantErr       bool
+	}{
+		{
+			name:          "formed cluster with assigned slots is never recreated",
+			slotsAssigned: true,
+			wantCreate:    false,
+		},
+		{
+			name:          "fresh nodes without assigned slots may be created",
+			slotsAssigned: false,
+			wantCreate:    true,
+		},
+		{
+			name:     "slot check error blocks creation",
+			checkErr: errors.New("i/o timeout"),
+			wantErr:  true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			checker := &fakeChecker{slotsAssigned: tt.slotsAssigned, err: tt.checkErr}
+			r := &Reconciler{Checker: checker}
+
+			canCreate, err := r.canCreateCluster(context.Background(), &rcvb2.RedisCluster{})
+
+			if tt.wantErr {
+				assert.Error(t, err)
+				assert.False(t, canCreate)
+			} else {
+				assert.NoError(t, err)
+				assert.Equal(t, tt.wantCreate, canCreate)
+			}
+			assert.True(t, checker.called)
+		})
+	}
+}

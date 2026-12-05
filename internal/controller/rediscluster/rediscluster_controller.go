@@ -330,6 +330,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 					return intctrlutil.RequeueAfter(ctx, 10*time.Second, "added node, waiting for cluster convergence before rebalancing")
 				}
 				// No functioning cluster exists yet, create one from scratch.
+				canCreate, err := r.canCreateCluster(ctx, instance)
+				if err != nil {
+					return intctrlutil.RequeueE(ctx, err, "failed to check slot assignment before cluster creation")
+				}
+				if !canCreate {
+					logger.Info("Refusing to run cluster creation: slots are already assigned", "Current.Leaders", leaderCount, "Desired.Leaders", leaderReplicas)
+					return intctrlutil.RequeueAfter(ctx, 10*time.Second, "cluster already formed, not recreating")
+				}
 				logger.Info("Creating cluster", "Current.Leaders", leaderCount, "Desired.Leaders", leaderReplicas)
 				k8sutils.ExecuteRedisClusterCommand(ctx, r.K8sClient, instance)
 			}
@@ -518,6 +526,18 @@ func (r *Reconciler) shouldScaleUpExistingCluster(ctx context.Context, instance 
 		return false, nil
 	}
 	return r.Checker.CheckClusterSlotsAssigned(ctx, instance)
+}
+
+// canCreateCluster reports whether the cluster creation path may run. It
+// refuses when all slots are already assigned: the cluster exists and holds
+// data, so the leader count that led here is wrong (for example a partial view
+// of CLUSTER NODES), and creating the cluster would reset nodes that serve data.
+func (r *Reconciler) canCreateCluster(ctx context.Context, instance *rcvb2.RedisCluster) (bool, error) {
+	slotsAssigned, err := r.Checker.CheckClusterSlotsAssigned(ctx, instance)
+	if err != nil {
+		return false, err
+	}
+	return !slotsAssigned, nil
 }
 
 func (r *Reconciler) updateStatus(ctx context.Context, rc *rcvb2.RedisCluster, status rcvb2.RedisClusterStatus) (requeue bool, err error) {
