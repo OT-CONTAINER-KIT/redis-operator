@@ -35,6 +35,7 @@ const (
 type Reconciler struct {
 	client.Client
 	k8sutils.StatefulSet
+	recoveryProbe              replicationProbe
 	Healer                     redishealer.Healer
 	Checker                    redishealer.Checker
 	K8sClient                  kubernetes.Interface
@@ -500,13 +501,14 @@ func (r *Reconciler) reconcileRedis(ctx context.Context, instance *rrvb2.RedisRe
 
 func (r *Reconciler) reconcileReplicationTopology(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology) (ctrl.Result, error) {
 	master, identified := r.observedRedisReplicationMaster(ctx, instance, topology)
+	configureSentinel := instance.EnableSentinel() && (topology.Complete() || identified)
 	var err error
 	if topology.Complete() {
 		switch {
 		case len(topology.Masters) > 1:
 			master, err = r.reconcileMultipleMasters(ctx, instance, topology, master)
 		case len(topology.Masters) == 1 && len(topology.Slaves) > 0:
-			err = r.reconcileDisconnectedReplicas(ctx, instance, topology, master)
+			configureSentinel, err = r.reconcileDisconnectedReplicas(ctx, instance, topology, master)
 		}
 	}
 	if err != nil {
@@ -514,7 +516,7 @@ func (r *Reconciler) reconcileReplicationTopology(ctx context.Context, instance 
 		return intctrlutil.RequeueAfter(ctx, time.Minute, "")
 	}
 	recordReplicationSize(instance, topology.Observed())
-	if instance.EnableSentinel() && (topology.Complete() || identified) {
+	if configureSentinel {
 		if err := r.configureReplicationSentinel(ctx, instance, master); err != nil {
 			log.FromContext(ctx).Error(err, "failed to configure sentinel")
 		}
@@ -545,21 +547,14 @@ func (r *Reconciler) bootstrapReplicationMaster(ctx context.Context, instance *r
 	return masters[0]
 }
 
-func (r *Reconciler) reconcileDisconnectedReplicas(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, master string) error {
+func (r *Reconciler) reconcileDisconnectedReplicas(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, master string) (bool, error) {
 	if r.redisReplicationRealMaster(ctx, instance, topology.Masters) != "" {
-		return nil
+		return instance.EnableSentinel(), nil
 	}
 	if instance.EnableSentinel() {
-		monitored, err := r.sentinelMonitoredMaster(ctx, instance, topology.Masters)
-		if err != nil {
-			log.FromContext(ctx).Error(err, "Could not confirm the monitored master", "candidate", master)
-			return nil
-		}
-		if monitored != master {
-			return nil
-		}
+		return r.recoverOrphanedReplicas(ctx, instance, topology, master)
 	}
-	return r.createRedisReplicationLink(ctx, instance, append(topology.Masters, topology.Slaves...), master)
+	return false, r.createRedisReplicationLink(ctx, instance, append(topology.Masters, topology.Slaves...), master)
 }
 
 func recordReplicationSize(instance *rrvb2.RedisReplication, observed int) {
