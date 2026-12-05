@@ -3,6 +3,7 @@ package statefulset
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/reconciler"
@@ -27,6 +28,14 @@ type Params struct {
 	UpdateStrategy  appsv1.StatefulSetUpdateStrategy
 }
 
+type specUpdateMode uint8
+
+const (
+	specUpdateNone specUpdateMode = iota
+	specUpdateStrategyOnly
+	specUpdateFull
+)
+
 func New(params Params) appsv1.StatefulSet {
 	return appsv1.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{
@@ -47,12 +56,48 @@ func New(params Params) appsv1.StatefulSet {
 	}
 }
 
+// IsReady reports whether sts has finished any rollout and all desired replicas
+// are ready. For OnDelete StatefulSets, Kubernetes does not advance
+// Status.CurrentRevision when Pods are replaced manually, so readiness is
+// determined from UpdatedReplicas and ReadyReplicas.
+func IsReady(sts *appsv1.StatefulSet) bool {
+	if sts == nil || sts.Status.ObservedGeneration != sts.Generation {
+		return false
+	}
+	replicas := desiredReplicas(sts)
+	if sts.Status.ReadyReplicas != replicas {
+		return false
+	}
+	if sts.Spec.UpdateStrategy.Type == appsv1.OnDeleteStatefulSetStrategyType {
+		return sts.Status.UpdatedReplicas >= replicas
+	}
+	partition := rollingUpdatePartition(sts)
+	if sts.Status.UpdatedReplicas < replicas-partition {
+		return false
+	}
+	return partition != 0 || sts.Status.CurrentRevision == sts.Status.UpdateRevision
+}
+
+func desiredReplicas(sts *appsv1.StatefulSet) int32 {
+	if sts.Spec.Replicas != nil {
+		return *sts.Spec.Replicas
+	}
+	return 1
+}
+
+func rollingUpdatePartition(sts *appsv1.StatefulSet) int32 {
+	if sts.Spec.UpdateStrategy.RollingUpdate != nil && sts.Spec.UpdateStrategy.RollingUpdate.Partition != nil {
+		return *sts.Spec.UpdateStrategy.RollingUpdate.Partition
+	}
+	return 0
+}
+
 // Reconcile creates a missing StatefulSet. Callers can hold updates to an existing workload while a required source is unavailable.
 func Reconcile(ctx context.Context, k8sClient client.Client, expected appsv1.StatefulSet, owner client.Object, updateExisting bool) (appsv1.StatefulSet, error) {
 	if err := recordAppliedSpec(&expected); err != nil {
 		return expected, fmt.Errorf("record the applied spec of statefulset %s/%s: %w", expected.Namespace, expected.Name, err)
 	}
-	var replaceSpec bool
+	var specMode specUpdateMode
 	reconciled, err := reconciler.Reconcile(ctx, reconciler.Params{
 		Client:   k8sClient,
 		Owner:    owner,
@@ -61,17 +106,18 @@ func Reconcile(ctx context.Context, k8sClient client.Client, expected appsv1.Sta
 			if !updateExisting {
 				return false
 			}
-			metadataChanged, specChanged, err := needUpdate(&expected, existed.(*appsv1.StatefulSet))
-			if err != nil {
-				log.FromContext(ctx).Error(err, "Could not compare the statefulset spec, replacing it",
+			var metadataChanged bool
+			var cmpErr error
+			metadataChanged, specMode, cmpErr = needUpdateMode(&expected, existed.(*appsv1.StatefulSet))
+			if cmpErr != nil {
+				log.FromContext(ctx).Error(cmpErr, "Could not compare the statefulset spec, replacing it",
 					"namespace", expected.Namespace, "name", expected.Name)
-				specChanged = true
+				specMode = specUpdateFull
 			}
-			replaceSpec = specChanged
-			return metadataChanged || specChanged
+			return metadataChanged || specMode != specUpdateNone
 		},
 		Update: func(existed client.Object) {
-			update(&expected, existed.(*appsv1.StatefulSet), replaceSpec)
+			applyUpdate(&expected, existed.(*appsv1.StatefulSet), specMode)
 		},
 	})
 	// reconciler.Reconcile can return (nil, err) when the downstream
@@ -87,7 +133,15 @@ func Reconcile(ctx context.Context, k8sClient client.Client, expected appsv1.Sta
 	if !ok || sts == nil {
 		return expected, err
 	}
-	return *sts, err
+	warnIfMaxUnavailableDropped(ctx, &expected, sts)
+	return *sts, nil
+}
+
+func warnIfMaxUnavailableDropped(ctx context.Context, expected, persisted *appsv1.StatefulSet) {
+	if maxUnavailableRequested(expected) && !maxUnavailableRequested(persisted) {
+		log.FromContext(ctx).Info("API server did not persist StatefulSet rollingUpdate.maxUnavailable; skipping retries until spec changes",
+			"namespace", expected.Namespace, "name", expected.Name)
+	}
 }
 
 // recordAppliedSpec stores the spec of expected in its last-applied
@@ -97,69 +151,150 @@ func recordAppliedSpec(expected *appsv1.StatefulSet) error {
 	if err := patch.DefaultAnnotator.SetLastAppliedAnnotation(applied); err != nil {
 		return err
 	}
-	if expected.Annotations == nil {
-		expected.Annotations = map[string]string{}
-	}
-	expected.Annotations[patch.LastAppliedConfig] = applied.Annotations[patch.LastAppliedConfig]
+	annotations := maps.Copy(expected.Annotations)
+	annotations[patch.LastAppliedConfig] = applied.Annotations[patch.LastAppliedConfig]
+	expected.Annotations = annotations
 	return nil
 }
 
 // needUpdate reports whether existed lacks a label or annotation of expected,
-// and whether its spec has to be replaced by the one of expected: when the
-// operator wants another spec than it last applied, or when someone changed a
-// field the operator sets.
-//
-// The spec is compared three-way, as k8sutils.patchStatefulSet does for the
-// Redis StatefulSets: the spec the operator last applied, recorded in the
-// patch.LastAppliedConfig annotation, against the wanted and the live one. A
-// field someone else adds to the spec is then neither a change nor reverted,
-// such as the pod template annotation or environment variable Reloader sets to
-// restart the pods after a Secret changes. Comparing the specs in full would
-// revert it on the next reconcile, in the middle of the rollout it started.
-//
-// Only the spec is recorded and compared that way. Labels and annotations are
-// merged into the live ones rather than replaced, so they are checked as a
-// subset.
+// and whether its spec has to be updated.
 func needUpdate(expected, existed *appsv1.StatefulSet) (metadataChanged, specChanged bool, err error) {
+	metadataChanged, mode, err := needUpdateMode(expected, existed)
+	return metadataChanged, mode != specUpdateNone, err
+}
+
+func needUpdateMode(expected, existed *appsv1.StatefulSet) (metadataChanged bool, mode specUpdateMode, err error) {
 	wantedAnnotations := maps.Copy(expected.Annotations)
 	delete(wantedAnnotations, patch.LastAppliedConfig)
 	metadataChanged = !maps.IsSubset(expected.Labels, existed.Labels) ||
 		!maps.IsSubset(wantedAnnotations, existed.Annotations)
 
+	mode, err = classifySpecUpdate(expected, existed)
+	return metadataChanged, mode, err
+}
+
+func classifySpecUpdate(expected, existed *appsv1.StatefulSet) (specUpdateMode, error) {
 	wanted, err := patch.DefaultAnnotator.GetOriginalConfiguration(expected)
 	if err != nil {
-		return metadataChanged, true, fmt.Errorf("read the wanted spec: %w", err)
+		return specUpdateFull, fmt.Errorf("read the wanted spec: %w", err)
 	}
 	applied, err := patch.DefaultAnnotator.GetOriginalConfiguration(existed)
 	if err != nil {
-		return metadataChanged, true, fmt.Errorf("read the last applied spec: %w", err)
+		return specUpdateFull, fmt.Errorf("read the last applied spec: %w", err)
 	}
 	if !bytes.Equal(wanted, applied) {
-		return metadataChanged, true, nil
+		return classifyChangedDesiredSpec(expected, existed, applied)
 	}
+	return classifyLiveSpecDrift(expected, existed)
+}
 
+func classifyChangedDesiredSpec(expected, existed *appsv1.StatefulSet, applied []byte) (specUpdateMode, error) {
+	if len(applied) == 0 {
+		return specUpdateFull, nil
+	}
+	var appliedObj appsv1.StatefulSet
+	if err := json.Unmarshal(applied, &appliedObj); err != nil {
+		return specUpdateFull, nil
+	}
+	expectedNoStrategy := &appsv1.StatefulSet{Spec: withoutUpdateStrategy(*expected.Spec.DeepCopy())}
+	appliedNoStrategy := &appsv1.StatefulSet{Spec: withoutUpdateStrategy(appliedObj.Spec)}
+	if err := recordAppliedSpec(expectedNoStrategy); err != nil {
+		return specUpdateFull, nil
+	}
+	if err := recordAppliedSpec(appliedNoStrategy); err != nil {
+		return specUpdateFull, nil
+	}
+	if expectedNoStrategy.Annotations[patch.LastAppliedConfig] != appliedNoStrategy.Annotations[patch.LastAppliedConfig] {
+		return specUpdateFull, nil
+	}
+	liveNoStrategy := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Annotations: map[string]string{patch.LastAppliedConfig: appliedNoStrategy.Annotations[patch.LastAppliedConfig]},
+		},
+		Spec: withoutUpdateStrategy(*existed.Spec.DeepCopy()),
+	}
+	result, err := calculateSpecPatch(liveNoStrategy, expectedNoStrategy.Spec)
+	if err != nil || !result.IsEmpty() {
+		return specUpdateFull, nil
+	}
+	return specUpdateStrategyOnly, nil
+}
+
+func classifyLiveSpecDrift(expected, existed *appsv1.StatefulSet) (specUpdateMode, error) {
+	compareSpec := expected.Spec
+	lastApplied := existed.Annotations[patch.LastAppliedConfig]
+	if maxUnavailableRequested(expected) && !maxUnavailableRequested(existed) {
+		compareSpec = withoutMaxUnavailable(*expected.Spec.DeepCopy())
+		stripped := &appsv1.StatefulSet{Spec: compareSpec}
+		if err := recordAppliedSpec(stripped); err != nil {
+			return specUpdateFull, fmt.Errorf("strip maxUnavailable from applied spec: %w", err)
+		}
+		lastApplied = stripped.Annotations[patch.LastAppliedConfig]
+	}
 	live := &appsv1.StatefulSet{
-		ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{patch.LastAppliedConfig: existed.Annotations[patch.LastAppliedConfig]}},
+		ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{patch.LastAppliedConfig: lastApplied}},
 		Spec:       existed.Spec,
 	}
-	result, err := patch.DefaultPatchMaker.Calculate(live, &appsv1.StatefulSet{Spec: expected.Spec},
+	result, err := calculateSpecPatch(live, compareSpec)
+	if err != nil {
+		return specUpdateFull, fmt.Errorf("compare the spec: %w", err)
+	}
+	if result.IsEmpty() {
+		return specUpdateNone, nil
+	}
+	return specUpdateFull, nil
+}
+
+func calculateSpecPatch(live *appsv1.StatefulSet, expectedSpec appsv1.StatefulSetSpec) (*patch.PatchResult, error) {
+	return patch.DefaultPatchMaker.Calculate(live, &appsv1.StatefulSet{Spec: expectedSpec},
 		patch.IgnoreStatusFields(),
 		patch.IgnoreField("metadata"),
 	)
-	if err != nil {
-		return metadataChanged, true, fmt.Errorf("compare the spec: %w", err)
+}
+
+func maxUnavailableRequested(sts *appsv1.StatefulSet) bool {
+	return sts != nil &&
+		sts.Spec.UpdateStrategy.RollingUpdate != nil &&
+		sts.Spec.UpdateStrategy.RollingUpdate.MaxUnavailable != nil
+}
+
+func withoutUpdateStrategy(spec appsv1.StatefulSetSpec) appsv1.StatefulSetSpec {
+	spec.UpdateStrategy = appsv1.StatefulSetUpdateStrategy{}
+	return spec
+}
+
+func withoutMaxUnavailable(spec appsv1.StatefulSetSpec) appsv1.StatefulSetSpec {
+	if spec.UpdateStrategy.RollingUpdate == nil {
+		return spec
 	}
-	return metadataChanged, !result.IsEmpty(), nil
+	ru := *spec.UpdateStrategy.RollingUpdate.DeepCopy()
+	ru.MaxUnavailable = nil
+	if ru.Partition == nil {
+		spec.UpdateStrategy.RollingUpdate = nil
+		return spec
+	}
+	spec.UpdateStrategy.RollingUpdate = &ru
+	return spec
 }
 
 // update merges the labels and annotations of expected into existed and, when
-// replaceSpec is set, replaces its spec. Fields others added to the spec are
-// dropped then, as with the Redis StatefulSets; the operator's own change
-// restarts the pods anyway.
+// replaceSpec is set, replaces its spec.
 func update(expected, existed *appsv1.StatefulSet, replaceSpec bool) {
+	mode := specUpdateNone
+	if replaceSpec {
+		mode = specUpdateFull
+	}
+	applyUpdate(expected, existed, mode)
+}
+
+func applyUpdate(expected, existed *appsv1.StatefulSet, mode specUpdateMode) {
 	existed.Labels = maps.Merge(existed.Labels, expected.Labels)
 	existed.Annotations = maps.Merge(existed.Annotations, expected.Annotations)
-	if replaceSpec {
+	switch mode {
+	case specUpdateStrategyOnly:
+		existed.Spec.UpdateStrategy = *expected.Spec.UpdateStrategy.DeepCopy()
+	case specUpdateFull:
 		existed.Spec = expected.Spec
 	}
 }

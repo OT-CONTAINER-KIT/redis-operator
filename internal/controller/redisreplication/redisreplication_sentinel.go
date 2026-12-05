@@ -132,6 +132,21 @@ func newSentinelStatefulSet(rr *rrvb2.RedisReplication, svcName string) appsv1.S
 	})
 }
 
+func (r *Reconciler) isSentinelStatefulSetReady(ctx context.Context, inst *rrvb2.RedisReplication) bool {
+	name := inst.SentinelStatefulSet()
+	if r.IsStatefulSetReady(ctx, inst.Namespace, name) {
+		return true
+	}
+	if inst.Spec.Sentinel.UpdateStrategy.Type != appsv1.OnDeleteStatefulSetStrategyType || r.K8sClient == nil {
+		return false
+	}
+	sts, err := r.K8sClient.AppsV1().StatefulSets(inst.Namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return false
+	}
+	return statefulset.IsReady(sts)
+}
+
 // sentinelAnnotations returns the annotations of the Sentinel StatefulSet and
 // its pod template. Like the Redis StatefulSet, they carry the annotations of
 // the RedisReplication, without spec.sentinel.ignoreAnnotations, so that a

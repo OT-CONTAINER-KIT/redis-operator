@@ -19,6 +19,7 @@ import (
 	commonapi "github.com/OT-CONTAINER-KIT/redis-operator/api/common/v1beta2"
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common"
+	"github.com/OT-CONTAINER-KIT/redis-operator/internal/k8sutils"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -980,4 +981,50 @@ func TestConfigureEmbeddedSentinelUsesMasterPodAliases(t *testing.T) {
 	require.NotNil(t, svc.monitoredMaster)
 	assert.Equal(t, hostname, svc.monitoredMaster.Host)
 	assert.ElementsMatch(t, []string{hostname, master.Status.PodIP, "fd00::10"}, svc.monitoredMaster.Aliases)
+}
+
+func TestUnreadyStatefulSetOnDeleteSentinel(t *testing.T) {
+	inst := newSentinelReplicationInstanceForTest()
+	inst.Spec.Sentinel.UpdateStrategy = appsv1.StatefulSetUpdateStrategy{
+		Type: appsv1.OnDeleteStatefulSetStrategyType,
+	}
+
+	redisSTS := replicationSTS(inst)
+	redisSTS.Generation = 1
+	redisSTS.Status = appsv1.StatefulSetStatus{
+		ObservedGeneration: 1,
+		Replicas:           3,
+		ReadyReplicas:      3,
+		UpdatedReplicas:    3,
+		CurrentRevision:    "r-1",
+		UpdateRevision:     "r-1",
+	}
+
+	sentinelSTS := embeddedSentinelSTS(inst)
+	sentinelSTS.Generation = 2
+	sentinelSTS.Status = appsv1.StatefulSetStatus{
+		ObservedGeneration: 2,
+		Replicas:           3,
+		ReadyReplicas:      3,
+		UpdatedReplicas:    1,
+		CurrentRevision:    "s-1",
+		UpdateRevision:     "s-2",
+	}
+
+	clientset := fake.NewSimpleClientset(redisSTS, sentinelSTS)
+	r := &Reconciler{K8sClient: clientset, StatefulSet: k8sutils.NewStatefulSetService(clientset)}
+
+	// Partial manual replacement blocks until all Sentinel pods are replaced.
+	assert.Equal(t, inst.SentinelStatefulSet(), r.unreadyStatefulSet(context.Background(), inst, nil))
+	res, err := r.reconcileRedisLinks(context.Background(), inst, &replicationRound{})
+	require.NoError(t, err)
+	assert.True(t, res.Requeue)
+
+	// Completed manual replacement keeps CurrentRevision behind UpdateRevision on Kubernetes,
+	// yet all replicas are updated and ready so reconciliation must proceed.
+	sentinelSTS.Status.UpdatedReplicas = 3
+	_, err = clientset.AppsV1().StatefulSets(inst.Namespace).UpdateStatus(context.Background(), sentinelSTS, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	assert.Empty(t, r.unreadyStatefulSet(context.Background(), inst, nil))
 }
