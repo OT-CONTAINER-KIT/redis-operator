@@ -3,7 +3,6 @@ package redis
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strings"
 
 	commonapi "github.com/OT-CONTAINER-KIT/redis-operator/api/common/v1beta2"
@@ -14,25 +13,18 @@ import (
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 type Checker interface {
 	GetMasterFromReplication(ctx context.Context, rr *rr.RedisReplication) (corev1.Pod, error)
-	GetReplicationKeyCounts(ctx context.Context, rr *rr.RedisReplication, podNames []string) map[string]int64
+	GetReplicationKeyCounts(ctx context.Context, rr *rr.RedisReplication, podNames []string) (map[string]int64, error)
 	GetPassword(ctx context.Context, ns string, secret *commonapi.ExistingPasswordSecret) (string, error)
 	CheckClusterSlotsAssigned(ctx context.Context, cr *rcvb2.RedisCluster) (bool, error)
 	GetSentinelElectedMaster(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rr.RedisReplication) (corev1.Pod, error)
-	// SentinelFailoverInProgress reports whether a Sentinel of rs is running a
-	// failover; only the Sentinel leading it reports it.
-	SentinelFailoverInProgress(ctx context.Context, rs *rsvb2.RedisSentinel) (bool, error)
-	// SentinelsMonitoring returns how many Sentinels of rs monitor master,
-	// out of the expected size of rs.
-	SentinelsMonitoring(ctx context.Context, rs *rsvb2.RedisSentinel, master string) (configured, expected int, err error)
-	// GetMisattachedReplicas returns the replicas that do not replicate from
-	// master: a stale IP of a recreated master, or another replica.
-	GetMisattachedReplicas(ctx context.Context, rr *rr.RedisReplication, master string, replicas []string) ([]string, error)
 }
 
 type checker struct {
@@ -41,26 +33,41 @@ type checker struct {
 }
 
 func NewChecker(clientset kubernetes.Interface) Checker {
-	return &checker{
-		k8s:   clientset,
-		redis: redis.NewClient(),
-	}
+	return NewCheckerWithRedisClient(clientset, redis.NewClient())
+}
+
+// NewCheckerWithRedisClient uses the supplied client for Redis and Sentinel probes.
+func NewCheckerWithRedisClient(k8s kubernetes.Interface, client redis.Client) Checker {
+	return &checker{k8s: k8s, redis: client}
 }
 
 func (c *checker) GetPassword(ctx context.Context, ns string, secret *commonapi.ExistingPasswordSecret) (string, error) {
+	return GetPassword(ctx, c.k8s, ns, secret)
+}
+
+// GetPassword reads the trimmed password used by standalone Redis and Sentinel clients.
+func GetPassword(ctx context.Context, k8s kubernetes.Interface, ns string, secret *commonapi.ExistingPasswordSecret) (string, error) {
+	password, err := GetRawPassword(ctx, k8s, ns, secret)
+	return strings.TrimSpace(password), err
+}
+
+// GetRawPassword preserves the bytes supplied to the container through a SecretKeyRef.
+func GetRawPassword(ctx context.Context, k8s kubernetes.Interface, ns string, secret *commonapi.ExistingPasswordSecret) (string, error) {
 	if secret == nil {
 		return "", nil
 	}
-	secretName, err := c.k8s.CoreV1().Secrets(ns).Get(ctx, *secret.Name, metav1.GetOptions{})
+	if ptr.Deref(secret.Name, "") == "" || ptr.Deref(secret.Key, "") == "" {
+		return "", errors.New("password secret name and key must both be set")
+	}
+	data, err := k8s.CoreV1().Secrets(ns).Get(ctx, *secret.Name, metav1.GetOptions{})
 	if err != nil {
 		return "", err
 	}
-	for key, value := range secretName.Data {
-		if key == *secret.Key {
-			return strings.TrimSpace(string(value)), nil
-		}
+	password, ok := data.Data[*secret.Key]
+	if !ok {
+		return "", errors.New("secret key not found")
 	}
-	return "", errors.New("secret key not found")
+	return string(password), nil
 }
 
 func (c *checker) GetMasterFromReplication(ctx context.Context, rr *rr.RedisReplication) (corev1.Pod, error) {
@@ -68,91 +75,73 @@ func (c *checker) GetMasterFromReplication(ctx context.Context, rr *rr.RedisRepl
 	if err != nil {
 		return corev1.Pod{}, err
 	}
-
-	var labels []string
-	for k, v := range sts.Spec.Selector.MatchLabels {
-		labels = append(labels, fmt.Sprintf("%s=%s", k, v))
-	}
-	pods, err := c.k8s.CoreV1().Pods(rr.Namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: strings.Join(labels, ","),
-	})
+	pods, err := ownedPods(ctx, c.k8s, sts)
 	if err != nil {
 		return corev1.Pod{}, err
 	}
-
 	password, err := c.GetPassword(ctx, rr.Namespace, rr.Spec.KubernetesConfig.ExistingPasswordSecret)
 	if err != nil {
 		return corev1.Pod{}, err
 	}
-
-	var masterPods []corev1.Pod
-	for _, pod := range pods.Items {
+	for _, pod := range pods {
 		if !k8sutils.IsRedisPodProbeable(&pod) {
 			continue
 		}
-		connInfo := createConnectionInfo(ctx, pod, password, rr.Spec.TLS, c.k8s, rr.Namespace, "6379")
-		isMaster, err := c.redis.Connect(connInfo).IsMaster(ctx)
+		conn, err := createConnectionInfo(ctx, pod, password, rr.Spec.TLS, c.k8s, rr.Namespace, "6379")
 		if err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return corev1.Pod{}, ctxErr
+			return corev1.Pod{}, err
+		}
+		found, err := masterWithReplicas(ctx, c.redis.Connect(conn), ptr.Deref(sts.Spec.Replicas, 1) == 1)
+		if err != nil {
+			if ctx.Err() != nil {
+				return corev1.Pod{}, ctx.Err()
 			}
-			log.FromContext(ctx).Error(err, "failed to check redis role, skipping pod", "pod", pod.Name)
+			log.FromContext(ctx).Error(err, "failed to probe redis master", "pod", pod.Name)
 			continue
 		}
-		if isMaster {
-			masterPods = append(masterPods, pod)
+		if found {
+			return pod, nil
 		}
 	}
-
-	var realMasterPod corev1.Pod
-	for _, pod := range masterPods {
-		connInfo := createConnectionInfo(ctx, pod, password, rr.Spec.TLS, c.k8s, rr.Namespace, "6379")
-		count, err := c.redis.Connect(connInfo).GetAttachedReplicaCount(ctx)
-		if err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return corev1.Pod{}, ctxErr
-			}
-			continue
-		}
-		if count != 0 {
-			realMasterPod = pod
-			break
-		} else {
-			replicaNum := *sts.Spec.Replicas
-			if replicaNum == 1 {
-				realMasterPod = pod
-				break
-			}
-		}
-	}
-	return realMasterPod, nil
+	return corev1.Pod{}, nil
 }
 
-func (c *checker) GetReplicationKeyCounts(ctx context.Context, rr *rr.RedisReplication, podNames []string) map[string]int64 {
+func masterWithReplicas(ctx context.Context, svc redis.Service, single bool) (bool, error) {
+	master, err := svc.IsMaster(ctx)
+	if err != nil || !master {
+		return false, err
+	}
+	count, err := svc.GetAttachedReplicaCount(ctx)
+	return count > 0 || single, err
+}
+
+func (c *checker) GetReplicationKeyCounts(ctx context.Context, rr *rr.RedisReplication, podNames []string) (map[string]int64, error) {
 	keyCounts := make(map[string]int64, len(podNames))
 	password, err := c.GetPassword(ctx, rr.Namespace, rr.Spec.KubernetesConfig.ExistingPasswordSecret)
 	if err != nil {
-		log.FromContext(ctx).Error(err, "failed to get redis password, key counts unavailable")
-		return keyCounts
+		return nil, err
 	}
-	for _, podName := range podNames {
-		pod, err := c.k8s.CoreV1().Pods(rr.Namespace).Get(ctx, podName, metav1.GetOptions{})
+	pods, err := PodsOfStatefulSet(ctx, c.k8s, rr.Namespace, rr.GetStatefulSetName())
+	if err != nil {
+		return nil, err
+	}
+	requested := sets.New(podNames...)
+	for _, pod := range pods {
+		if !requested.Has(pod.Name) || !k8sutils.IsRedisPodProbeable(&pod) {
+			continue
+		}
+		connInfo, err := createConnectionInfo(ctx, pod, password, rr.Spec.TLS, c.k8s, rr.Namespace, "6379")
 		if err != nil {
-			log.FromContext(ctx).Error(err, "failed to get pod, skipping key count", "pod", podName)
-			continue
+			return nil, err
 		}
-		if !k8sutils.IsRedisPodProbeable(pod) {
-			continue
-		}
-		connInfo := createConnectionInfo(ctx, *pod, password, rr.Spec.TLS, c.k8s, rr.Namespace, "6379")
 		keys, err := c.redis.Connect(connInfo).GetKeyCount(ctx)
 		if err != nil {
-			log.FromContext(ctx).Error(err, "failed to get key count, skipping pod", "pod", podName)
+			log.FromContext(ctx).Error(err, "failed to get key count, skipping pod", "pod", pod.Name)
 			continue
 		}
-		keyCounts[podName] = keys
+		keyCounts[pod.Name] = keys
 	}
-	return keyCounts
+	return keyCounts, ctx.Err()
 }
 
 // CheckClusterSlotsAssigned verifies if all Redis cluster slots (16384 total) are properly assigned
@@ -168,8 +157,10 @@ func (c *checker) CheckClusterSlotsAssigned(ctx context.Context, cr *rcvb2.Redis
 		return false, err
 	}
 
-	connInfo := createConnectionInfo(ctx, *pod, password, cr.Spec.TLS, c.k8s, cr.Namespace, "6379")
-
+	connInfo, err := createConnectionInfo(ctx, *pod, password, cr.Spec.TLS, c.k8s, cr.Namespace, "6379")
+	if err != nil {
+		return false, err
+	}
 	clusterStatus, err := c.redis.Connect(connInfo).GetClusterInfo(ctx)
 	if err != nil {
 		return false, err

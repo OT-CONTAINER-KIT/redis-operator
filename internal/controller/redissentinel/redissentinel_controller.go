@@ -2,6 +2,7 @@ package redissentinel
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/envs"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/k8sutils"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -129,31 +131,21 @@ func (r *RedisSentinelReconciler) reconcileSentinel(ctx context.Context, instanc
 		return intctrlutil.RequeueE(ctx, err, "")
 	}
 
-	// Commands sent to the Sentinels while one of them runs a failover can
-	// abort it (SENTINEL RESET) or point them back at the old master.
-	if failover, err := r.Checker.SentinelFailoverInProgress(ctx, instance); err != nil {
-		log.FromContext(ctx).Error(err, "Could not ask sentinel whether a failover is in progress")
-	} else if failover {
-		return intctrlutil.RequeueAfter(ctx, time.Second*5, "sentinel failover in progress, not touching the sentinels")
+	master, err := r.monitoredMaster(ctx, instance, rr)
+	if errors.Is(err, redis.ErrElectedMasterUnverified) || errors.Is(err, redis.ErrSentinelUnconverged) {
+		return intctrlutil.RequeueAfter(ctx, 5*time.Second, err.Error())
 	}
-	// Right after a Sentinel failover the old master may still report
-	// role:master with replicas attached while the promoted pod has none, so
-	// "the master with attached replicas" would point the Sentinels back at
-	// the old master. Keep the master a Sentinel quorum elected, if any.
-	master, err := r.Checker.GetSentinelElectedMaster(ctx, instance, rr)
 	if err != nil {
-		log.FromContext(ctx).Error(err, "Could not ask sentinel which master it monitors, using the master with attached replicas")
-	}
-	if master.Name == "" {
-		master, err = r.Checker.GetMasterFromReplication(ctx, rr)
-		if err != nil {
-			return intctrlutil.RequeueE(ctx, err, "")
-		}
+		return intctrlutil.RequeueE(ctx, err, "")
 	}
 	if master.Name == "" {
 		log.FromContext(ctx).Info("no reachable master found in Redis Replication, requeueing", "redisReplication", rr.Name)
 		return intctrlutil.RequeueAfter(ctx, time.Second*10, "")
 	}
+	return r.configureSentinels(ctx, instance, rr, master)
+}
+
+func (r *RedisSentinelReconciler) configureSentinels(ctx context.Context, instance *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication, master corev1.Pod) (ctrl.Result, error) {
 	var monitorAddr string
 	if instance.Spec.RedisSentinelConfig.ResolveHostnames == "yes" {
 		monitorAddr = fmt.Sprintf("%s.%s.%s.svc.%s", master.Name, common.GetHeadlessServiceNameFromPodName(master.Name), rr.Namespace, envs.GetServiceDNSDomain())
@@ -169,20 +161,21 @@ func (r *RedisSentinelReconciler) reconcileSentinel(ctx context.Context, instanc
 	if err := r.Healer.SentinelReset(ctx, instance, rr); err != nil {
 		return intctrlutil.RequeueE(ctx, err, "")
 	}
-	// A Sentinel skipped by this pass (not Running yet, restarted on the
-	// 0.0.0.0 placeholder) produces no watch event: come back until every
-	// Sentinel monitors the master, or it never takes part in a failover.
-	configured, expected, err := r.Checker.SentinelsMonitoring(ctx, instance, monitorAddr)
-	if err != nil {
-		log.FromContext(ctx).Error(err, "Could not check which sentinels monitor the master")
-		return intctrlutil.RequeueAfter(ctx, time.Second*30, "")
-	}
-	if configured < expected {
-		log.FromContext(ctx).Info("Not every sentinel monitors the master yet, requeueing",
-			"master", monitorAddr, "configured", configured, "expected", expected)
-		return intctrlutil.RequeueAfter(ctx, time.Second*30, "")
-	}
 	return intctrlutil.Reconciled()
+}
+
+func (r *RedisSentinelReconciler) monitoredMaster(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication) (corev1.Pod, error) {
+	pod, err := r.Checker.GetSentinelElectedMaster(ctx, rs, rr)
+	if errors.Is(err, redis.ErrElectedMasterUnverified) || errors.Is(err, redis.ErrSentinelUnconverged) || errors.Is(err, redis.ErrSentinelLookup) {
+		return corev1.Pod{}, err
+	}
+	if err != nil {
+		log.FromContext(ctx).Error(err, "could not ask Sentinel which master it monitors")
+	}
+	if pod.Name != "" {
+		return pod, nil
+	}
+	return r.Checker.GetMasterFromReplication(ctx, rr)
 }
 
 func (r *RedisSentinelReconciler) reconcilePDB(ctx context.Context, instance *rsvb2.RedisSentinel) (ctrl.Result, error) {
@@ -199,12 +192,24 @@ func (r *RedisSentinelReconciler) reconcileService(ctx context.Context, instance
 	return intctrlutil.Reconciled()
 }
 
+func configSourceKeys(instance *rsvb2.RedisSentinel) []string {
+	var configMap *string
+	if config := instance.Spec.RedisSentinelConfig; config != nil {
+		configMap = config.AdditionalSentinelConfig
+	}
+	secrets := common.ReferencedSecrets(instance.Spec.TLS, nil, instance.Spec.KubernetesConfig.ExistingPasswordSecret)
+	return common.ConfigSourceKeys(secrets, configMap)
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *RedisSentinelReconciler) SetupWithManager(mgr ctrl.Manager, opts controller.Options) error {
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&rsvb2.RedisSentinel{}).
 		Owns(&appsv1.StatefulSet{}).
 		WithOptions(opts).
-		Watches(&rrvb2.RedisReplication{}, r.ReplicationWatcher).
-		Complete(r)
+		Watches(&rrvb2.RedisReplication{}, r.ReplicationWatcher)
+	if err := common.WatchConfigSources(mgr, b, &rsvb2.RedisSentinel{}, &rsvb2.RedisSentinelList{}, configSourceKeys); err != nil {
+		return err
+	}
+	return b.Complete(r)
 }

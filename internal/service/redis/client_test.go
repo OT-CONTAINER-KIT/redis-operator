@@ -31,3 +31,33 @@ func TestCountKeyspaceKeysRejectsMalformedCount(t *testing.T) {
 	_, err := countKeyspaceKeys("# Keyspace\r\ndb0:keys=many,expires=0,avg_ttl=0\r\n")
 	assert.Error(t, err)
 }
+
+func TestParseInfoSentinel(t *testing.T) {
+	raw := "# Sentinel\r\n" +
+		"sentinel_masters:2\r\n" +
+		"\r\n" +
+		"master0:name=mymaster,status=ok,address=10.0.0.10:6379,slaves=2,sentinels=3\r\n" +
+		"master1:name=other,status=sdown,address=10.0.0.11:6379,slaves=bad,sentinels=1\r\n" +
+		"master_invalid_without_colon\r\n"
+
+	got := parseInfoSentinel(raw)
+
+	require.Equal(t, &InfoSentinelResult{
+		Masters: []SentinelMasterInfo{
+			{
+				Name:      "mymaster",
+				Status:    "ok",
+				Address:   "10.0.0.10:6379",
+				Slaves:    2,
+				Sentinels: 3,
+			},
+			{
+				Name:      "other",
+				Status:    "sdown",
+				Address:   "10.0.0.11:6379",
+				Slaves:    0,
+				Sentinels: 1,
+			},
+		},
+	}, got)
+}

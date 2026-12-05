@@ -2,242 +2,329 @@ package redis
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
+	"net/netip"
+	"strconv"
 	"strings"
 
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
 	rsvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redissentinel/v1beta2"
-	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common"
-	"github.com/OT-CONTAINER-KIT/redis-operator/internal/envs"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/k8sutils"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
-// GetSentinelElectedMaster returns the pod of rr that a quorum of the
-// Sentinels of rs reports as master, if that pod reports role:master itself.
-// It returns an empty pod when no quorum names a pod of rr, so that callers can
-// fall back to GetMasterFromReplication.
-//
-// Right after a Sentinel failover the promoted pod has no replica yet while
-// the old master may still report role:master with replicas attached; asking
-// Sentinel first keeps the operator from pointing Sentinel back at the old
-// master.
+var (
+	ErrElectedMasterUnverified = errors.New("could not verify the master elected by Sentinel")
+	ErrSentinelUnconverged     = errors.New("waiting for Sentinel failover or consensus")
+	ErrSentinelLookup          = errors.New("could not load Sentinel voters")
+)
+
+// PodsOfStatefulSet lists pods matching the StatefulSet selector and controller UID.
+func PodsOfStatefulSet(ctx context.Context, k8s kubernetes.Interface, namespace, name string) ([]corev1.Pod, error) {
+	sts, err := k8s.AppsV1().StatefulSets(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return nil, err
+	}
+	return ownedPods(ctx, k8s, sts)
+}
+
+func ownedPods(ctx context.Context, k8s kubernetes.Interface, sts *appsv1.StatefulSet) ([]corev1.Pod, error) {
+	selector, err := metav1.LabelSelectorAsSelector(sts.Spec.Selector)
+	if err != nil {
+		return nil, err
+	}
+	pods, err := k8s.CoreV1().Pods(sts.Namespace).List(ctx, metav1.ListOptions{LabelSelector: selector.String()})
+	if err != nil {
+		return nil, err
+	}
+	var owned []corev1.Pod
+	for _, pod := range pods.Items {
+		if !k8sutils.IsStatefulSetPod(&pod, sts) {
+			continue
+		}
+		owned = append(owned, pod)
+	}
+	return owned, nil
+}
+
+// SentinelVoters describes how to reach the Sentinels monitoring one master group.
+type SentinelVoters struct {
+	Pods         []corev1.Pod
+	ExpectedSize int
+	Group        string
+	Password     string
+	TLS          *tls.Config
+	usePodDNS    bool
+}
+
+func StandaloneSentinelVoters(ctx context.Context, k8s kubernetes.Interface, rs *rsvb2.RedisSentinel) (*SentinelVoters, error) {
+	password, err := GetPassword(ctx, k8s, rs.Namespace, rs.Spec.KubernetesConfig.ExistingPasswordSecret)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := k8sutils.LoadRedisTLSConfig(ctx, k8s, rs.Namespace, rs.Spec.TLS)
+	if err != nil {
+		return nil, err
+	}
+	pods, err := PodsOfStatefulSet(ctx, k8s, rs.Namespace, rs.GetStatefulSetName())
+	if err != nil {
+		return nil, err
+	}
+	return &SentinelVoters{
+		Pods:         pods,
+		ExpectedSize: int(ptr.Deref(rs.Spec.Size, 1)),
+		Group:        rs.Spec.RedisSentinelConfig.MasterGroupName,
+		Password:     password,
+		TLS:          cfg,
+		usePodDNS:    cfg != nil,
+	}, nil
+}
+
+type SentinelObservation struct {
+	FailoverInProgress bool
+	Incomplete         bool
+	Monitored          int
+	Uninitialized      int
+	UnreachablePods    []string
+	Reports            []map[string]string
+	ElectedHost        string
+	agreedHost         string
+}
+
+// InitializingHost returns the unanimous monitored address when uninitialized voters
+// can join the group but the existing voters cannot yet elect a master.
+func (obs *SentinelObservation) InitializingHost() string {
+	if obs == nil || obs.ElectedHost != "" || obs.Incomplete || obs.FailoverInProgress || obs.Uninitialized == 0 {
+		return ""
+	}
+	return obs.agreedHost
+}
+
+// Pending reports whether Sentinel is failing over or its monitoring view cannot settle an election.
+func (obs *SentinelObservation) Pending() bool {
+	return obs != nil && (obs.FailoverInProgress || (obs.Monitored > 0 && obs.ElectedHost == "" && obs.InitializingHost() == ""))
+}
+
+// ObserveSentinels reads each probeable voter once. Only votes from the newest
+// observed configuration epoch can establish a majority.
+func ObserveSentinels(ctx context.Context, client redis.Client, voters *SentinelVoters, candidates []corev1.Pod) (SentinelObservation, error) {
+	var obs SentinelObservation
+	obs.Incomplete = len(voters.Pods) < voters.ExpectedSize
+	probeable := 0
+	var maxEpoch uint64
+	votes := make(map[string]int)
+	aliases := podAddressAliases(candidates)
+	for _, pod := range voters.Pods {
+		if !k8sutils.IsRedisPodProbeable(&pod) {
+			obs.Incomplete = true
+			continue
+		}
+		probeable++
+		fields, err := voters.query(ctx, client, pod)
+		if err != nil {
+			if ctx.Err() != nil {
+				return obs, ctx.Err()
+			}
+			log.FromContext(ctx).V(1).Info("could not read sentinel master", "pod", pod.Name, "error", err)
+			obs.Incomplete = true
+			obs.UnreachablePods = append(obs.UnreachablePods, pod.Name)
+			continue
+		}
+		maxEpoch = obs.countVote(fields, maxEpoch, votes, aliases)
+	}
+	quorum := max(1, voters.ExpectedSize, probeable)/2 + 1
+	obs.finishElection(votes, quorum)
+	return obs, ctx.Err()
+}
+
+func (obs *SentinelObservation) finishElection(votes map[string]int, quorum int) {
+	for host, count := range votes {
+		if count == obs.Monitored {
+			obs.agreedHost = host
+		}
+		if count >= quorum {
+			obs.ElectedHost = host
+		}
+	}
+}
+
+func (v *SentinelVoters) query(ctx context.Context, client redis.Client, pod corev1.Pod) (map[string]string, error) {
+	host := pod.Status.PodIP
+	if v.usePodDNS {
+		host = podHostname(pod.Namespace, pod.Name)
+	}
+	conn := &redis.ConnectionInfo{Host: host, Port: "26379", Password: v.Password, TLSConfig: v.TLS}
+	return client.Connect(conn).SentinelMaster(ctx, v.Group)
+}
+
+func (obs *SentinelObservation) countVote(fields map[string]string, maxEpoch uint64, votes map[string]int, aliases map[string]string) uint64 {
+	if fields == nil || isPlaceholderAddress(fields["ip"]) {
+		obs.Uninitialized++
+		return maxEpoch
+	}
+	obs.Monitored++
+	obs.Reports = append(obs.Reports, fields)
+	if redis.SentinelFailoverInProgress(fields) {
+		obs.FailoverInProgress = true
+	}
+	epoch, err := strconv.ParseUint(fields["config-epoch"], 10, 64)
+	if err != nil {
+		obs.Incomplete = true
+		return maxEpoch
+	}
+	if epoch < maxEpoch {
+		return maxEpoch
+	}
+	if epoch > maxEpoch {
+		clear(votes)
+	}
+	if host := addressHost(fields["ip"]); host != "" {
+		if canonical, ok := aliases[host]; ok {
+			host = canonical
+		}
+		votes[host]++
+	}
+	return epoch
+}
+
+func podAddressAliases(pods []corev1.Pod) map[string]string {
+	aliases := make(map[string]string, len(pods))
+	for _, pod := range pods {
+		if ip := addressHost(pod.Status.PodIP); ip != "" {
+			aliases[podHostname(pod.Namespace, pod.Name)] = ip
+		}
+	}
+	return aliases
+}
+
+func isPlaceholderAddress(raw string) bool {
+	addr, err := netip.ParseAddr(addressHost(raw))
+	return err == nil && addr.IsUnspecified()
+}
+
+func addressHost(raw string) string {
+	if addr, err := netip.ParseAddrPort(raw); err == nil {
+		return addr.Addr().String()
+	}
+	if addr, err := netip.ParseAddr(strings.Trim(raw, "[]")); err == nil {
+		return addr.String()
+	}
+	if strings.Contains(raw, ":") {
+		if host, _, err := net.SplitHostPort(raw); err == nil {
+			return host
+		}
+	}
+	return raw
+}
+
+// SentinelHostMatchesPod compares a reported master address with the pod IP and DNS name.
+func SentinelHostMatchesPod(host, namespace string, pod *corev1.Pod) bool {
+	host = addressHost(host)
+	return host != "" && (host == addressHost(pod.Status.PodIP) || host == podHostname(namespace, pod.Name))
+}
+
+// GetSentinelElectedMaster verifies the monitored pod or permits Redis role discovery
+// when the group is uninitialized or its elected address is demonstrably stale.
 func (c *checker) GetSentinelElectedMaster(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication) (corev1.Pod, error) {
 	if rs.Spec.RedisSentinelConfig == nil {
 		return corev1.Pod{}, nil
 	}
-	replicationPods, err := c.podsOfStatefulSet(ctx, rr.Namespace, rr.GetStatefulSetName())
+	voters, err := StandaloneSentinelVoters(ctx, c.k8s, rs)
 	if err != nil {
-		return corev1.Pod{}, fmt.Errorf("get replication pods: %w", err)
+		return corev1.Pod{}, fmt.Errorf("%w: %w", ErrSentinelLookup, err)
 	}
-	podByAddress := make(map[string]corev1.Pod, 2*len(replicationPods))
-	for _, pod := range replicationPods {
-		podByAddress[fmt.Sprintf("%s.%s.%s.svc.%s", pod.Name, common.GetHeadlessServiceNameFromPodName(pod.Name), rr.Namespace, envs.GetServiceDNSDomain())] = pod
-		if pod.Status.PodIP != "" {
-			podByAddress[pod.Status.PodIP] = pod
-		}
-	}
-
-	sentinelPods, err := c.podsOfStatefulSet(ctx, rs.Namespace, rs.GetStatefulSetName())
+	pods, err := PodsOfStatefulSet(ctx, c.k8s, rr.Namespace, rr.GetStatefulSetName())
 	if err != nil {
-		return corev1.Pod{}, fmt.Errorf("get sentinel pods: %w", err)
+		return corev1.Pod{}, fmt.Errorf("%w: %w", ErrElectedMasterUnverified, err)
 	}
-	sentinelPassword, err := c.GetPassword(ctx, rs.Namespace, rs.Spec.KubernetesConfig.ExistingPasswordSecret)
+	obs, err := ObserveSentinels(ctx, c.redis, voters, pods)
 	if err != nil {
-		return corev1.Pod{}, fmt.Errorf("get sentinel password: %w", err)
+		return corev1.Pod{}, fmt.Errorf("%w: %w", ErrSentinelLookup, err)
 	}
+	return c.masterFromObservation(ctx, rr, pods, &obs)
+}
 
-	votes := make(map[string]int, len(replicationPods))
-	for _, sentinelPod := range sentinelPods {
-		if !k8sutils.IsRedisPodProbeable(&sentinelPod) {
-			continue
-		}
-		connInfo := createConnectionInfo(ctx, sentinelPod, sentinelPassword, rs.Spec.TLS, c.k8s, rs.Namespace, "26379")
-		info, err := c.redis.Connect(connInfo).GetInfoSentinel(ctx)
-		if err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return corev1.Pod{}, ctxErr
-			}
-			log.FromContext(ctx).V(1).Info("Failed to read sentinel info, skipping sentinel pod", "pod", sentinelPod.Name, "error", err)
-			continue
-		}
-		if info == nil {
-			continue
-		}
-		for _, master := range info.Masters {
-			if master.Name != rs.Spec.RedisSentinelConfig.MasterGroupName {
-				continue
-			}
-			if pod, ok := podByAddress[addressHost(master.Address)]; ok {
-				votes[pod.Name]++
-			}
-		}
+func (c *checker) masterFromObservation(ctx context.Context, rr *rrvb2.RedisReplication, pods []corev1.Pod, obs *SentinelObservation) (corev1.Pod, error) {
+	if obs.Pending() || (obs.Incomplete && (obs.Monitored > 0 || obs.Uninitialized == 0)) {
+		return corev1.Pod{}, ErrSentinelUnconverged
 	}
+	host := obs.ElectedHost
+	if host == "" {
+		host = obs.InitializingHost()
+	}
+	if host == "" {
+		return corev1.Pod{}, nil
+	}
+	pod, err := c.verifyElectedMaster(ctx, rr, pods, host)
+	if err != nil {
+		return corev1.Pod{}, fmt.Errorf("%w (%s): %w", ErrElectedMasterUnverified, host, err)
+	}
+	if obs.ElectedHost == "" && pod.Name == "" {
+		return corev1.Pod{}, ErrElectedMasterUnverified
+	}
+	return pod, nil
+}
 
-	size := int32(1)
-	if rs.Spec.Size != nil {
-		size = *rs.Spec.Size
+func (c *checker) verifyElectedMaster(ctx context.Context, rr *rrvb2.RedisReplication, pods []corev1.Pod, host string) (corev1.Pod, error) {
+	password, err := c.GetPassword(ctx, rr.Namespace, rr.Spec.KubernetesConfig.ExistingPasswordSecret)
+	if err != nil {
+		return corev1.Pod{}, err
 	}
-	quorum := int(size/2) + 1
-	for _, pod := range replicationPods {
-		if votes[pod.Name] < quorum {
+	for _, pod := range pods {
+		if !SentinelHostMatchesPod(host, rr.Namespace, &pod) {
 			continue
 		}
-		password, err := c.GetPassword(ctx, rr.Namespace, rr.Spec.KubernetesConfig.ExistingPasswordSecret)
+		master, err := c.probeMasterRole(ctx, rr, pod, password)
 		if err != nil {
-			return corev1.Pod{}, fmt.Errorf("get redis password: %w", err)
+			return corev1.Pod{}, err
 		}
-		isMaster, err := c.redis.Connect(createConnectionInfo(ctx, pod, password, rr.Spec.TLS, c.k8s, rr.Namespace, "6379")).IsMaster(ctx)
-		if err != nil {
-			return corev1.Pod{}, fmt.Errorf("check role of %s: %w", pod.Name, err)
-		}
-		if !isMaster {
+		if !master {
 			log.FromContext(ctx).Info("Sentinel quorum names a pod that does not report role:master, not trusting it", "pod", pod.Name)
 			return corev1.Pod{}, nil
 		}
 		return pod, nil
 	}
+	if err := c.verifyRetiredAddress(ctx, rr, pods, password); err != nil {
+		return corev1.Pod{}, fmt.Errorf("no replication pod matches %s: %w", host, err)
+	}
+	log.FromContext(ctx).Info("Sentinel monitors a retired address", "host", host)
 	return corev1.Pod{}, nil
 }
 
-func (c *checker) podsOfStatefulSet(ctx context.Context, namespace, name string) ([]corev1.Pod, error) {
-	sts, err := c.k8s.AppsV1().StatefulSets(namespace).Get(ctx, name, metav1.GetOptions{})
-	if err != nil {
-		return nil, err
+func (c *checker) verifyRetiredAddress(ctx context.Context, rr *rrvb2.RedisReplication, pods []corev1.Pod, password string) error {
+	if len(pods) != int(ptr.Deref(rr.Spec.Size, 1)) {
+		return errors.New("replication pod list is incomplete")
 	}
-	selector, err := metav1.LabelSelectorAsSelector(sts.Spec.Selector)
-	if err != nil {
-		return nil, err
-	}
-	pods, err := c.k8s.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: selector.String()})
-	if err != nil {
-		return nil, err
-	}
-	return pods.Items, nil
-}
-
-// addressHost strips the port from a Sentinel master address. INFO sentinel
-// prints IPv6 addresses without brackets, so the last colon is the separator.
-func addressHost(address string) string {
-	if host, _, err := net.SplitHostPort(address); err == nil {
-		return host
-	}
-	if i := strings.LastIndex(address, ":"); i >= 0 {
-		return strings.Trim(address[:i], "[]")
-	}
-	return address
-}
-
-// SentinelFailoverInProgress reports whether a Sentinel of rs is running a
-// failover of its master group. Only the leader of a failover reports it, so
-// one Sentinel is enough; unreachable Sentinels are skipped.
-func (c *checker) SentinelFailoverInProgress(ctx context.Context, rs *rsvb2.RedisSentinel) (bool, error) {
-	if rs.Spec.RedisSentinelConfig == nil {
-		return false, nil
-	}
-	sentinelPods, err := c.podsOfStatefulSet(ctx, rs.Namespace, rs.GetStatefulSetName())
-	if err != nil {
-		return false, fmt.Errorf("get sentinel pods: %w", err)
-	}
-	sentinelPassword, err := c.GetPassword(ctx, rs.Namespace, rs.Spec.KubernetesConfig.ExistingPasswordSecret)
-	if err != nil {
-		return false, fmt.Errorf("get sentinel password: %w", err)
-	}
-	for _, sentinelPod := range sentinelPods {
-		if !k8sutils.IsRedisPodProbeable(&sentinelPod) {
-			continue
-		}
-		connInfo := createConnectionInfo(ctx, sentinelPod, sentinelPassword, rs.Spec.TLS, c.k8s, rs.Namespace, "26379")
-		fields, err := c.redis.Connect(connInfo).SentinelMaster(ctx, rs.Spec.RedisSentinelConfig.MasterGroupName)
-		if err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return false, ctxErr
-			}
-			log.FromContext(ctx).V(1).Info("Failed to read sentinel master, skipping sentinel pod", "pod", sentinelPod.Name, "error", err)
-			continue
-		}
-		if redis.SentinelFailoverInProgress(fields) {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
-// isSentinelReachable reports whether the operator can configure a Sentinel
-// pod. Readiness is not required: a Sentinel whose readinessProbe needs a
-// configured master only becomes Ready once the operator configured it.
-func isSentinelReachable(pod *corev1.Pod) bool {
-	return pod != nil && pod.Status.Phase == corev1.PodRunning && pod.Status.PodIP != "" && pod.DeletionTimestamp == nil
-}
-
-func (c *checker) SentinelsMonitoring(ctx context.Context, rs *rsvb2.RedisSentinel, master string) (int, int, error) {
-	expected := int(rs.Spec.GetSentinelCounts("sentinel"))
-	if rs.Spec.RedisSentinelConfig == nil {
-		return 0, expected, nil
-	}
-	sentinelPods, err := c.podsOfStatefulSet(ctx, rs.Namespace, rs.GetStatefulSetName())
-	if err != nil {
-		return 0, expected, fmt.Errorf("get sentinel pods: %w", err)
-	}
-	sentinelPassword, err := c.GetPassword(ctx, rs.Namespace, rs.Spec.KubernetesConfig.ExistingPasswordSecret)
-	if err != nil {
-		return 0, expected, fmt.Errorf("get sentinel password: %w", err)
-	}
-	configured := 0
-	for _, sentinelPod := range sentinelPods {
-		if !isSentinelReachable(&sentinelPod) {
-			continue
-		}
-		connInfo := createConnectionInfo(ctx, sentinelPod, sentinelPassword, rs.Spec.TLS, c.k8s, rs.Namespace, "26379")
-		fields, err := c.redis.Connect(connInfo).SentinelMaster(ctx, rs.Spec.RedisSentinelConfig.MasterGroupName)
-		if err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return configured, expected, ctxErr
-			}
-			continue
-		}
-		if fields["ip"] == master {
-			configured++
-		}
-	}
-	return configured, expected, nil
-}
-
-func (c *checker) GetMisattachedReplicas(ctx context.Context, rr *rrvb2.RedisReplication, master string, replicas []string) ([]string, error) {
-	pods, err := c.podsOfStatefulSet(ctx, rr.Namespace, rr.GetStatefulSetName())
-	if err != nil {
-		return nil, fmt.Errorf("get replication pods: %w", err)
-	}
-	byName := make(map[string]corev1.Pod, len(pods))
-	byAddress := make(map[string]string, 2*len(pods))
+	var found bool
 	for _, pod := range pods {
-		byName[pod.Name] = pod
-		byAddress[fmt.Sprintf("%s.%s.%s.svc.%s", pod.Name, common.GetHeadlessServiceNameFromPodName(pod.Name), rr.Namespace, envs.GetServiceDNSDomain())] = pod.Name
-		if pod.Status.PodIP != "" {
-			byAddress[pod.Status.PodIP] = pod.Name
-		}
-	}
-	password, err := c.GetPassword(ctx, rr.Namespace, rr.Spec.KubernetesConfig.ExistingPasswordSecret)
-	if err != nil {
-		return nil, fmt.Errorf("get redis password: %w", err)
-	}
-	var misattached []string
-	for _, name := range replicas {
-		pod, ok := byName[name]
-		if !ok || !k8sutils.IsRedisPodProbeable(&pod) {
-			continue
-		}
-		host, err := c.redis.Connect(createConnectionInfo(ctx, pod, password, rr.Spec.TLS, c.k8s, rr.Namespace, "6379")).GetMasterHost(ctx)
+		master, err := c.probeMasterRole(ctx, rr, pod, password)
 		if err != nil {
-			return nil, fmt.Errorf("get master of %s: %w", name, err)
+			return err
 		}
-		if host != "" && byAddress[strings.TrimSuffix(host, ".")] != master {
-			misattached = append(misattached, name)
+		if master && found {
+			return errors.New("multiple Redis pods report role:master")
 		}
+		found = found || master
 	}
-	return misattached, nil
+	return nil
+}
+
+func (c *checker) probeMasterRole(ctx context.Context, rr *rrvb2.RedisReplication, pod corev1.Pod, password string) (bool, error) {
+	if !k8sutils.IsRedisPodProbeable(&pod) {
+		return false, fmt.Errorf("pod %s is not ready", pod.Name)
+	}
+	conn, err := createConnectionInfo(ctx, pod, password, rr.Spec.TLS, c.k8s, rr.Namespace, "6379")
+	if err != nil {
+		return false, err
+	}
+	return c.redis.Connect(conn).IsMaster(ctx)
 }

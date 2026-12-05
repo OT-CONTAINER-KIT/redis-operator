@@ -119,3 +119,33 @@ The yaml manifest can easily get applied by using `kubectl`.
 ```shell
 $ kubectl apply -f cluster.yaml
 ```
+
+## Cluster version
+
+Set `spec.clusterVersion` to the major version of your Redis image. It defaults
+to `v7`. For ClusterIP deployments, the operator forms the cluster using pod IPs
+with Redis 6 and pod hostnames with Redis 7 and later.
+
+To enable hostname announcements with `quay.io/opstree/redis:v8.2.1`, set the
+following value on the **redis-operator** Helm release. This operator-wide
+feature gate is disabled by default. With the gate disabled, this image's
+entrypoint advertises only an IP address for `v8`, even when
+`spec.clusterVersion` is set correctly.
+
+```yaml
+featureGates:
+  GenerateConfigInInitContainer: true
+```
+
+Then configure the **RedisCluster** resource with the matching version and image.
+
+```yaml
+spec:
+  clusterVersion: v8
+  kubernetesConfig:
+    image: quay.io/opstree/redis:v8.2.1
+```
+
+The init container configures Redis to announce the pod hostname. For a
+TLS-enabled ClusterIP deployment, it also sets
+`cluster-preferred-endpoint-type hostname`.

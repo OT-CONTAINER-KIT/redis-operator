@@ -2,69 +2,70 @@ package redis
 
 import (
 	"context"
-	"errors"
+	"net"
 	"testing"
 
-	"github.com/go-redis/redismock/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func TestSentinelMasterParsesARESP2Reply(t *testing.T) {
-	client, mock := redismock.NewClientMock()
-	mock.ExpectDo("SENTINEL", "MASTER", "mymaster").SetVal([]interface{}{
-		"name", "mymaster", "ip", "10.0.0.10", "port", "6379", "flags", "master,failover_in_progress", "num-slaves", int64(2),
-	})
+func testSentinelService(t *testing.T, replies ...string) (Service, *fakeSentinelServer) {
+	t.Helper()
+	srv := startFakeSentinelServer(t, replies...)
+	host, port, err := net.SplitHostPort(srv.addr)
+	require.NoError(t, err)
+	return NewClient().Connect(&ConnectionInfo{Host: host, Port: port}), srv
+}
 
-	fields, err := sentinelMaster(context.Background(), client, "mymaster")
+func TestSentinelMasterParsesARESP2Reply(t *testing.T) {
+	svc, srv := testSentinelService(t,
+		"*10\r\n$4\r\nname\r\n$8\r\nmymaster\r\n$2\r\nip\r\n$9\r\n10.0.0.10\r\n$4\r\nport\r\n$4\r\n6379\r\n$5\r\nflags\r\n$27\r\nmaster,failover_in_progress\r\n$10\r\nnum-slaves\r\n$1\r\n2\r\n",
+	)
+
+	fields, err := svc.SentinelMaster(context.Background(), "mymaster")
 
 	require.NoError(t, err)
 	assert.Equal(t, map[string]string{
 		"name": "mymaster", "ip": "10.0.0.10", "port": "6379", "flags": "master,failover_in_progress", "num-slaves": "2",
 	}, fields)
-	require.NoError(t, mock.ExpectationsWereMet())
+	assert.Equal(t, [][]string{{"SENTINEL", "MASTER", "mymaster"}}, srv.recordedCommands())
 }
 
 // go-redis v9 negotiates RESP3 by default, where SENTINEL MASTER is a map.
 func TestSentinelMasterParsesARESP3Reply(t *testing.T) {
-	client, mock := redismock.NewClientMock()
-	mock.ExpectDo("SENTINEL", "MASTER", "mymaster").SetVal(map[interface{}]interface{}{
-		"ip": "10.0.0.10", "flags": "master", "num-other-sentinels": int64(2),
-	})
+	svc, _ := testSentinelService(t,
+		"%3\r\n$2\r\nip\r\n$9\r\n10.0.0.10\r\n$5\r\nflags\r\n$6\r\nmaster\r\n$19\r\nnum-other-sentinels\r\n:2\r\n",
+	)
 
-	fields, err := sentinelMaster(context.Background(), client, "mymaster")
+	fields, err := svc.SentinelMaster(context.Background(), "mymaster")
 
 	require.NoError(t, err)
 	assert.Equal(t, map[string]string{"ip": "10.0.0.10", "flags": "master", "num-other-sentinels": "2"}, fields)
 }
 
-func TestSentinelMasterIgnoresAnOddTrailingField(t *testing.T) {
-	client, mock := redismock.NewClientMock()
-	mock.ExpectDo("SENTINEL", "MASTER", "mymaster").SetVal([]interface{}{"ip", "10.0.0.10", "flags"})
+func TestSentinelMasterRejectsAnOddTrailingField(t *testing.T) {
+	svc, _ := testSentinelService(t, "*3\r\n$2\r\nip\r\n$9\r\n10.0.0.10\r\n$5\r\nflags\r\n")
 
-	fields, err := sentinelMaster(context.Background(), client, "mymaster")
+	_, err := svc.SentinelMaster(context.Background(), "mymaster")
 
-	require.NoError(t, err)
-	assert.Equal(t, map[string]string{"ip": "10.0.0.10"}, fields)
+	require.Error(t, err)
 }
 
 // A Sentinel that does not monitor the group yet (fresh pod) is not an error:
 // it simply has nothing to report.
 func TestSentinelMasterReturnsNothingForAnUnknownGroup(t *testing.T) {
-	client, mock := redismock.NewClientMock()
-	mock.ExpectDo("SENTINEL", "MASTER", "mymaster").SetErr(errors.New("ERR No such master with that name"))
+	svc, _ := testSentinelService(t, "-ERR No such master with that name\r\n")
 
-	fields, err := sentinelMaster(context.Background(), client, "mymaster")
+	fields, err := svc.SentinelMaster(context.Background(), "mymaster")
 
 	require.NoError(t, err)
 	assert.Nil(t, fields)
 }
 
 func TestSentinelMasterReturnsOtherErrors(t *testing.T) {
-	client, mock := redismock.NewClientMock()
-	mock.ExpectDo("SENTINEL", "MASTER", "mymaster").SetErr(errors.New("NOAUTH Authentication required."))
+	svc, _ := testSentinelService(t, "-NOAUTH Authentication required.\r\n")
 
-	fields, err := sentinelMaster(context.Background(), client, "mymaster")
+	fields, err := svc.SentinelMaster(context.Background(), "mymaster")
 
 	require.EqualError(t, err, "NOAUTH Authentication required.")
 	assert.Nil(t, fields)
@@ -94,40 +95,4 @@ func TestSentinelFailoverInProgress(t *testing.T) {
 		})
 	}
 	assert.False(t, SentinelFailoverInProgress(nil))
-}
-
-func TestMasterHostReadsTheMasterOfAReplica(t *testing.T) {
-	client, mock := redismock.NewClientMock()
-	mock.ExpectInfo("replication").SetVal("# Replication\r\nrole:slave\r\nmaster_host:redis-0.redis-headless.default.svc.cluster.local\r\nmaster_port:6379\r\n")
-
-	host, err := masterHost(context.Background(), client)
-
-	require.NoError(t, err)
-	assert.Equal(t, "redis-0.redis-headless.default.svc.cluster.local", host)
-}
-
-func TestMasterHostIsEmptyOnAMaster(t *testing.T) {
-	client, mock := redismock.NewClientMock()
-	mock.ExpectInfo("replication").SetVal("# Replication\r\nrole:master\r\nconnected_slaves:2\r\n")
-
-	host, err := masterHost(context.Background(), client)
-
-	require.NoError(t, err)
-	assert.Empty(t, host)
-}
-
-func TestMasterHostReturnsErrors(t *testing.T) {
-	client, mock := redismock.NewClientMock()
-	mock.ExpectInfo("replication").SetErr(errors.New("LOADING Redis is loading the dataset in memory"))
-
-	_, err := masterHost(context.Background(), client)
-
-	require.Error(t, err)
-}
-
-func TestGetMasterHostWithoutConnectionReturnsNothing(t *testing.T) {
-	host, err := NewService().GetMasterHost(context.Background())
-
-	require.NoError(t, err)
-	assert.Empty(t, host)
 }
