@@ -11,7 +11,6 @@ permissions:
   contents: read
 
 env:
-  GOLANG_VERSION: 1.26.0
   APPLICATION_NAME: redis-operator
   DockerImagName: docker.io/opstree/redis-operator
   BuildDocs: true
@@ -28,7 +27,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: ${{ env.GOLANG_VERSION }}
+          go-version-file: go.mod
           cache: false
 
       - name: Get golangci-lint version from Makefile
@@ -55,7 +54,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: ${{ env.GOLANG_VERSION }}
+          go-version-file: go.mod
       - name: Install integration test dependencies
         run: make integration-test-setup
       - name: Run Go Tests with coverage
@@ -171,7 +170,7 @@ jobs:
       - name: Setup Go Environment
         uses: actions/setup-go@v5
         with:
-          go-version: ${{ env.GOLANG_VERSION }}
+          go-version-file: go.mod
       - name: Set GOARCH
         run: echo "GOARCH=${{ matrix.arch }}" >> $GITHUB_ENV
       - name: Build Go Binary
