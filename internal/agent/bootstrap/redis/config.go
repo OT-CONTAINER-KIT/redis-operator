@@ -198,6 +198,9 @@ func applyClusterModeConfig(cfg *agentutil.Config, opts bootstrapOptions) {
 
 	if clusterAnnounceIP := resolveClusterAnnounceIP(opts.nodeport); clusterAnnounceIP != "" {
 		cfg.Append("cluster-announce-ip", clusterAnnounceIP)
+		if opts.nodeport != "true" {
+			cfg.Append("replica-announce-ip", clusterAnnounceIP)
+		}
 	}
 	if util.IsRedisVersionAtLeastV7(opts.redisMajorVersion) {
 		fqdnName, err := fqdn.FqdnHostname()
