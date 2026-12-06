@@ -1146,30 +1146,30 @@ func checkRedisOffset(ctx context.Context, redisClient *redis.Client, podName st
 	return 0, errors.New("master_repl_offset not found")
 }
 
-// checkAttachedSlave would return redis pod name which has slave
 func checkAttachedSlave(ctx context.Context, redisClient *redis.Client, podName string) int {
 	info, err := redisClient.Info(ctx, "Replication").Result()
 	if err != nil {
 		log.FromContext(ctx).Error(err, "Failed to get the connected slaves count of the", "redis pod", podName)
-		return -1 // return -1 if failed to get the connected slaves count
+		return -1
 	}
 
 	lines := strings.Split(info, "\r\n")
 	for _, line := range lines {
-		if strings.HasPrefix(line, "connected_slaves:") {
-			var connected_slaves int
-			connected_slaves, err = strconv.Atoi(strings.TrimPrefix(line, "connected_slaves:"))
-			if err != nil {
-				log.FromContext(ctx).Error(err, "Failed to convert the connected slaves count of the", "redis pod", podName)
-				return -1
-			}
-			log.FromContext(ctx).V(1).Info("Connected Slaves of the Redis Pod", "pod", podName, "connected_slaves", connected_slaves)
-			return connected_slaves
+		value, found := strings.CutPrefix(line, "connected_slaves:")
+		if !found {
+			continue
 		}
+		connected, err := strconv.Atoi(value)
+		if err != nil || connected < 0 {
+			log.FromContext(ctx).Error(err, "Invalid connected_slaves count", "pod", podName, "value", value)
+			return -1
+		}
+		log.FromContext(ctx).V(1).Info("Connected Slaves of the Redis Pod", "pod", podName, "connected_slaves", connected)
+		return connected
 	}
 
 	log.FromContext(ctx).Error(nil, "Failed to find connected_slaves from Info # Replication in", "redis pod", podName)
-	return 0
+	return -1
 }
 
 func CreateMasterSlaveReplication(ctx context.Context, client kubernetes.Interface, cr *rrvb2.RedisReplication, masterPods []string, realMasterPod string) error {
@@ -1210,12 +1210,16 @@ func CreateMasterSlaveReplication(ctx context.Context, client kubernetes.Interfa
 	return nil
 }
 
+// GetRedisReplicationAttachedSlaves returns the pod's connected replica count, or -1 on error.
+func GetRedisReplicationAttachedSlaves(ctx context.Context, client kubernetes.Interface, cr *rrvb2.RedisReplication, podName string) int {
+	redisClient := configureRedisReplicationClient(ctx, client, cr, podName)
+	defer redisClient.Close()
+	return checkAttachedSlave(ctx, redisClient, podName)
+}
+
 func GetRedisReplicationRealMaster(ctx context.Context, client kubernetes.Interface, cr *rrvb2.RedisReplication, masterPods []string) string {
 	for _, podName := range masterPods {
-		redisClient := configureRedisReplicationClient(ctx, client, cr, podName)
-		defer redisClient.Close()
-
-		if checkAttachedSlave(ctx, redisClient, podName) > 0 {
+		if GetRedisReplicationAttachedSlaves(ctx, client, cr, podName) > 0 {
 			return podName
 		}
 	}
