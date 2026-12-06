@@ -331,7 +331,7 @@ func resolveHostnamesOrDefault(v string) string {
 	return v
 }
 
-func (r *Reconciler) observeSentinels(ctx context.Context, inst *rrvb2.RedisReplication) (*redishealer.SentinelObservation, error) {
+func (r *Reconciler) observeSentinels(ctx context.Context, inst *rrvb2.RedisReplication, readReplicas bool) (*redishealer.SentinelObservation, error) {
 	voters, err := r.linkedSentinelVoters(ctx, inst)
 	if err != nil || voters == nil {
 		return nil, err
@@ -340,7 +340,7 @@ func (r *Reconciler) observeSentinels(ctx context.Context, inst *rrvb2.RedisRepl
 	if err != nil {
 		return nil, err
 	}
-	obs, err := redishealer.ObserveSentinels(ctx, r.sentinelRedisClient(), voters, pods)
+	obs, err := redishealer.ObserveSentinels(ctx, r.sentinelRedisClient(), voters, pods, readReplicas)
 	return &obs, err
 }
 

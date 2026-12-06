@@ -44,7 +44,7 @@ func TestObserveSentinelsWithPlaceholderMonitors(t *testing.T) {
 				"10.0.1.11": sentinelMonitoringAddress(tc.otherAddress),
 				"10.0.1.12": sentinelMonitoringAddress(tc.otherAddress),
 			}}
-			obs, err := ObserveSentinels(ctx, client, voters, nil)
+			obs, err := ObserveSentinels(ctx, client, voters, nil, false)
 			require.NoError(t, err)
 			assert.Equal(t, tc.monitored, obs.Monitored)
 			assert.Equal(t, voters.ExpectedSize-tc.monitored, obs.Uninitialized)
@@ -164,7 +164,7 @@ func TestSentinelFailoverInProgress(t *testing.T) {
 
 			voters, err := StandaloneSentinelVoters(context.Background(), c.k8s, rs)
 			require.NoError(t, err)
-			obs, err := ObserveSentinels(context.Background(), c.redis, voters, nil)
+			obs, err := ObserveSentinels(context.Background(), c.redis, voters, nil, false)
 
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, obs.FailoverInProgress)
@@ -357,7 +357,7 @@ func TestObserveStandaloneSentinelFailoverBeforeReadiness(t *testing.T) {
 	client := &fakeRedisClient{sentinelMasterByHost: map[string]map[string]string{"10.0.1.10": report}}
 	for _, serverName := range []string{"", "configured.example"} {
 		voters.TLS.ServerName = serverName
-		obs, err := ObserveSentinels(ctx, client, voters, nil)
+		obs, err := ObserveSentinels(ctx, client, voters, nil, false)
 		require.NoError(t, err)
 		assert.True(t, obs.FailoverInProgress)
 		assert.True(t, obs.Incomplete)

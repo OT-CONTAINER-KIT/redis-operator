@@ -101,6 +101,8 @@ type SentinelObservation struct {
 	Reports            []map[string]string
 	ElectedHost        string
 	agreedHost         string
+	// TrackedReplicas records membership for each owned Redis pod in a completed replica lookup.
+	TrackedReplicas map[string]bool
 }
 
 // InitializingHost returns the unanimous monitored address when uninitialized voters
@@ -117,11 +119,29 @@ func (obs *SentinelObservation) Pending() bool {
 	return obs != nil && (obs.FailoverInProgress || (obs.Monitored > 0 && obs.ElectedHost == "" && obs.InitializingHost() == ""))
 }
 
+// ElectionDisputed reports whether any monitoring voter still has a different host or epoch.
+func (obs *SentinelObservation) ElectionDisputed() bool {
+	return obs.ElectedHost != "" && obs.agreedHost == ""
+}
+
 // ObserveSentinels reads each probeable voter once. Only votes from the newest
 // observed configuration epoch can establish a majority.
-func ObserveSentinels(ctx context.Context, client redis.Client, voters *SentinelVoters, candidates []corev1.Pod) (SentinelObservation, error) {
+func ObserveSentinels(ctx context.Context, client redis.Client, voters *SentinelVoters, candidates []corev1.Pod, readReplicas bool) (SentinelObservation, error) {
+	obs, monitors, err := voters.observeElection(ctx, client, candidates)
+	if err != nil || !readReplicas || obs.ElectedHost == "" || obs.Pending() || obs.Incomplete {
+		return obs, err
+	}
+	if obs.ElectionDisputed() {
+		return obs, ErrSentinelUnconverged
+	}
+	obs.TrackedReplicas, err = trackedReplicaPods(ctx, monitors, voters.Group, candidates)
+	return obs, err
+}
+
+func (voters *SentinelVoters) observeElection(ctx context.Context, client redis.Client, candidates []corev1.Pod) (SentinelObservation, []redis.Service, error) {
 	var obs SentinelObservation
 	obs.Incomplete = len(voters.Pods) < voters.ExpectedSize
+	var monitors []redis.Service
 	probeable := 0
 	var maxEpoch uint64
 	votes := make(map[string]int)
@@ -132,21 +152,50 @@ func ObserveSentinels(ctx context.Context, client redis.Client, voters *Sentinel
 			continue
 		}
 		probeable++
-		fields, err := voters.query(ctx, client, pod)
+		svc := voters.connect(client, pod)
+		fields, err := svc.SentinelMaster(ctx, voters.Group)
 		if err != nil {
 			if ctx.Err() != nil {
-				return obs, ctx.Err()
+				return obs, nil, ctx.Err()
 			}
 			log.FromContext(ctx).V(1).Info("could not read sentinel master", "pod", pod.Name, "error", err)
 			obs.Incomplete = true
 			obs.UnreachablePods = append(obs.UnreachablePods, pod.Name)
 			continue
 		}
+		if redis.SentinelFailoverInProgress(fields) {
+			obs.FailoverInProgress = true
+		}
+		if fields == nil || isPlaceholderAddress(fields["ip"]) {
+			obs.Uninitialized++
+			continue
+		}
+		monitors = append(monitors, svc)
 		maxEpoch = obs.countVote(fields, maxEpoch, votes, aliases)
 	}
 	quorum := max(1, voters.ExpectedSize, probeable)/2 + 1
 	obs.finishElection(votes, quorum)
-	return obs, ctx.Err()
+	return obs, monitors, ctx.Err()
+}
+
+func trackedReplicaPods(ctx context.Context, monitors []redis.Service, group string, candidates []corev1.Pod) (map[string]bool, error) {
+	endpoints := make(map[string]bool)
+	for _, monitor := range monitors {
+		replicas, err := monitor.SentinelReplicas(ctx, group)
+		if err != nil {
+			return nil, fmt.Errorf("read replicas of Sentinel group %s: %w", group, err)
+		}
+		for _, endpoint := range replicas {
+			endpoints[endpoint] = true
+		}
+	}
+	tracked := make(map[string]bool, len(candidates))
+	for _, pod := range candidates {
+		tracked[pod.Name] = slices.ContainsFunc(podAliases(pod.Namespace, &pod), func(alias string) bool {
+			return endpoints[net.JoinHostPort(addressHost(alias), "6379")]
+		})
+	}
+	return tracked, ctx.Err()
 }
 
 func (obs *SentinelObservation) finishElection(votes map[string]int, quorum int) {
@@ -171,7 +220,7 @@ func (v *SentinelVoters) canQuery(pod *corev1.Pod) bool {
 	return k8sutils.IsRedisPodProbeable(pod)
 }
 
-func (v *SentinelVoters) query(ctx context.Context, client redis.Client, pod corev1.Pod) (map[string]string, error) {
+func (v *SentinelVoters) connect(client redis.Client, pod corev1.Pod) redis.Service {
 	conn := &redis.ConnectionInfo{Host: pod.Status.PodIP, Port: "26379", Password: v.Password, TLSConfig: v.TLS}
 	if v.standalone && v.TLS != nil {
 		ns := pod.Namespace
@@ -180,17 +229,10 @@ func (v *SentinelVoters) query(ctx context.Context, client redis.Client, pod cor
 		}
 		configureSentinelPodTLS(conn, &pod, podHostname(ns, pod.Name))
 	}
-	return client.Connect(conn).SentinelMaster(ctx, v.Group)
+	return client.Connect(conn)
 }
 
 func (obs *SentinelObservation) countVote(fields map[string]string, maxEpoch uint64, votes map[string]int, aliases map[string]string) uint64 {
-	if redis.SentinelFailoverInProgress(fields) {
-		obs.FailoverInProgress = true
-	}
-	if fields == nil || isPlaceholderAddress(fields["ip"]) {
-		obs.Uninitialized++
-		return maxEpoch
-	}
 	obs.Monitored++
 	obs.Reports = append(obs.Reports, fields)
 	epoch, err := strconv.ParseUint(fields["config-epoch"], 10, 64)
@@ -308,7 +350,7 @@ func (c *checker) GetSentinelElectedMaster(ctx context.Context, rs *rsvb2.RedisS
 	if err != nil {
 		return corev1.Pod{}, fmt.Errorf("%w: %w", ErrElectedMasterUnverified, err)
 	}
-	obs, err := ObserveSentinels(ctx, c.redis, voters, pods)
+	obs, err := ObserveSentinels(ctx, c.redis, voters, pods, false)
 	if err != nil {
 		return corev1.Pod{}, fmt.Errorf("%w: %w", ErrSentinelLookup, err)
 	}
