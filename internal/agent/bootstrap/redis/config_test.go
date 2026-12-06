@@ -345,6 +345,38 @@ vars currentEpoch 15 lastVoteEpoch 0
 			newAddr:  "fd00:177:177::5d23",
 			expected: "",
 		},
+		{
+			name: "peer hostname containing myself is not rewritten",
+			nodesConf: `c1d5280a4b0e0b0e0b0e0b0e0b0e0b0e0b0e0b0e fd00::2:6379@16379,redis-1.myself.svc.cluster.local master - 0 1789002849590 15 connected 10923-16383
+2c14588c4b0e0b0e0b0e0b0e0b0e0b0e0b0e0b0e fd00::1:6379@16379,redis-0.myself.svc.cluster.local myself,master - 0 0 14 connected 0-5460
+vars currentEpoch 15 lastVoteEpoch 0
+`,
+			newAddr: "fd00::99",
+			expected: `c1d5280a4b0e0b0e0b0e0b0e0b0e0b0e0b0e0b0e fd00::2:6379@16379,redis-1.myself.svc.cluster.local master - 0 1789002849590 15 connected 10923-16383
+2c14588c4b0e0b0e0b0e0b0e0b0e0b0e0b0e0b0e fd00::99:6379@16379,redis-0.myself.svc.cluster.local myself,master - 0 0 14 connected 0-5460
+vars currentEpoch 15 lastVoteEpoch 0
+`,
+		},
+		{
+			name: "IPv4 myself entry without explicit bus port is rewritten",
+			nodesConf: `2c14588c4b0e0b0e0b0e0b0e0b0e0b0e0b0e0b0e 10.244.0.222:6379 myself,master - 0 0 14 connected 0-5460
+vars currentEpoch 14 lastVoteEpoch 0
+`,
+			newAddr: "10.244.0.9",
+			expected: `2c14588c4b0e0b0e0b0e0b0e0b0e0b0e0b0e0b0e 10.244.0.9:6379 myself,master - 0 0 14 connected 0-5460
+vars currentEpoch 14 lastVoteEpoch 0
+`,
+		},
+		{
+			name: "IPv6 myself entry without explicit bus port is rewritten",
+			nodesConf: `2c14588c4b0e0b0e0b0e0b0e0b0e0b0e0b0e0b0e fd00::1:6379 myself,master - 0 0 14 connected 0-5460
+vars currentEpoch 14 lastVoteEpoch 0
+`,
+			newAddr: "fd00::2",
+			expected: `2c14588c4b0e0b0e0b0e0b0e0b0e0b0e0b0e0b0e fd00::2:6379 myself,master - 0 0 14 connected 0-5460
+vars currentEpoch 14 lastVoteEpoch 0
+`,
+		},
 	}
 
 	for _, tt := range tests {

@@ -230,7 +230,7 @@ func updateMyselfIP(nodesConfPath, newIP string) (updated []byte, err error) {
 
 	for scanner.Scan() {
 		line := scanner.Text()
-		if bytes.Contains([]byte(line), []byte("myself")) {
+		if isMyselfLine(line) {
 			if replaced := replaceEndpointAddr(line, newIP); replaced != line {
 				changed = true
 				line = replaced
@@ -248,22 +248,29 @@ func updateMyselfIP(nodesConfPath, newIP string) (updated []byte, err error) {
 	return nil, nil
 }
 
-// replaceEndpointAddr rewrites the address part of the endpoint in the second
-// field of a nodes.conf line, preserving port, bus port and any auxiliary
-// fields (hostname, tls-port, shard-id, ...). The line is returned unchanged
-// when it does not contain a parseable endpoint.
+func isMyselfLine(line string) bool {
+	fields := strings.Fields(line)
+	if len(fields) < 3 {
+		return false
+	}
+	return slices.Contains(strings.Split(fields[2], ","), "myself")
+}
+
 func replaceEndpointAddr(line, newAddr string) string {
 	fields := strings.Fields(line)
 	if len(fields) < 2 {
 		return line
 	}
 	endpoint := fields[1]
-	at := strings.Index(endpoint, "@")
-	if at == -1 {
-		return line
+	addrPortEnd := len(endpoint)
+	if at := strings.IndexByte(endpoint, '@'); at >= 0 && at < addrPortEnd {
+		addrPortEnd = at
 	}
-	portIdx := strings.LastIndex(endpoint[:at], ":")
-	if portIdx == -1 {
+	if comma := strings.IndexByte(endpoint, ','); comma >= 0 && comma < addrPortEnd {
+		addrPortEnd = comma
+	}
+	portIdx := strings.LastIndexByte(endpoint[:addrPortEnd], ':')
+	if portIdx < 0 {
 		return line
 	}
 	newEndpoint := newAddr + endpoint[portIdx:]

@@ -3,6 +3,7 @@ package util
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"time"
 )
@@ -18,16 +19,24 @@ func GetLocalIP() (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	var lastErr error
+	return getLocalIP(ctx, dialer.DialContext)
+}
+
+func getLocalIP(ctx context.Context, dial func(ctx context.Context, network, address string) (net.Conn, error)) (string, error) {
+	var errs []error
 	for _, target := range []string{"8.8.8.8:80", "[2001:4860:4860::8888]:80"} {
-		conn, err := dialer.DialContext(ctx, "udp", target)
+		conn, err := dial(ctx, "udp", target)
 		if err != nil {
-			lastErr = err
+			errs = append(errs, fmt.Errorf("dial %s: %w", target, err))
 			continue
 		}
-		defer conn.Close()
-		localAddr := conn.LocalAddr().(*net.UDPAddr)
+		localAddr, ok := conn.LocalAddr().(*net.UDPAddr)
+		_ = conn.Close()
+		if !ok {
+			errs = append(errs, fmt.Errorf("unexpected local address type %T for %s", conn.LocalAddr(), target))
+			continue
+		}
 		return localAddr.IP.String(), nil
 	}
-	return "", errors.New("failed to determine local IP: " + lastErr.Error())
+	return "", fmt.Errorf("failed to determine local IP: %w", errors.Join(errs...))
 }
