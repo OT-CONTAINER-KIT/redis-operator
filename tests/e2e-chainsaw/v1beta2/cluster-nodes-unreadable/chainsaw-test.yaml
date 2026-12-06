@@ -11,6 +11,8 @@ apiVersion: chainsaw.kyverno.io/v1alpha1
 kind: Test
 metadata:
   name: cluster-nodes-unreadable
+  labels:
+    e2e.redis.opstreelabs.in/scope: cluster
 spec:
   steps:
     - name: Install single-leader cluster
@@ -23,6 +25,7 @@ spec:
     - name: Wait for slots to be assigned
       try:
         - script:
+            shell: bash
             timeout: 5m
             content: |
               #!/bin/bash
@@ -43,6 +46,7 @@ spec:
     - name: Put data
       try:
         - script:
+            shell: bash
             timeout: 60s
             content: |
               #!/bin/bash
@@ -57,6 +61,7 @@ spec:
     - name: Make CLUSTER NODES unreadable and wait for reconciles
       try:
         - script:
+            shell: bash
             timeout: 60s
             content: |
               #!/bin/bash
@@ -66,14 +71,35 @@ spec:
               ${CMD} cluster nodes 2>&1 | grep -q NOPERM && echo "cluster nodes blocked"
               ${CMD} cluster info | grep -q cluster_slots_assigned:16384 && echo "cluster info allowed"
               ${CMD} get unreadable-key-1 | grep -q v1 && echo "get allowed"
+              ${CMD} acl log reset | grep -q OK && echo "acl log cleared"
             check:
               (contains($stdout, 'cluster nodes blocked')): true
               (contains($stdout, 'cluster info allowed')): true
               (contains($stdout, 'get allowed')): true
-        # The RedisCluster controller requeues every 10-60s. Wait for several.
-        - sleep:
-            duration: 150s
+              (contains($stdout, 'acl log cleared')): true
+        # The RedisCluster controller requeues every 10-60s. Wait until it hits the ACL denial.
         - script:
+            shell: bash
+            timeout: 3m
+            content: |
+              #!/bin/bash
+              CMD="kubectl exec --namespace ${NAMESPACE} redis-cluster-v1beta2-leader-0 -c redis-cluster-v1beta2-leader -- redis-cli"
+              LOG=""
+              for i in $(seq 1 30); do
+                LOG=$(${CMD} acl log 2>&1)
+                if echo "$LOG" | grep -qi 'cluster|nodes'; then
+                  sleep 15
+                  echo "operator denied cluster nodes"
+                  exit 0
+                fi
+                sleep 5
+              done
+              echo "operator did not hit ACL denial in time: $LOG"
+              exit 1
+            check:
+              (contains($stdout, 'operator denied cluster nodes')): true
+        - script:
+            shell: bash
             timeout: 30s
             content: |
               #!/bin/bash
@@ -83,22 +109,31 @@ spec:
               (contains($stdout, 'dbsize=1000')): true
       finally:
         - script:
+            shell: bash
             timeout: 30s
             content: |
               kubectl exec --namespace ${NAMESPACE} redis-cluster-v1beta2-leader-0 -c redis-cluster-v1beta2-leader -- \
-                redis-cli acl setuser default +@all
+                redis-cli acl setuser default +@all | grep -q OK
 
     - name: Cluster recovers with data intact
       try:
         - assert:
             file: ready-cluster.yaml
         - script:
+            shell: bash
             timeout: 30s
             content: |
               #!/bin/bash
               CMD="kubectl exec --namespace ${NAMESPACE} redis-cluster-v1beta2-leader-0 -c redis-cluster-v1beta2-leader -- redis-cli"
+              NODES=$(${CMD} cluster nodes 2>&1)
+              if echo "$NODES" | grep -q NOPERM; then
+                echo "cluster nodes still denied: $NODES"
+                exit 1
+              fi
+              echo "$NODES" | grep -q "myself,master" && echo "$NODES" | grep -q "0-16383" && echo "cluster_nodes_ok=true"
               echo "dbsize=$(${CMD} dbsize | tr -d '\r')"
               echo "value=$(${CMD} get unreadable-key-500 | tr -d '\r')"
             check:
+              (contains($stdout, 'cluster_nodes_ok=true')): true
               (contains($stdout, 'dbsize=1000')): true
               (contains($stdout, 'value=v500')): true
