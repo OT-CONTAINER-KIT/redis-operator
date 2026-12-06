@@ -617,14 +617,12 @@ const replicationBacklogInfo = "master_failover_state:no-failover\r\n" +
 func Test_checkAttachedSlave(t *testing.T) {
 	tests := []struct {
 		name               string
-		podName            string
 		infoReturn         string
 		infoErr            error
 		expectedSlaveCount int
 	}{
 		{
-			name:    "no attached slaves",
-			podName: "pod1",
+			name: "no attached slaves",
 			infoReturn: "# Replication\r\n" +
 				"role:master\r\n" +
 				"connected_slaves:0\r\n" +
@@ -632,8 +630,7 @@ func Test_checkAttachedSlave(t *testing.T) {
 			expectedSlaveCount: 0,
 		},
 		{
-			name:    "two attached slaves",
-			podName: "pod2",
+			name: "two attached slaves",
 			infoReturn: "# Replication\r\n" +
 				"role:master\r\n" +
 				"connected_slaves:2\r\n" +
@@ -642,18 +639,20 @@ func Test_checkAttachedSlave(t *testing.T) {
 		},
 		{
 			name:               "error fetching slave info",
-			podName:            "pod3",
-			infoReturn:         "",
 			infoErr:            redis.ErrClosed,
 			expectedSlaveCount: -1,
 		},
 		{
-			name:    "field not found",
-			podName: "pod2",
+			name: "field not found",
 			infoReturn: "# Replication\r\n" +
 				"role:master\r\n" +
 				replicationBacklogInfo,
-			expectedSlaveCount: 0,
+			expectedSlaveCount: -1,
+		},
+		{
+			name:               "negative count",
+			infoReturn:         "connected_slaves:-2\r\n",
+			expectedSlaveCount: -1,
 		},
 	}
 
@@ -668,11 +667,9 @@ func Test_checkAttachedSlave(t *testing.T) {
 				mock.ExpectInfo("Replication").SetVal(tt.infoReturn)
 			}
 
-			slaveCount := checkAttachedSlave(ctx, client, tt.podName)
+			slaveCount := checkAttachedSlave(ctx, client, "pod")
 			assert.Equal(t, tt.expectedSlaveCount, slaveCount, "Test case: "+tt.name)
-			if err := mock.ExpectationsWereMet(); err != nil {
-				t.Errorf("there were unmet expectations: %s", err)
-			}
+			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
 }

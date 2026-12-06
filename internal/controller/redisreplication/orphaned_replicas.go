@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"strconv"
 
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
 	redishealer "github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/redis"
@@ -32,17 +33,29 @@ func (r *Reconciler) recoverOrphanedReplicas(ctx context.Context, inst *rrvb2.Re
 		log.FromContext(ctx).Error(err, "Could not verify orphaned replicas", "master", master)
 		return false, nil
 	}
+	return bootstrap, r.reattachOrphanedReplicas(ctx, inst, master, targets)
+}
+
+func (r *Reconciler) recoverPartialOrphanedReplicas(ctx context.Context, inst *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, master string) error {
+	targets, _, err := r.orphanRecoveryTargets(ctx, inst, topology.Slaves, master, nil)
+	if err != nil {
+		return err
+	}
+	return r.reattachOrphanedReplicas(ctx, inst, master, targets)
+}
+
+func (r *Reconciler) reattachOrphanedReplicas(ctx context.Context, inst *rrvb2.RedisReplication, master string, targets []string) error {
 	if len(targets) == 0 {
-		return bootstrap, nil
+		return nil
 	}
 	log.FromContext(ctx).Info("Reattaching orphaned replicas", "master", master, "replicas", targets)
 	pods := append(targets, master)
-	return false, r.createRedisReplicationLink(ctx, inst, pods, pods, master)
+	return r.createRedisReplicationLink(ctx, inst, pods, pods, master)
 }
 
 func (r *Reconciler) orphanRecoveryTargets(ctx context.Context, inst *rrvb2.RedisReplication, replicas []string, master string, obs *redishealer.SentinelObservation) ([]string, bool, error) {
 	pod, err := r.K8sClient.CoreV1().Pods(inst.Namespace).Get(ctx, master, metav1.GetOptions{})
-	if err != nil {
+	if err != nil || !k8sutils.IsRedisPodProbeable(pod) {
 		return nil, false, err
 	}
 	tlsConfig, err := r.sentinelTLSConfig(ctx, inst)
@@ -54,16 +67,18 @@ func (r *Reconciler) orphanRecoveryTargets(ctx context.Context, inst *rrvb2.Redi
 		probe = redis.ReplicationProbe{}
 	}
 	conn := redis.ConnectionInfo{TLSConfig: tlsConfig}
-	state := sentinelRecoveryStateFor(inst, pod, obs)
-	if state != sentinelConfirmed {
-		return nil, state == sentinelNeedsBootstrap, nil
+	if inst.EnableSentinel() {
+		state := sentinelRecoveryStateFor(inst, pod, obs)
+		if state != sentinelConfirmed {
+			return nil, state == sentinelNeedsBootstrap, nil
+		}
 	}
 	targets, err := r.orphanedReplicas(ctx, inst, pod, replicas, conn, probe)
 	return targets, false, err
 }
 
 func sentinelRecoveryStateFor(inst *rrvb2.RedisReplication, pod *corev1.Pod, obs *redishealer.SentinelObservation) sentinelRecoveryState {
-	if !k8sutils.IsRedisPodProbeable(pod) || obs == nil || obs.Incomplete {
+	if obs == nil || obs.Incomplete {
 		return sentinelUnconfirmed
 	}
 	if obs.Uninitialized+obs.Monitored != int(inst.Spec.Sentinel.Size) {
@@ -97,7 +112,8 @@ func (r *Reconciler) orphanedReplicas(ctx context.Context, inst *rrvb2.RedisRepl
 	}
 	conn.Host = replicationProbeHost(inst, master)
 	info, err := probe.ReplicationInfo(ctx, conn)
-	if err != nil || info["role"] != "master" || info["connected_slaves"] != "0" {
+	connected, convErr := strconv.Atoi(info["connected_slaves"])
+	if err != nil || info["role"] != "master" || convErr != nil || connected < 0 || connected >= len(replicas) {
 		return nil, err
 	}
 	pods, err := r.replicaPods(ctx, inst.Namespace, replicas)
