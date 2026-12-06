@@ -18,6 +18,7 @@ import (
 	common "github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/envs"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/features"
+	redisservice "github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/util"
 	retry "github.com/avast/retry-go"
 	redis "github.com/redis/go-redis/v9"
@@ -27,6 +28,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/remotecommand"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -116,10 +118,7 @@ func getEndpoint(ctx context.Context, client kubernetes.Interface, cr *rcvb2.Red
 	return host + ":" + strconv.Itoa(port)
 }
 
-// podExecFunc matches executeCommand's signature; it is injected into
-// executeSingleLeaderAddSlots so the command assembly and batching logic
-// can be unit tested without a live pod exec.
-type podExecFunc func(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster, cmd []string, podName string)
+type podExecFunc func(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster, cmd []string, podName string) (string, error)
 
 // checkRedisCLIAuthInEnv returns true if we can use the pod's REDISCLI_AUTH variable instead of sending redis-cli -a <password>.
 // It checks only variables specified via env[].valueFrom since this is what the operator sets; it does not look at envFrom.
@@ -158,77 +157,63 @@ func checkRedisCLIAuthInEnv(ctx context.Context, client kubernetes.Interface, cr
 }
 
 func getRedisClusterAuthArgs(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster, podName string) ([]string, error) {
-	if cr.Spec.KubernetesConfig.ExistingPasswordSecret != nil {
-		passwordInEnv, err := checkRedisCLIAuthInEnv(ctx, client, cr, podName, *cr.Spec.KubernetesConfig.ExistingPasswordSecret.Name, *cr.Spec.KubernetesConfig.ExistingPasswordSecret.Key)
-		if err != nil {
-			return []string{}, fmt.Errorf("error checking pod authentication config: %w", err)
-		}
-
-		if !passwordInEnv {
-			if features.Enabled(features.AvoidCommandLinePassword) {
-				return []string{}, errors.New("refusing to use command-line authentication because AvoidCommandLinePassword is set")
-			}
-
-			pass, err := getRedisPassword(ctx, client, cr.Namespace, *cr.Spec.KubernetesConfig.ExistingPasswordSecret.Name, *cr.Spec.KubernetesConfig.ExistingPasswordSecret.Key)
-			if err != nil {
-				return []string{}, fmt.Errorf("error getting Redis password: %w", err)
-			}
-
-			return []string{"-a", pass}, nil
-		}
+	secret := cr.Spec.KubernetesConfig.ExistingPasswordSecret
+	if secret == nil {
+		return []string{}, nil
 	}
-
-	return []string{}, nil
+	passwordInEnv, err := checkRedisCLIAuthInEnv(ctx, client, cr, podName, *secret.Name, *secret.Key)
+	if err != nil {
+		return []string{}, fmt.Errorf("error checking pod authentication config: %w", err)
+	}
+	if passwordInEnv {
+		return []string{}, nil
+	}
+	if features.Enabled(features.AvoidCommandLinePassword) {
+		return []string{}, errors.New("refusing to use command-line authentication because AvoidCommandLinePassword is set")
+	}
+	pass, err := getRedisPassword(ctx, client, cr.Namespace, *secret.Name, *secret.Key)
+	if err != nil {
+		return []string{}, fmt.Errorf("error getting Redis password: %w", err)
+	}
+	return []string{"-a", pass}, nil
 }
 
-// executeSingleLeaderAddSlots assigns all 16384 hash slots to the single
-// leader node. On Redis 7+ it uses CLUSTER ADDSLOTSRANGE 0 16383 (a single
-// compact command). On older versions it falls back to batched CLUSTER
-// ADDSLOTS calls to stay within the Kubernetes pod exec URL length limit.
-func executeSingleLeaderAddSlots(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster, execute podExecFunc) {
-	logger := log.FromContext(ctx)
-
+func executeSingleLeaderAddSlots(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster, execute podExecFunc) error {
 	podName := cr.Name + "-leader-0"
-
-	authArgs, err := getRedisClusterAuthArgs(ctx, client, cr, podName)
+	flags, err := getRedisClusterAuthArgs(ctx, client, cr, podName)
 	if err != nil {
-		// Bail out instead of assigning slots unauthenticated: doing so would
-		// either fail outright or, worse, corrupt the new cluster's topology.
-		logger.Error(err, "Failed to get password authentication arguments")
-		return
+		return err
 	}
-	var flags []string
-	flags = append(flags, authArgs...)
-	flags = append(flags, getRedisTLSArgs(cr.Spec.TLS, cr.Name+"-leader-0")...)
-
-	// Redis 7+ supports ADDSLOTSRANGE which takes a start-end pair instead
-	// of listing every slot number individually — avoids the URL length issue entirely.
-	if cr.Spec.ClusterVersion != nil && util.IsRedisVersionAtLeastV7(*cr.Spec.ClusterVersion) {
-		cmd := []string{"redis-cli"}
-		cmd = append(cmd, flags...)
-		cmd = append(cmd, "CLUSTER", "ADDSLOTSRANGE", "0", "16383")
-		logger.V(1).Info("Executing CLUSTER ADDSLOTSRANGE 0 16383")
-		execute(ctx, client, cr, cmd, podName)
-		return
+	flags = append(flags, getRedisTLSArgs(cr.Spec.TLS, podName)...)
+	if port := ptr.Deref(cr.Spec.Port, 6379); port != 6379 {
+		flags = append(flags, "-p", strconv.Itoa(port))
 	}
-
-	// Fallback for Redis <7: batch ADDSLOTS into chunks of 1000 to stay
-	// within the pod exec URL length limit. CLUSTER ADDSLOTS is idempotent
-	// for unassigned slots, so partial retries on the next reconcile are safe.
-	const totalSlots = 16384
-	const batchSize = 1000
-	for start := 0; start < totalSlots; start += batchSize {
-		end := min(start+batchSize, totalSlots)
-		cmd := []string{"redis-cli"}
-		cmd = append(cmd, flags...)
-		cmd = append(cmd, "CLUSTER", "ADDSLOTS")
-		for i := start; i < end; i++ {
-			cmd = append(cmd, strconv.Itoa(i))
+	prefix := append([]string{"redis-cli"}, flags...)
+	prefix = prefix[:len(prefix):len(prefix)]
+	assign := func(args ...string) error {
+		out, err := execute(ctx, client, cr, append(prefix, args...), podName)
+		if err != nil {
+			return err
 		}
-		logger.V(1).Info("Executing CLUSTER ADDSLOTS batch",
-			"SlotsRange", fmt.Sprintf("%d-%d", start, end-1))
-		execute(ctx, client, cr, cmd, podName)
+		if strings.TrimSpace(out) != "OK" {
+			return fmt.Errorf("slot assignment on %s failed: %s", podName, strings.TrimSpace(out))
+		}
+		return nil
 	}
+	if cr.Spec.ClusterVersion != nil && util.IsRedisVersionAtLeastV7(*cr.Spec.ClusterVersion) {
+		return assign("CLUSTER", "ADDSLOTSRANGE", "0", "16383")
+	}
+	const batchSize = 1000
+	for start := 0; start < 16384; start += batchSize {
+		args := []string{"CLUSTER", "ADDSLOTS"}
+		for i := start; i < min(start+batchSize, 16384); i++ {
+			args = append(args, strconv.Itoa(i))
+		}
+		if err := assign(args...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // RepairDisconnectedNodes attempts to repair disconnected/failed nodes (both masters and slaves)
@@ -441,31 +426,29 @@ func (ri *RedisInvocation) AddFlag(flag ...string) *RedisInvocation {
 }
 
 // ExecuteRedisClusterCommand will execute redis cluster creation command
-func ExecuteRedisClusterCommand(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster) {
-	replicas := cr.Spec.GetReplicaCounts("leader")
-	switch int(replicas) {
-	case 1:
-		err := executeFailoverCommand(ctx, client, cr, "leader")
-		if err != nil {
-			log.FromContext(ctx).Error(err, "error executing failover command")
-			return
-		}
-		executeSingleLeaderAddSlots(ctx, client, cr, executeCommand)
-	default:
-		cmd := CreateMultipleLeaderRedisCommand(ctx, client, cr)
-		authArgs, err := getRedisClusterAuthArgs(ctx, client, cr, cr.Name+"-leader-0")
-		if err != nil {
-			// Bail out instead of creating the cluster unauthenticated: that
-			// would either fail or build a cluster the operator cannot manage.
-			log.FromContext(ctx).Error(err, "Failed to get password authentication arguments")
-			return
-		}
-		for _, arg := range authArgs {
-			cmd.AddFlag(arg)
-		}
-		cmd.AddFlag(getRedisTLSArgs(cr.Spec.TLS, cr.Name+"-leader-0")...)
-		executeCommand(ctx, client, cr, cmd.Args(), cr.Name+"-leader-0")
+func ExecuteRedisClusterCommand(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster) error {
+	podName := cr.Name + "-leader-0"
+	if cr.Spec.GetReplicaCounts("leader") == 1 {
+		leader := configureRedisClient(ctx, client, cr, podName)
+		defer leader.Close()
+		return bootstrapSingleLeader(ctx, client, cr, leader, executeCommand1)
 	}
+	cmd := CreateMultipleLeaderRedisCommand(ctx, client, cr)
+	authArgs, err := getRedisClusterAuthArgs(ctx, client, cr, podName)
+	if err != nil {
+		return err
+	}
+	cmd.AddFlag(authArgs...)
+	cmd.AddFlag(getRedisTLSArgs(cr.Spec.TLS, podName)...)
+	_, err = executeCommand1(ctx, client, cr, cmd.Args(), podName)
+	return err
+}
+
+func bootstrapSingleLeader(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster, leader *redis.Client, execute podExecFunc) error {
+	if err := redisservice.ResetIsolatedClusterMaster(ctx, leader); err != nil {
+		return fmt.Errorf("bootstrapping %s-leader-0: %w", cr.Name, err)
+	}
+	return executeSingleLeaderAddSlots(ctx, client, cr, execute)
 }
 
 // getRedisTLSArgs returns the TLS flags for the redis-cli commands the operator
@@ -527,7 +510,7 @@ func ExecuteRedisReplicationCommand(ctx context.Context, client kubernetes.Inter
 				Namespace: cr.Namespace,
 			}
 			leaderPod := RedisDetails{
-				PodName:   cr.Name + "-leader-" + strconv.Itoa((followerIdx)%int(leaderCounts)),
+				PodName:   cr.Name + "-leader-" + strconv.Itoa(followerIdx%int(leaderCounts)),
 				Namespace: cr.Namespace,
 			}
 			podIP = getRedisServerIP(ctx, client, followerPod)
@@ -576,51 +559,6 @@ func clusterNodes(ctx context.Context, redisClient *redis.Client) ([]clusterNode
 		response = append(response, record)
 	}
 	return response, nil
-}
-
-// ExecuteFailoverOperation will execute redis failover operations
-func ExecuteFailoverOperation(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster) error {
-	err := executeFailoverCommand(ctx, client, cr, "leader")
-	if err != nil {
-		return err
-	}
-	err = executeFailoverCommand(ctx, client, cr, "follower")
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-// executeFailoverCommand will execute failover command
-func executeFailoverCommand(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster, role string) error {
-	replicas := cr.Spec.GetReplicaCounts(role)
-	podName := fmt.Sprintf("%s-%s-", cr.Name, role)
-	for podCount := 0; podCount <= int(replicas)-1; podCount++ {
-		log.FromContext(ctx).V(1).Info("Executing redis failover operations", "Redis Node", podName+strconv.Itoa(podCount))
-		client := configureRedisClient(ctx, client, cr, podName+strconv.Itoa(podCount))
-		defer client.Close()
-		if err := resetClusterNode(ctx, client); err != nil {
-			log.FromContext(ctx).Error(err, "CLUSTER RESET refused, not flushing data", "Redis Node", podName+strconv.Itoa(podCount))
-			return err
-		}
-	}
-	return nil
-}
-
-// resetClusterNode runs CLUSTER RESET. It never falls back to FLUSHALL when the
-// reset is refused: Redis refuses to reset a master that holds keys, which is
-// exactly the case where flushing destroys data. A refused reset needs a human.
-func resetClusterNode(ctx context.Context, client *redis.Client) error {
-	cmd := redis.NewStringCmd(ctx, "cluster", "reset")
-	if err := client.Process(ctx, cmd); err != nil {
-		return err
-	}
-	output, err := cmd.Result()
-	if err != nil {
-		return err
-	}
-	log.FromContext(ctx).V(1).Info("Redis cluster failover executed", "Output", output)
-	return nil
 }
 
 // CheckRedisNodeCount will check the count of redis nodes known to the cluster
@@ -888,8 +826,7 @@ func executeCommand1(ctx context.Context, client kubernetes.Interface, cr *rcvb2
 	}
 	targetContainer, pod := getContainerID(ctx, client, cr, podName)
 	if targetContainer < 0 {
-		log.FromContext(ctx).Error(err, "Could not find pod to execute")
-		return "", err
+		return "", fmt.Errorf("could not find leader container in pod %s", podName)
 	}
 
 	req := client.CoreV1().RESTClient().Post().Resource("pods").Name(podName).Namespace(cr.Namespace).SubResource("exec")

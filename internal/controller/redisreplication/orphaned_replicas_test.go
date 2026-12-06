@@ -32,16 +32,6 @@ type recoveryFixture struct {
 	info       map[string]map[string]string
 	writes     [][]string
 	configured []string
-	reads      int
-}
-
-func (f *recoveryFixture) SentinelMaster(_ context.Context, conn redis.ConnectionInfo, _ string) (map[string]string, error) {
-	f.reads++
-	state, ok := f.sentinel[conn.Host]
-	if !ok {
-		return nil, errors.New("sentinel unavailable")
-	}
-	return state, nil
 }
 
 func (f *recoveryFixture) ReplicationInfo(_ context.Context, conn redis.ConnectionInfo) (map[string]string, error) {
@@ -62,15 +52,16 @@ func newRecoveryFixture(t *testing.T) *recoveryFixture {
 	replicas := []string{inst.Name + "-0", inst.Name + "-2"}
 	f := &recoveryFixture{inst: inst, sentinel: map[string]map[string]string{}, info: map[string]map[string]string{}}
 	labels := common.GetRedisLabels(inst.SentinelStatefulSet(), common.SetupTypeSentinel, "sentinel", inst.GetLabels())
-	var pods []runtime.Object
+	redisLabels := common.GetRedisLabels(inst.Name, common.SetupTypeReplication, "replication", inst.GetLabels())
+	pods := []runtime.Object{replicationSTS(inst), embeddedSentinelSTS(inst)}
 	for i := 0; i < 3; i++ {
 		name := fmt.Sprintf("%s-%d", inst.Name, i)
 		ip := fmt.Sprintf("10.0.0.%d", 10+i)
-		pods = append(pods, newRunningPodForTest(inst.Namespace, name, ip, nil, true))
+		pods = append(pods, newRunningPodForTest(inst.Namespace, name, ip, redisLabels, true))
 		f.info[ip] = map[string]string{"role": "slave", "master_host": oldIP, "master_link_status": "down"}
 		ip = fmt.Sprintf("10.0.1.%d", 10+i)
 		pods = append(pods, newRunningPodForTest(inst.Namespace, fmt.Sprintf("%s-%d", inst.SentinelStatefulSet(), i), ip, labels, true))
-		f.sentinel[ip] = map[string]string{"name": masterGroupName, "ip": masterIP, "port": "6379", "flags": "master"}
+		f.sentinel[ip] = map[string]string{"name": masterGroupName, "ip": masterIP, "port": "6379", "flags": "master", "config-epoch": "1"}
 	}
 	f.info[masterIP] = map[string]string{"role": "master", "connected_slaves": "0"}
 	f.Reconciler = &Reconciler{
@@ -82,7 +73,7 @@ func newRecoveryFixture(t *testing.T) *recoveryFixture {
 		Checker:                    keyCountsOf(map[string]int64{master: 0, replicas[0]: 0, replicas[1]: 0}),
 		RedisReplicationTopology:   topologyOf([]string{master}, replicas, nil),
 		RedisReplicationRealMaster: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string { return "" },
-		SentinelMonitoredMaster:    sentinelMonitoring(""),
+		sentinelClient:             &fakeSentinelInfoClient{infoByHost: f.sentinel},
 		CreateRedisReplicationLink: func(_ context.Context, _ kubernetes.Interface, _ *rrvb2.RedisReplication, pods []string, target string) error {
 			require.Equal(t, master, target)
 			f.writes = append(f.writes, pods)
@@ -91,7 +82,7 @@ func newRecoveryFixture(t *testing.T) *recoveryFixture {
 		ConfigureSentinel: func(_ context.Context, _ *rrvb2.RedisReplication, target string) error {
 			f.configured = append(f.configured, target)
 			for host := range f.sentinel {
-				f.sentinel[host] = map[string]string{"name": masterGroupName, "ip": masterIP, "port": "6379", "flags": "master"}
+				f.sentinel[host] = map[string]string{"name": masterGroupName, "ip": masterIP, "port": "6379", "flags": "master", "config-epoch": "1"}
 			}
 			return nil
 		},
@@ -138,23 +129,27 @@ func TestReconcileRepairsOnlyOrphanedReplicas(t *testing.T) {
 func TestReconcileWaitsForStableSentinels(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
+		retry  time.Duration
+		reads  int
 		change func(*recoveryFixture)
 	}{
-		{"leader is failing over", func(f *recoveryFixture) {
+		{"leader is failing over", 5 * time.Second, 3, func(f *recoveryFixture) {
 			f.sentinel["10.0.1.12"]["flags"] = "master,failover_in_progress,force_failover"
 		}},
-		{"minority monitors the candidate", func(f *recoveryFixture) { f.sentinel["10.0.1.11"]["ip"] = oldIP; f.sentinel["10.0.1.12"]["ip"] = oldIP }},
-		{"one sentinel dissents", func(f *recoveryFixture) { f.sentinel["10.0.1.12"]["ip"] = oldIP }},
-		{"no majority yet", func(f *recoveryFixture) { f.sentinel["10.0.1.11"] = nil; f.sentinel["10.0.1.12"] = nil }},
-		{"one sentinel cannot be checked", func(f *recoveryFixture) { delete(f.sentinel, "10.0.1.12") }},
+		{"minority monitors the candidate", 30 * time.Second, 6, func(f *recoveryFixture) { f.sentinel["10.0.1.11"]["ip"] = oldIP; f.sentinel["10.0.1.12"]["ip"] = oldIP }},
+		{"one sentinel dissents", 30 * time.Second, 6, func(f *recoveryFixture) { f.sentinel["10.0.1.12"]["ip"] = oldIP }},
+		{"monitored voters disagree", 5 * time.Second, 3, func(f *recoveryFixture) { f.sentinel["10.0.1.11"]["ip"] = oldIP; f.sentinel["10.0.1.12"] = nil }},
+		{"one sentinel cannot be checked", 5 * time.Second, 6, func(f *recoveryFixture) {
+			f.sentinelClient.(*fakeSentinelInfoClient).errByHost = map[string]error{"10.0.1.12": errors.New("sentinel unavailable")}
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newRecoveryFixture(t)
 			tc.change(f)
 			for round := 0; round < 2; round++ {
-				reads := f.reads
-				require.Equal(t, 30*time.Second, f.reconcile(t))
-				require.Greater(t, f.reads, reads)
+				reads := len(f.sentinelClient.(*fakeSentinelInfoClient).connections)
+				require.Equal(t, tc.retry, f.reconcile(t))
+				require.Len(t, f.sentinelClient.(*fakeSentinelInfoClient).connections, reads+tc.reads)
 				require.Empty(t, f.configured)
 				require.Empty(t, f.writes)
 			}
@@ -169,6 +164,9 @@ func TestReconcileSkipsRecoveryWithoutRedisEvidence(t *testing.T) {
 		retry  time.Duration
 	}{
 		{"incomplete topology", func(f *recoveryFixture) {
+			for ip := range f.sentinel {
+				f.sentinel[ip] = nil
+			}
 			f.RedisReplicationTopology = topologyOf([]string{f.inst.Name + "-1"}, []string{f.inst.Name + "-0"}, []string{f.inst.Name + "-2"})
 		}, 30 * time.Second},
 		{"replica already attached", func(f *recoveryFixture) { f.info[masterIP]["connected_slaves"] = "1" }, 30 * time.Second},
@@ -185,4 +183,14 @@ func TestReconcileSkipsRecoveryWithoutRedisEvidence(t *testing.T) {
 			require.Empty(t, f.writes)
 		})
 	}
+}
+
+func TestReconcileRetriesSoonWhenOrphanRecoveryLinkFails(t *testing.T) {
+	f := newRecoveryFixture(t)
+	f.CreateRedisReplicationLink = func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string, string) error {
+		return errors.New("dial tcp 10.0.0.11:6379: i/o timeout")
+	}
+
+	require.Equal(t, 10*time.Second, f.reconcile(t))
+	require.Empty(t, f.configured)
 }

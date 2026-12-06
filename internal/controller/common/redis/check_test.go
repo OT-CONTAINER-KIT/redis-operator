@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"testing"
 
+	commonapi "github.com/OT-CONTAINER-KIT/redis-operator/api/common/v1beta2"
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -45,13 +46,14 @@ func TestGetReplicationKeyCountsSkipsUnprobeableAndFailedPods(t *testing.T) {
 	}
 	c := &checker{redis: redisClient, k8s: k8sfake.NewSimpleClientset(objects...)}
 
-	keyCounts := c.GetReplicationKeyCounts(context.Background(), rr, []string{
+	keyCounts, err := c.GetReplicationKeyCounts(context.Background(), rr, []string{
 		rr.GetStatefulSetName() + "-0",
 		rr.GetStatefulSetName() + "-1",
 		rr.GetStatefulSetName() + "-2",
 		rr.GetStatefulSetName() + "-3",
 	})
 
+	require.NoError(t, err)
 	assert.Equal(t, map[string]int64{rr.GetStatefulSetName() + "-1": 120}, keyCounts)
 	assert.NotContains(t, redisClient.connectHosts, "10.0.0.12")
 }
@@ -75,4 +77,31 @@ func newReplicationFixture(podIPs ...string) (*rrvb2.RedisReplication, []runtime
 		objects = append(objects, newLabeledRedisPod(fmt.Sprintf("%s-%d", rr.GetStatefulSetName(), i), labels, podIP, corev1.PodRunning, true))
 	}
 	return rr, objects
+}
+
+func TestGetPassword(t *testing.T) {
+	k8s := k8sfake.NewSimpleClientset(&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "auth", Namespace: "default"}, Data: map[string][]byte{"pass": []byte("secret\n")}})
+	for _, tc := range []struct {
+		name      string
+		ref       *commonapi.ExistingPasswordSecret
+		want, err string
+	}{
+		{name: "no secret"},
+		{name: "trimmed", ref: &commonapi.ExistingPasswordSecret{Name: ptr.To("auth"), Key: ptr.To("pass")}, want: "secret"},
+		{name: "nil name", ref: &commonapi.ExistingPasswordSecret{Key: ptr.To("pass")}, err: "password secret name and key must both be set"},
+		{name: "nil key", ref: &commonapi.ExistingPasswordSecret{Name: ptr.To("auth")}, err: "password secret name and key must both be set"},
+		{name: "empty name", ref: &commonapi.ExistingPasswordSecret{Name: ptr.To(""), Key: ptr.To("pass")}, err: "password secret name and key must both be set"},
+		{name: "empty key", ref: &commonapi.ExistingPasswordSecret{Name: ptr.To("auth"), Key: ptr.To("")}, err: "password secret name and key must both be set"},
+		{name: "missing key", ref: &commonapi.ExistingPasswordSecret{Name: ptr.To("auth"), Key: ptr.To("missing")}, err: "secret key not found"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			password, err := NewChecker(k8s).GetPassword(context.Background(), "default", tc.ref)
+			if tc.err != "" {
+				require.EqualError(t, err, tc.err)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tc.want, password)
+		})
+	}
 }
