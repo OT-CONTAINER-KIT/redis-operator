@@ -225,6 +225,7 @@ jobs:
     needs: [lint, validate_yaml]
     name: E2E Test
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     permissions:
       contents: read
       pull-requests: read

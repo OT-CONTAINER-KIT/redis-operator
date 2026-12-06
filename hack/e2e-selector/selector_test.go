@@ -30,7 +30,6 @@ func TestRepositoryManifests(t *testing.T) {
 	for _, scope := range []string{"standalone", "cluster", "replication", "sentinel"} {
 		require.Positive(t, counts[scope], scope)
 	}
-	require.Equal(t, "true", tests["sentinel-placement/redis-replication"].Labels[sentinelLabel])
 	require.Equal(t, "true", tests["sentinel-tls/redis-replication"].Labels[sentinelLabel])
 }
 

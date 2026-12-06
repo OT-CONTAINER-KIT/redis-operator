@@ -23,5 +23,5 @@ while :; do
         echo "timeout: got [$got], want [$expected]"
         exit 1
     fi
-    sleep 5
+    sleep 2
 done

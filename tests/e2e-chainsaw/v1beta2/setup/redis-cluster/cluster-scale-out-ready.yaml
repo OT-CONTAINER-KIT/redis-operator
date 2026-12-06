@@ -6,5 +6,5 @@ metadata:
 status:
   state: Ready
   reason: RedisCluster is ready
-  readyLeaderReplicas: 6
-  readyFollowerReplicas: 6
+  readyLeaderReplicas: 4
+  readyFollowerReplicas: 4

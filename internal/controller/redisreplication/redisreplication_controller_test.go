@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"time"
 
 	common "github.com/OT-CONTAINER-KIT/redis-operator/api/common/v1beta2"
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
@@ -14,12 +15,16 @@ import (
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
 var _ = Describe("Redis Replication Controller", func() {
@@ -155,7 +160,235 @@ var _ = Describe("Redis Replication Controller", func() {
 			Expect(exporterContainer).NotTo(BeNil())
 			Expect(exporterContainer.Image).To(Equal(redisReplication.Spec.RedisExporter.Image))
 			Expect(exporterContainer.ImagePullPolicy).To(Equal(redisReplication.Spec.RedisExporter.ImagePullPolicy))
+
+			By("verifying the metrics Service exposes only the exporter port")
+			metricsSvc := &corev1.Service{}
+			Eventually(func() error {
+				return k8sClient.Get(ctx, types.NamespacedName{Name: redisReplication.Name + "-metrics", Namespace: ns}, metricsSvc)
+			}, timeout, interval).Should(Succeed())
+			Expect(metricsSvc.Labels).To(HaveKeyWithValue("app.kubernetes.io/component", "metrics"))
+			Expect(metricsSvc.Spec.Ports).To(HaveLen(1))
+			Expect(metricsSvc.Spec.Ports[0].Port).To(Equal(int32(controllercommon.RedisExporterPort)))
+			Expect(metricsSvc.GetOwnerReferences()).To(HaveLen(1))
+			Expect(metricsSvc.GetOwnerReferences()[0].Name).To(Equal(redisReplication.Name))
 		})
+	})
+
+	It("propagates embedded sentinel placement fields into the sentinel StatefulSet", func() {
+		tolerations := []corev1.Toleration{{
+			Key: "sentinel-dedicated", Operator: corev1.TolerationOpEqual, Value: "true", Effect: corev1.TaintEffectNoSchedule,
+		}}
+		topology := []corev1.TopologySpreadConstraint{{
+			MaxSkew:           1,
+			TopologyKey:       "kubernetes.io/hostname",
+			WhenUnsatisfiable: corev1.ScheduleAnyway,
+			LabelSelector:     &metav1.LabelSelector{MatchLabels: map[string]string{"role": "sentinel"}},
+		}}
+		affinity := &corev1.Affinity{
+			PodAntiAffinity: &corev1.PodAntiAffinity{
+				PreferredDuringSchedulingIgnoredDuringExecution: []corev1.WeightedPodAffinityTerm{{
+					Weight: 100,
+					PodAffinityTerm: corev1.PodAffinityTerm{
+						TopologyKey:   "kubernetes.io/hostname",
+						LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"role": "replication"}},
+					},
+				}},
+			},
+		}
+		podSC := &corev1.PodSecurityContext{RunAsUser: ptr.To(int64(1000)), FSGroup: ptr.To(int64(1000))}
+		rr := &rrvb2.RedisReplication{
+			ObjectMeta: metav1.ObjectMeta{Name: "repl-sentinel-placement", Namespace: ns},
+			Spec: rrvb2.RedisReplicationSpec{
+				Size:             ptr.To(int32(3)),
+				KubernetesConfig: common.KubernetesConfig{Image: testutil.DefaultRedisImage},
+				Sentinel: &rrvb2.Sentinel{
+					Size: 3,
+					KubernetesConfig: common.KubernetesConfig{
+						Image: "quay.io/opstree/redis-sentinel:latest",
+					},
+					NodeSelector:                  map[string]string{"kubernetes.io/os": "linux"},
+					Tolerations:                   &tolerations,
+					TopologySpreadConstraints:     topology,
+					Affinity:                      affinity,
+					PodSecurityContext:            podSC,
+					TerminationGracePeriodSeconds: ptr.To(int64(42)),
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, rr)).To(Succeed())
+		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, rr)) })
+
+		sts := &appsv1.StatefulSet{}
+		Eventually(func() error {
+			return k8sClient.Get(ctx, types.NamespacedName{Name: rr.SentinelStatefulSet(), Namespace: ns}, sts)
+		}, timeout, interval).Should(Succeed())
+		Expect(sts.GetOwnerReferences()).To(HaveLen(1))
+		Expect(sts.GetOwnerReferences()[0].Name).To(Equal(rr.Name))
+		podSpec := sts.Spec.Template.Spec
+		Expect(podSpec.NodeSelector).To(Equal(rr.Spec.Sentinel.NodeSelector))
+		Expect(podSpec.Tolerations).To(Equal(tolerations))
+		Expect(podSpec.TopologySpreadConstraints).To(Equal(topology))
+		Expect(podSpec.Affinity).To(Equal(affinity))
+		Expect(podSpec.SecurityContext).To(Equal(podSC))
+		Expect(podSpec.TerminationGracePeriodSeconds).To(Equal(ptr.To(int64(42))))
+	})
+
+	It("reconciles embedded sentinel PodDisruptionBudget lifecycle and preserves foreign PDBs", func() {
+		rr := &rrvb2.RedisReplication{
+			ObjectMeta: metav1.ObjectMeta{Name: "repl-sentinel-pdb", Namespace: ns},
+			Spec: rrvb2.RedisReplicationSpec{
+				Size:             ptr.To(int32(3)),
+				KubernetesConfig: common.KubernetesConfig{Image: testutil.DefaultRedisImage},
+				Sentinel: &rrvb2.Sentinel{
+					Size:                3,
+					KubernetesConfig:    common.KubernetesConfig{Image: "quay.io/opstree/redis-sentinel:latest"},
+					PodDisruptionBudget: &common.RedisPodDisruptionBudget{Enabled: true},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, rr)).To(Succeed())
+		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, rr)) })
+
+		pdbKey := types.NamespacedName{Name: rr.SentinelStatefulSet(), Namespace: ns}
+		pdb := &policyv1.PodDisruptionBudget{}
+		Eventually(func() error { return k8sClient.Get(ctx, pdbKey, pdb) }, timeout, interval).Should(Succeed())
+		Expect(pdb.GetOwnerReferences()).To(HaveLen(1))
+		Expect(pdb.GetOwnerReferences()[0].Name).To(Equal(rr.Name))
+		Expect(pdb.Spec.MinAvailable).To(Equal(ptr.To(intstr.FromInt32(2))))
+		Expect(pdb.Spec.MaxUnavailable).To(BeNil())
+		Expect(pdb.Spec.Selector.MatchLabels).To(Equal(map[string]string{"app": rr.SentinelStatefulSet(), "role": "sentinel"}))
+
+		patchPDB := func(cfg *common.RedisPodDisruptionBudget) {
+			Eventually(func() error {
+				cur := &rrvb2.RedisReplication{}
+				if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(rr), cur); err != nil {
+					return err
+				}
+				base := cur.DeepCopy()
+				cur.Spec.Sentinel.PodDisruptionBudget = cfg
+				return k8sClient.Patch(ctx, cur, client.MergeFrom(base))
+			}, timeout, interval).Should(Succeed())
+		}
+
+		patchPDB(&common.RedisPodDisruptionBudget{Enabled: true, MaxUnavailable: ptr.To(int32(1))})
+		Eventually(func() (*intstr.IntOrString, error) {
+			got := &policyv1.PodDisruptionBudget{}
+			if err := k8sClient.Get(ctx, pdbKey, got); err != nil {
+				return nil, err
+			}
+			return got.Spec.MaxUnavailable, nil
+		}, timeout, interval).Should(Equal(ptr.To(intstr.FromInt32(1))))
+		Expect(k8sClient.Get(ctx, pdbKey, pdb)).To(Succeed())
+		Expect(pdb.Spec.MinAvailable).To(BeNil())
+
+		patchPDB(&common.RedisPodDisruptionBudget{Enabled: false, MaxUnavailable: ptr.To(int32(1))})
+		Eventually(func() bool {
+			return apierrors.IsNotFound(k8sClient.Get(ctx, pdbKey, &policyv1.PodDisruptionBudget{}))
+		}, timeout, interval).Should(BeTrue())
+
+		foreign := &policyv1.PodDisruptionBudget{
+			ObjectMeta: metav1.ObjectMeta{Name: rr.SentinelStatefulSet(), Namespace: ns},
+			Spec: policyv1.PodDisruptionBudgetSpec{
+				MaxUnavailable: ptr.To(intstr.FromInt32(2)),
+				Selector:       &metav1.LabelSelector{MatchLabels: map[string]string{"app": rr.SentinelStatefulSet(), "role": "sentinel"}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
+		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, foreign)) })
+
+		patchPDB(&common.RedisPodDisruptionBudget{Enabled: true, MaxUnavailable: ptr.To(int32(1))})
+		Consistently(func() *intstr.IntOrString {
+			got := &policyv1.PodDisruptionBudget{}
+			Expect(k8sClient.Get(ctx, pdbKey, got)).To(Succeed())
+			Expect(got.GetOwnerReferences()).To(BeEmpty())
+			return got.Spec.MaxUnavailable
+		}, time.Second, interval).Should(Equal(ptr.To(intstr.FromInt32(2))))
+
+		patchPDB(&common.RedisPodDisruptionBudget{Enabled: false})
+		Consistently(func() *intstr.IntOrString {
+			got := &policyv1.PodDisruptionBudget{}
+			Expect(k8sClient.Get(ctx, pdbKey, got)).To(Succeed())
+			Expect(got.GetOwnerReferences()).To(BeEmpty())
+			return got.Spec.MaxUnavailable
+		}, time.Second, interval).Should(Equal(ptr.To(intstr.FromInt32(2))))
+	})
+
+	It("respects storage.keepAfterDelete and wires ACL PVC mounts", func() {
+		for _, tc := range []struct {
+			name string
+			keep bool
+		}{
+			{name: "repl-keep-pvc-true", keep: true},
+			{name: "repl-keep-pvc-false", keep: false},
+		} {
+			pvcNames := []string{tc.name + "-" + tc.name + "-0", tc.name + "-" + tc.name + "-1", tc.name + "-" + tc.name + "-2"}
+			for _, pName := range pvcNames {
+				pvc := &corev1.PersistentVolumeClaim{
+					ObjectMeta: metav1.ObjectMeta{Name: pName, Namespace: ns},
+					Spec: corev1.PersistentVolumeClaimSpec{
+						AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+						Resources: corev1.VolumeResourceRequirements{
+							Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
+						},
+					},
+				}
+				Expect(k8sClient.Create(ctx, pvc)).To(Succeed())
+				DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, pvc)) })
+			}
+
+			rr := &rrvb2.RedisReplication{
+				ObjectMeta: metav1.ObjectMeta{Name: tc.name, Namespace: ns},
+				Spec: rrvb2.RedisReplicationSpec{
+					Size:             ptr.To(int32(3)),
+					KubernetesConfig: common.KubernetesConfig{Image: testutil.DefaultRedisImage},
+					ACL:              &common.ACLConfig{PersistentVolumeClaim: ptr.To("acl-pvc")},
+					Storage: &common.Storage{
+						KeepAfterDelete: tc.keep,
+						VolumeClaimTemplate: corev1.PersistentVolumeClaim{
+							Spec: corev1.PersistentVolumeClaimSpec{
+								AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+								Resources: corev1.VolumeResourceRequirements{
+									Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
+								},
+							},
+						},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, rr)).To(Succeed())
+
+			sts := &appsv1.StatefulSet{}
+			Eventually(func() error {
+				return k8sClient.Get(ctx, types.NamespacedName{Name: tc.name, Namespace: ns}, sts)
+			}, timeout, interval).Should(Succeed())
+			Expect(sts.Spec.Template.Spec.Volumes).To(ContainElement(HaveField("PersistentVolumeClaim.ClaimName", "acl-pvc")))
+			Expect(sts.Spec.Template.Spec.Containers[0].VolumeMounts).To(ContainElement(corev1.VolumeMount{Name: "acl-pvc", MountPath: "/data/redis"}))
+			Expect(sts.Spec.Template.Spec.Containers[0].Env).To(ContainElement(corev1.EnvVar{Name: "ACL_FILE_PATH", Value: "/data/redis/user.acl"}))
+
+			Eventually(func() bool {
+				cur := &rrvb2.RedisReplication{}
+				if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(rr), cur); err != nil {
+					return false
+				}
+				return controllerutil.ContainsFinalizer(cur, RedisReplicationFinalizer)
+			}, timeout, interval).Should(BeTrue())
+
+			Expect(k8sClient.Delete(ctx, rr)).To(Succeed())
+			Eventually(func() bool {
+				return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(rr), &rrvb2.RedisReplication{}))
+			}, timeout, interval).Should(BeTrue())
+
+			for _, pName := range pvcNames {
+				gotPVC := &corev1.PersistentVolumeClaim{}
+				err := k8sClient.Get(ctx, types.NamespacedName{Name: pName, Namespace: ns}, gotPVC)
+				if tc.keep {
+					Expect(err).NotTo(HaveOccurred())
+					Expect(gotPVC.DeletionTimestamp.IsZero()).To(BeTrue())
+				} else {
+					Expect(apierrors.IsNotFound(err) || !gotPVC.DeletionTimestamp.IsZero()).To(BeTrue())
+				}
+			}
+		}
 	})
 
 	Context("When deploying Redis Replication with the embedded Sentinel", func() {
