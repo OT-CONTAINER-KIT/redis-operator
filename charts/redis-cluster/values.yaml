@@ -87,9 +87,11 @@ redisCluster:
       #       role: leader
       #       clusterId: redis-cluster
     pdb:
+      # -- Enable the PodDisruptionBudget. Set either minAvailable or maxUnavailable, including 0.
+      # If neither key is specified, maxUnavailable defaults to 1.
       enabled: false
-      maxUnavailable: 1
-      minAvailable: 1
+      # minAvailable: 2
+      # maxUnavailable: 1
     livenessProbe: {}
       # timeoutSeconds: 30
       # periodSeconds: 45
@@ -136,9 +138,11 @@ redisCluster:
       #       role: follower
       #       clusterId: redis-cluster
     pdb:
+      # -- Enable the PodDisruptionBudget. Set either minAvailable or maxUnavailable, including 0.
+      # If neither key is specified, maxUnavailable defaults to 1.
       enabled: false
-      maxUnavailable: 1
-      minAvailable: 1
+      # minAvailable: 2
+      # maxUnavailable: 1
     livenessProbe: {}
       # timeoutSeconds: 30
       # periodSeconds: 45

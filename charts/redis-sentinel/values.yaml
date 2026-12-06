@@ -179,9 +179,11 @@ TLS:
     defaultMode: 0440
 
 pdb:
+  # -- Enable the PodDisruptionBudget. Set either minAvailable or maxUnavailable, including 0.
+  # If neither key is specified, minAvailable defaults to 1.
   enabled: false
-  minAvailable: 1
-  maxUnavailable: null
+  # minAvailable: 2
+  # maxUnavailable: 1
 
 livenessProbe:
   failureThreshold: 3

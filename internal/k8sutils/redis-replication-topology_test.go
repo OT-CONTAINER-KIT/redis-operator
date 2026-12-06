@@ -79,6 +79,21 @@ func TestGetRedisReplicationTopologyPropagatesContextCancellation(t *testing.T) 
 	assert.Equal(t, RedisReplicationTopology{}, topology)
 }
 
+func TestReplicationTopologyExcludesForeignPodAtExpectedOrdinal(t *testing.T) {
+	sts := newRedisReplicationStatefulSet()
+	sts.UID = "current"
+	pod := newReadyRedisPod(sts.Name+"-0", "10.0.0.10")
+	pod.OwnerReferences = []metav1.OwnerReference{{Controller: ptr.To(true), UID: "previous"}}
+	client := k8sClientFake.NewSimpleClientset(sts, pod)
+	topology, err := getRedisReplicationTopology(context.Background(), client, newRedisReplication(), func(context.Context, *corev1.Pod) (string, error) {
+		t.Fatal("probed a pod belonging to another controller")
+		return "", nil
+	})
+	require.NoError(t, err)
+	assert.Contains(t, topology.Unobserved, pod.Name)
+	assert.Empty(t, topology.Masters)
+}
+
 func TestGetRedisReplicationTopologyReportsUnobservedPods(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -128,17 +143,7 @@ func TestGetRedisReplicationTopologyReportsUnobservedPods(t *testing.T) {
 			}
 			client := k8sClientFake.NewSimpleClientset(objects...)
 
-			topology, err := getRedisReplicationTopology(context.Background(), client, newRedisReplication(), func(_ context.Context, pod *corev1.Pod) (string, error) {
-				switch pod.Name {
-				case "example-replication-0":
-					return "master", nil
-				case "example-replication-1":
-					return "slave", nil
-				default:
-					require.NotNil(t, tt.probe, "pod %s should not have been probed", pod.Name)
-					return tt.probe(pod)
-				}
-			})
+			topology, err := getRedisReplicationTopology(context.Background(), client, newRedisReplication(), rolesWithThirdPod(t, tt.probe))
 
 			require.NoError(t, err)
 			assert.Equal(t, []string{"example-replication-0"}, topology.Masters)
@@ -147,6 +152,21 @@ func TestGetRedisReplicationTopologyReportsUnobservedPods(t *testing.T) {
 			assert.False(t, topology.Complete())
 			assert.Equal(t, 2, topology.Observed())
 		})
+	}
+}
+
+func rolesWithThirdPod(t *testing.T, probe func(*corev1.Pod) (string, error)) func(context.Context, *corev1.Pod) (string, error) {
+	t.Helper()
+	return func(_ context.Context, pod *corev1.Pod) (string, error) {
+		switch pod.Name {
+		case "example-replication-0":
+			return "master", nil
+		case "example-replication-1":
+			return "slave", nil
+		default:
+			require.NotNil(t, probe, "pod %s should not have been probed", pod.Name)
+			return probe(pod)
+		}
 	}
 }
 

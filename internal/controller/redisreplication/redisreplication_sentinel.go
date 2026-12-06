@@ -4,23 +4,26 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
-	"net"
 	"strconv"
-	"strings"
 
 	commonapi "github.com/OT-CONTAINER-KIT/redis-operator/api/common/v1beta2"
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
+	rsvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redissentinel/v1beta2"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common"
+	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/poddisruptionbudget"
+	redishealer "github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/redis"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/statefulset"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/envs"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/k8sutils"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
+	"github.com/OT-CONTAINER-KIT/redis-operator/internal/util/maps"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
-	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 func newSentinelService(rr *rrvb2.RedisReplication) corev1.Service {
@@ -31,11 +34,22 @@ func newSentinelService(rr *rrvb2.RedisReplication) corev1.Service {
 		rr.GetLabels(),
 	)
 
+	// The Sentinel Service is headless, so both the generic service annotations
+	// and the headless-specific ones apply; the latter win on conflicts.
+	var annotations map[string]string
+	if merged := maps.Merge(
+		rr.Spec.Sentinel.GetServiceAnnotations(),
+		rr.Spec.Sentinel.GetHeadlessServiceAnnotations(),
+	); len(merged) > 0 {
+		annotations = merged
+	}
+
 	return corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      rr.SentinelHLService(),
-			Namespace: rr.Namespace,
-			Labels:    labels,
+			Name:        rr.SentinelHLService(),
+			Namespace:   rr.Namespace,
+			Labels:      labels,
+			Annotations: annotations,
 		},
 		Spec: corev1.ServiceSpec{
 			ClusterIP: "None",
@@ -94,6 +108,13 @@ func newSentinelTLSConfigMap(rr *rrvb2.RedisReplication) corev1.ConfigMap {
 	}
 }
 
+func embeddedSentinelPassword(rr *rrvb2.RedisReplication) *commonapi.ExistingPasswordSecret {
+	if !rr.EnableSentinel() {
+		return nil
+	}
+	return rr.Spec.Sentinel.ExistingPasswordSecret
+}
+
 func newSentinelStatefulSet(rr *rrvb2.RedisReplication, svcName string) appsv1.StatefulSet {
 	labels := common.GetRedisLabels(
 		rr.SentinelStatefulSet(),
@@ -109,7 +130,23 @@ func newSentinelStatefulSet(rr *rrvb2.RedisReplication, svcName string) appsv1.S
 		MinReadySeconds: ptr.Deref(rr.Spec.Sentinel.MinReadySeconds, 0),
 		ServiceName:     svcName,
 		PodTemplateSpec: buildSentinelPodTemplate(rr, labels),
+		UpdateStrategy:  rr.Spec.Sentinel.UpdateStrategy,
 	})
+}
+
+func (r *Reconciler) isSentinelStatefulSetReady(ctx context.Context, inst *rrvb2.RedisReplication) bool {
+	name := inst.SentinelStatefulSet()
+	if r.IsStatefulSetReady(ctx, inst.Namespace, name) {
+		return true
+	}
+	if inst.Spec.Sentinel.UpdateStrategy.Type != appsv1.OnDeleteStatefulSetStrategyType || r.K8sClient == nil {
+		return false
+	}
+	sts, err := r.K8sClient.AppsV1().StatefulSets(inst.Namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return false
+	}
+	return statefulset.IsReady(sts)
 }
 
 // sentinelAnnotations returns the annotations of the Sentinel StatefulSet and
@@ -121,40 +158,68 @@ func sentinelAnnotations(rr *rrvb2.RedisReplication) map[string]string {
 	return k8sutils.GenerateStatefulSetAnnotations(rr.ObjectMeta, rr.Spec.Sentinel.IgnoreAnnotations)
 }
 
-func buildSentinelPodTemplate(rr *rrvb2.RedisReplication, labels map[string]string) corev1.PodTemplateSpec {
-	spec := corev1.PodSpec{
-		Containers: []corev1.Container{
-			buildSentinelContainer(rr),
+// newSentinelPodDisruptionBudget returns the budget for the Sentinel pods,
+// named after their StatefulSet. With neither maxUnavailable nor minAvailable
+// set it keeps a majority of the Sentinels, the quorum failover needs.
+func newSentinelPodDisruptionBudget(rr *rrvb2.RedisReplication) policyv1.PodDisruptionBudget {
+	labels := common.GetRedisLabels(
+		rr.SentinelStatefulSet(),
+		common.SetupTypeSentinel,
+		"sentinel",
+		rr.GetLabels(),
+	)
+	pdb := policyv1.PodDisruptionBudget{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      rr.SentinelStatefulSet(),
+			Namespace: rr.Namespace,
+			Labels:    labels,
+		},
+		Spec: policyv1.PodDisruptionBudgetSpec{
+			Selector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{
+					"app":  rr.SentinelStatefulSet(),
+					"role": "sentinel",
+				},
+			},
 		},
 	}
+	params := rr.Spec.Sentinel.PodDisruptionBudget
+	switch {
+	case params.MaxUnavailable != nil:
+		pdb.Spec.MaxUnavailable = ptr.To(intstr.FromInt32(*params.MaxUnavailable))
+	case params.MinAvailable != nil:
+		pdb.Spec.MinAvailable = ptr.To(intstr.FromInt32(*params.MinAvailable))
+	default:
+		pdb.Spec.MinAvailable = ptr.To(intstr.FromInt32(rr.Spec.Sentinel.Size/2 + 1))
+	}
+	return pdb
+}
 
+// reconcileSentinelPodDisruptionBudget creates the Sentinel budget when it is
+// enabled and removes it once it is disabled or Sentinel is turned off.
+func (r *Reconciler) reconcileSentinelPodDisruptionBudget(ctx context.Context, rr *rrvb2.RedisReplication) error {
+	if rr.EnableSentinel() {
+		if params := rr.Spec.Sentinel.PodDisruptionBudget; params != nil && params.Enabled {
+			_, err := poddisruptionbudget.Reconcile(ctx, r.Client, newSentinelPodDisruptionBudget(rr), rr)
+			return err
+		}
+	}
+	return poddisruptionbudget.Delete(ctx, r.Client, rr.Namespace, rr.SentinelStatefulSet(), rr)
+}
+
+func buildSentinelPodTemplate(rr *rrvb2.RedisReplication, labels map[string]string) corev1.PodTemplateSpec {
 	sentinel := rr.Spec.Sentinel
-	if sentinel.Affinity != nil {
-		spec.Affinity = sentinel.Affinity
-	}
-	if sentinel.Tolerations != nil {
-		spec.Tolerations = *sentinel.Tolerations
-	}
-	if sentinel.NodeSelector != nil {
-		spec.NodeSelector = sentinel.NodeSelector
-	}
-	if len(sentinel.TopologySpreadConstraints) > 0 {
-		spec.TopologySpreadConstraints = sentinel.TopologySpreadConstraints
-	}
-	if sentinel.PodSecurityContext != nil {
-		spec.SecurityContext = sentinel.PodSecurityContext
-	}
-	if sentinel.PriorityClassName != "" {
-		spec.PriorityClassName = sentinel.PriorityClassName
-	}
-	if sentinel.TerminationGracePeriodSeconds != nil {
-		spec.TerminationGracePeriodSeconds = sentinel.TerminationGracePeriodSeconds
-	}
-	if sentinel.ImagePullSecrets != nil {
-		spec.ImagePullSecrets = *sentinel.ImagePullSecrets
-	}
-	if sentinel.ServiceAccountName != nil {
-		spec.ServiceAccountName = *sentinel.ServiceAccountName
+	spec := corev1.PodSpec{
+		Containers:                    []corev1.Container{buildSentinelContainer(rr)},
+		Affinity:                      sentinel.Affinity,
+		Tolerations:                   ptr.Deref(sentinel.Tolerations, nil),
+		NodeSelector:                  sentinel.NodeSelector,
+		TopologySpreadConstraints:     sentinel.TopologySpreadConstraints,
+		SecurityContext:               sentinel.PodSecurityContext,
+		PriorityClassName:             sentinel.PriorityClassName,
+		TerminationGracePeriodSeconds: sentinel.TerminationGracePeriodSeconds,
+		ImagePullSecrets:              ptr.Deref(sentinel.ImagePullSecrets, nil),
+		ServiceAccountName:            ptr.Deref(sentinel.ServiceAccountName, ""),
 	}
 	if tlsConfig := rr.Spec.TLS; tlsConfig != nil {
 		spec.Volumes = append(spec.Volumes,
@@ -251,9 +316,9 @@ func secretEnvVar(name string, secret *commonapi.ExistingPasswordSecret) corev1.
 		ValueFrom: &corev1.EnvVarSource{
 			SecretKeyRef: &corev1.SecretKeySelector{
 				LocalObjectReference: corev1.LocalObjectReference{
-					Name: *secret.Name,
+					Name: ptr.Deref(secret.Name, ""),
 				},
-				Key: *secret.Key,
+				Key: ptr.Deref(secret.Key, ""),
 			},
 		},
 	}
@@ -266,96 +331,93 @@ func resolveHostnamesOrDefault(v string) string {
 	return v
 }
 
-func (r *Reconciler) sentinelMonitoredMaster(ctx context.Context, inst *rrvb2.RedisReplication, candidates []string) (string, error) {
-	if r.SentinelMonitoredMaster != nil {
-		return r.SentinelMonitoredMaster(ctx, inst, candidates)
+func (r *Reconciler) observeSentinels(ctx context.Context, inst *rrvb2.RedisReplication, readReplicas bool) (*redishealer.SentinelObservation, error) {
+	voters, err := r.linkedSentinelVoters(ctx, inst)
+	if err != nil || voters == nil {
+		return nil, err
 	}
-	return r.querySentinelMonitoredMaster(ctx, redis.NewClient(), inst, candidates)
+	pods, err := redishealer.PodsOfStatefulSet(ctx, r.K8sClient, inst.Namespace, inst.RedisStatefulSet())
+	if err != nil {
+		return nil, err
+	}
+	obs, err := redishealer.ObserveSentinels(ctx, r.sentinelRedisClient(), voters, pods, readReplicas)
+	return &obs, err
 }
 
-func (r *Reconciler) querySentinelMonitoredMaster(ctx context.Context, redisClient redis.Client, inst *rrvb2.RedisReplication, candidates []string) (string, error) {
-	// Sentinel reports the master by IP, or by hostname when hostnames are announced.
-	podByAddress := make(map[string]string, 2*len(candidates))
-	for _, podName := range candidates {
-		pod, err := r.K8sClient.CoreV1().Pods(inst.Namespace).Get(ctx, podName, metav1.GetOptions{})
-		if err != nil {
-			return "", fmt.Errorf("get pod %s: %w", podName, err)
-		}
-		podByAddress[replicationPodHostname(inst, podName)] = podName
-		if pod.Status.PodIP != "" {
-			podByAddress[pod.Status.PodIP] = podName
-		}
+func (r *Reconciler) sentinelRedisClient() redis.Client {
+	if r.sentinelClient != nil {
+		return r.sentinelClient
 	}
+	return redis.NewClient()
+}
 
-	sentinelPassword, err := r.sentinelPassword(ctx, inst)
-	if err != nil {
-		return "", fmt.Errorf("get sentinel password secret: %w", err)
+func (r *Reconciler) linkedSentinelVoters(ctx context.Context, inst *rrvb2.RedisReplication) (*redishealer.SentinelVoters, error) {
+	if !inst.EnableSentinel() {
+		rs, err := r.linkedStandaloneSentinel(ctx, inst)
+		if err != nil || rs == nil {
+			return nil, err
+		}
+		return redishealer.StandaloneSentinelVoters(ctx, r.K8sClient, rs)
 	}
-	sentinelTLS, err := r.sentinelTLSConfig(ctx, inst)
+	password, err := r.sentinelPassword(ctx, inst)
 	if err != nil {
-		return "", err
+		return nil, fmt.Errorf("get sentinel password: %w", err)
 	}
-	sentinelPods, err := r.getSentinelPods(ctx, inst)
+	cfg, err := r.sentinelTLSConfig(ctx, inst)
 	if err != nil {
-		return "", fmt.Errorf("get sentinel pods: %w", err)
+		return nil, err
 	}
+	pods, err := redishealer.PodsOfStatefulSet(ctx, r.K8sClient, inst.Namespace, inst.SentinelStatefulSet())
+	if err != nil {
+		return nil, err
+	}
+	return &redishealer.SentinelVoters{
+		Pods:         pods,
+		ExpectedSize: int(inst.Spec.Sentinel.Size),
+		Group:        masterGroupName,
+		Password:     password,
+		TLS:          cfg,
+	}, nil
+}
 
-	votes := make(map[string]int, len(candidates))
-	for _, sentinelPod := range sentinelPods.Items {
-		if !k8sutils.IsRedisPodProbeable(&sentinelPod) {
+// linkedStandaloneSentinel returns the RedisSentinel that monitors inst, or nil.
+func (r *Reconciler) linkedStandaloneSentinel(ctx context.Context, inst *rrvb2.RedisReplication) (*rsvb2.RedisSentinel, error) {
+	if r.Client == nil {
+		return nil, fmt.Errorf("cannot look up RedisSentinels without a Kubernetes client")
+	}
+	var sentinels rsvb2.RedisSentinelList
+	if err := r.List(ctx, &sentinels, client.InNamespace(inst.Namespace)); err != nil {
+		return nil, fmt.Errorf("list redis sentinels: %w", err)
+	}
+	var linked *rsvb2.RedisSentinel
+	for i := range sentinels.Items {
+		rs := &sentinels.Items[i]
+		if !rs.DeletionTimestamp.IsZero() || rs.Spec.RedisSentinelConfig == nil || rs.Spec.RedisSentinelConfig.RedisReplicationName != inst.Name {
 			continue
 		}
-		info, err := redisClient.Connect(&redis.ConnectionInfo{
-			Host:      sentinelPod.Status.PodIP,
-			Port:      "26379",
-			Password:  sentinelPassword,
-			TLSConfig: sentinelTLS,
-		}).GetInfoSentinel(ctx)
+		if linked != nil {
+			return nil, fmt.Errorf("multiple active RedisSentinels (%s and %s) reference replication %s", linked.Name, rs.Name, inst.Name)
+		}
+		linked = rs
+	}
+	return linked, nil
+}
+
+func (r *Reconciler) electedCandidate(ctx context.Context, inst *rrvb2.RedisReplication, candidates []string, host string) (string, error) {
+	for _, name := range candidates {
+		pod, err := r.K8sClient.CoreV1().Pods(inst.Namespace).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return "", ctxErr
-			}
-			log.FromContext(ctx).V(1).Info("Failed to read sentinel info, skipping sentinel pod", "pod", sentinelPod.Name, "error", err)
-			continue
+			return "", fmt.Errorf("get pod %s: %w", name, err)
 		}
-		if podName := podByAddress[sentinelReportedMasterHost(info)]; podName != "" {
-			votes[podName]++
+		if redishealer.SentinelHostMatchesPod(host, inst.Namespace, pod) {
+			return name, nil
 		}
 	}
-
-	quorum := int(inst.Spec.Sentinel.Size/2) + 1
-	for _, podName := range candidates {
-		if votes[podName] >= quorum {
-			return podName, nil
-		}
-	}
-	return "", nil
-}
-
-func sentinelReportedMasterHost(info *redis.InfoSentinelResult) string {
-	if info == nil {
-		return ""
-	}
-	for _, master := range info.Masters {
-		if master.Name == masterGroupName {
-			return sentinelAddressHost(master.Address)
-		}
-	}
-	return ""
-}
-
-func sentinelAddressHost(address string) string {
-	if host, _, err := net.SplitHostPort(address); err == nil {
-		return host
-	}
-	if i := strings.LastIndex(address, ":"); i >= 0 {
-		return strings.Trim(address[:i], "[]")
-	}
-	return address
+	return "", fmt.Errorf("%w: no observed master matches %s", redishealer.ErrElectedMasterUnverified, host)
 }
 
 func (r *Reconciler) sentinelPassword(ctx context.Context, inst *rrvb2.RedisReplication) (string, error) {
-	return r.secretPassword(ctx, inst.Namespace, inst.Spec.Sentinel.ExistingPasswordSecret)
+	return redishealer.GetRawPassword(ctx, r.K8sClient, inst.Namespace, inst.Spec.Sentinel.ExistingPasswordSecret)
 }
 
 // sentinelTLSConfig returns the client TLS config for operator connections to
@@ -375,18 +437,7 @@ func (r *Reconciler) sentinelTLSConfig(ctx context.Context, inst *rrvb2.RedisRep
 }
 
 func (r *Reconciler) masterPassword(ctx context.Context, inst *rrvb2.RedisReplication) (string, error) {
-	return r.secretPassword(ctx, inst.Namespace, inst.Spec.KubernetesConfig.ExistingPasswordSecret)
-}
-
-func (r *Reconciler) secretPassword(ctx context.Context, namespace string, ref *commonapi.ExistingPasswordSecret) (string, error) {
-	if ref == nil {
-		return "", nil
-	}
-	secret, err := r.K8sClient.CoreV1().Secrets(namespace).Get(ctx, *ref.Name, metav1.GetOptions{})
-	if err != nil {
-		return "", err
-	}
-	return string(secret.Data[*ref.Key]), nil
+	return redishealer.GetPassword(ctx, r.K8sClient, inst.Namespace, inst.Spec.KubernetesConfig.ExistingPasswordSecret)
 }
 
 func replicationPodHostname(inst *rrvb2.RedisReplication, podName string) string {

@@ -6,6 +6,8 @@ apiVersion: chainsaw.kyverno.io/v1alpha1
 kind: Test
 metadata:
   name: expand-external-config-redis-standalone
+  labels:
+    e2e.redis.opstreelabs.in/scope: standalone
 spec:
   timeouts:
     apply: 30s
