@@ -148,6 +148,8 @@ func getService(ctx context.Context, k8sClient kubernetes.Interface, namespace s
 
 // CreateOrUpdateService method will create or update Redis service
 func CreateOrUpdateService(ctx context.Context, namespace string, serviceMeta metav1.ObjectMeta, ownerDef metav1.OwnerReference, epp exporterPortProvider, headless bool, serviceType string, port int, cl kubernetes.Interface, extra ...corev1.ServicePort) error {
+	// Callers may share one annotations map between Services, and it is modified below.
+	serviceMeta.Annotations = maps.Copy(serviceMeta.Annotations)
 	serviceDef := generateServiceDef(serviceMeta, epp, ownerDef, headless, serviceType, port, extra...)
 	storedService, err := getService(ctx, cl, namespace, serviceMeta.GetName())
 	if err != nil {
@@ -186,9 +188,8 @@ func patchService(ctx context.Context, storedService *corev1.Service, newService
 	if !patchResult.IsEmpty() {
 		log.FromContext(ctx).V(1).Info("Changes in service Detected, Updating...", "patch", string(patchResult.Patch))
 
-		maps.MergePreservingExistingKeys(newService.Annotations, storedService.Annotations)
 		// util.MergePreservingExistingKeys(newService.Labels, storedService.Labels)
-		if err := patch.DefaultAnnotator.SetLastAppliedAnnotation(newService); err != nil {
+		if err := setLastAppliedAndMergeAnnotations(storedService, newService); err != nil {
 			log.FromContext(ctx).Error(err, "Unable to patch redis service with comparison object")
 			return err
 		}
