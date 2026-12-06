@@ -21,8 +21,11 @@ import (
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	apimachinerytypes "k8s.io/apimachinery/pkg/types"
 	k8sClientFake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 )
 
@@ -459,199 +462,44 @@ func TestPreStopWaitSeconds(t *testing.T) {
 }
 
 func TestGetVolumeMount(t *testing.T) {
-	tests := []struct {
-		name               string
-		persistenceEnabled *bool
-		clusterMode        bool
-		nodeConfVolume     bool
-		externalConfig     *string
-		mountpath          []corev1.VolumeMount
-		tlsConfig          *common.TLSConfig
-		aclConfig          *common.ACLConfig
-		expectedMounts     []corev1.VolumeMount
+	data := corev1.VolumeMount{Name: "persistent-volume", MountPath: "/data"}
+	node := corev1.VolumeMount{Name: "node-conf", MountPath: "/node-conf"}
+	config := corev1.VolumeMount{Name: "external-config", MountPath: "/etc/redis/external.conf.d"}
+	tls := corev1.VolumeMount{Name: "tls-certs", MountPath: "/tls", ReadOnly: true}
+	secret := corev1.VolumeMount{Name: "acl-secret", MountPath: "/etc/redis/user.acl", SubPath: "user.acl"}
+	pvc := corev1.VolumeMount{Name: "acl-pvc", MountPath: "/data/redis"}
+	additional := corev1.VolumeMount{Name: "additional-mount", MountPath: "/additional"}
+	mounts := []corev1.VolumeMount{additional}
+	aclSecret := &common.ACLConfig{Secret: &corev1.SecretVolumeSource{SecretName: "acl-secret"}}
+	aclPVC := &common.ACLConfig{PersistentVolumeClaim: ptr.To("acl-pvc")}
+	for _, tt := range []struct {
+		name              string
+		persistence       *bool
+		cluster, nodeConf bool
+		external          *string
+		mounts            []corev1.VolumeMount
+		tls               *common.TLSConfig
+		acl               *common.ACLConfig
+		want              []corev1.VolumeMount
 	}{
+		{name: "all disabled"},
+		{name: "persistent cluster", persistence: ptr.To(true), cluster: true, nodeConf: true, want: []corev1.VolumeMount{data, node}},
+		{name: "cluster with external config", persistence: ptr.To(true), cluster: true, external: ptr.To("some-config"), want: []corev1.VolumeMount{data, config}},
+		{name: "node config outside cluster", persistence: ptr.To(true), nodeConf: true, mounts: mounts, want: []corev1.VolumeMount{data, additional}},
+		{name: "TLS only", tls: &common.TLSConfig{}, want: []corev1.VolumeMount{tls}},
+		{name: "ACL secret", acl: aclSecret, want: []corev1.VolumeMount{secret}},
+		{name: "ACL PVC", acl: aclPVC, want: []corev1.VolumeMount{pvc}},
 		{
-			name:               "1. All false or nil",
-			persistenceEnabled: nil,
-			clusterMode:        false,
-			nodeConfVolume:     false,
-			externalConfig:     nil,
-			mountpath:          []corev1.VolumeMount{},
-			tlsConfig:          nil,
-			aclConfig:          nil,
-			expectedMounts:     []corev1.VolumeMount{},
+			name: "cluster with TLS and ACL", persistence: ptr.To(true), cluster: true, nodeConf: true, mounts: mounts, tls: &common.TLSConfig{}, acl: aclSecret,
+			want: []corev1.VolumeMount{data, node, tls, secret, additional},
 		},
-		{
-			name:               "2. Persistence enabled with cluster mode and node conf",
-			persistenceEnabled: ptr.To(true),
-			clusterMode:        true,
-			nodeConfVolume:     true,
-			externalConfig:     nil,
-			mountpath:          []corev1.VolumeMount{},
-			tlsConfig:          nil,
-			aclConfig:          nil,
-			expectedMounts: []corev1.VolumeMount{
-				{
-					Name:      "persistent-volume",
-					MountPath: "/data",
-				},
-				{
-					Name:      "node-conf",
-					MountPath: "/node-conf",
-				},
-			},
-		},
-		{
-			name:               "3. Persistence enabled with cluster mode and external config",
-			persistenceEnabled: ptr.To(true),
-			clusterMode:        true,
-			nodeConfVolume:     false,
-			externalConfig:     ptr.To("some-config"),
-			mountpath:          []corev1.VolumeMount{},
-			tlsConfig:          nil,
-			aclConfig:          nil,
-			expectedMounts: []corev1.VolumeMount{
-				{
-					Name:      "persistent-volume",
-					MountPath: "/data",
-				},
-				{
-					Name:      "external-config",
-					MountPath: "/etc/redis/external.conf.d",
-				},
-			},
-		},
-		{
-			name:               "4. Persistence enabled, cluster mode false, node conf true, no tls/acl, with mountpath",
-			persistenceEnabled: ptr.To(true),
-			clusterMode:        false,
-			nodeConfVolume:     true,
-			externalConfig:     nil,
-			mountpath: []corev1.VolumeMount{
-				{
-					Name:      "additional-mount",
-					MountPath: "/additional",
-				},
-			},
-			tlsConfig:      nil,
-			aclConfig:      nil,
-			expectedMounts: []corev1.VolumeMount{{Name: "persistent-volume", MountPath: "/data"}, {Name: "additional-mount", MountPath: "/additional"}},
-		},
-		{
-			name:               "5. Only tls enabled",
-			persistenceEnabled: nil,
-			clusterMode:        false,
-			nodeConfVolume:     false,
-			externalConfig:     nil,
-			mountpath:          []corev1.VolumeMount{},
-			tlsConfig:          &common.TLSConfig{},
-			aclConfig:          nil,
-			expectedMounts:     []corev1.VolumeMount{{Name: "tls-certs", MountPath: "/tls", ReadOnly: true}},
-		},
-		{
-			name:               "6. Only acl enabled (secret)",
-			persistenceEnabled: nil,
-			clusterMode:        false,
-			nodeConfVolume:     false,
-			externalConfig:     nil,
-			mountpath:          []corev1.VolumeMount{},
-			tlsConfig:          nil,
-			aclConfig: &common.ACLConfig{
-				Secret: &corev1.SecretVolumeSource{SecretName: "acl-secret"},
-			},
-			expectedMounts: []corev1.VolumeMount{
-				{Name: "acl-secret", MountPath: "/etc/redis/user.acl", SubPath: "user.acl"},
-			},
-		},
-		{
-			name:               "6b. Only acl enabled (PVC)",
-			persistenceEnabled: nil,
-			clusterMode:        false,
-			nodeConfVolume:     false,
-			externalConfig:     nil,
-			mountpath:          []corev1.VolumeMount{},
-			tlsConfig:          nil,
-			aclConfig: &common.ACLConfig{
-				PersistentVolumeClaim: ptr.To("acl-pvc"),
-			},
-			expectedMounts: []corev1.VolumeMount{
-				{Name: "acl-pvc", MountPath: "/data/redis"},
-			},
-		},
-		{
-			name:               "7. Everything enabled except externalConfig",
-			persistenceEnabled: ptr.To(true),
-			clusterMode:        true,
-			nodeConfVolume:     true,
-			externalConfig:     nil,
-			mountpath: []corev1.VolumeMount{
-				{
-					Name:      "additional-mount",
-					MountPath: "/additional",
-				},
-			},
-			tlsConfig: &common.TLSConfig{},
-			aclConfig: &common.ACLConfig{
-				Secret: &corev1.SecretVolumeSource{SecretName: "acl-secret"},
-			},
-			expectedMounts: []corev1.VolumeMount{
-				{Name: "persistent-volume", MountPath: "/data"},
-				{Name: "node-conf", MountPath: "/node-conf"},
-				{Name: "tls-certs", MountPath: "/tls", ReadOnly: true},
-				{Name: "acl-secret", MountPath: "/etc/redis/user.acl", SubPath: "user.acl"},
-				{Name: "additional-mount", MountPath: "/additional"},
-			},
-		},
-		{
-			name:               "8. Only externalConfig enabled",
-			persistenceEnabled: nil,
-			clusterMode:        false,
-			nodeConfVolume:     false,
-			externalConfig:     ptr.To("some-config"),
-			mountpath:          []corev1.VolumeMount{},
-			tlsConfig:          nil,
-			aclConfig:          nil,
-			expectedMounts:     []corev1.VolumeMount{{Name: "external-config", MountPath: "/etc/redis/external.conf.d"}},
-		},
-		{
-			name:               "9. Persistence enabled, cluster mode true, node conf true, only acl enabled",
-			persistenceEnabled: ptr.To(true),
-			clusterMode:        true,
-			nodeConfVolume:     true,
-			externalConfig:     nil,
-			mountpath:          []corev1.VolumeMount{},
-			tlsConfig:          nil,
-			aclConfig: &common.ACLConfig{
-				Secret: &corev1.SecretVolumeSource{SecretName: "acl-secret"},
-			},
-			expectedMounts: []corev1.VolumeMount{
-				{Name: "persistent-volume", MountPath: "/data"},
-				{Name: "node-conf", MountPath: "/node-conf"},
-				{Name: "acl-secret", MountPath: "/etc/redis/user.acl", SubPath: "user.acl"},
-			},
-		},
-		{
-			name:               "10. Persistence enabled, cluster mode false, node conf false, only tls enabled with mountpath",
-			persistenceEnabled: ptr.To(true),
-			clusterMode:        false,
-			nodeConfVolume:     false,
-			externalConfig:     nil,
-			mountpath: []corev1.VolumeMount{
-				{
-					Name:      "additional-mount",
-					MountPath: "/additional",
-				},
-			},
-			tlsConfig:      &common.TLSConfig{},
-			aclConfig:      nil,
-			expectedMounts: []corev1.VolumeMount{{Name: "persistent-volume", MountPath: "/data"}, {Name: "tls-certs", MountPath: "/tls", ReadOnly: true}, {Name: "additional-mount", MountPath: "/additional"}},
-		},
-	}
-
-	for _, tt := range tests {
+		{name: "external config only", external: ptr.To("some-config"), want: []corev1.VolumeMount{config}},
+		{name: "persistent cluster with ACL", persistence: ptr.To(true), cluster: true, nodeConf: true, acl: aclSecret, want: []corev1.VolumeMount{data, node, secret}},
+		{name: "persistent with TLS", persistence: ptr.To(true), mounts: mounts, tls: &common.TLSConfig{}, want: []corev1.VolumeMount{data, tls, additional}},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got := getVolumeMount("persistent-volume", tt.persistenceEnabled, tt.clusterMode, tt.nodeConfVolume, tt.externalConfig, tt.mountpath, tt.tlsConfig, tt.aclConfig)
-			assert.ElementsMatch(t, tt.expectedMounts, got)
+			got := getVolumeMount("persistent-volume", tt.persistence, tt.cluster, tt.nodeConf, tt.external, tt.mounts, tt.tls, tt.acl)
+			assert.ElementsMatch(t, tt.want, got)
 		})
 	}
 }
@@ -747,435 +595,137 @@ func Test_createStatefulSet(t *testing.T) {
 }
 
 func TestUpdateStatefulSet(t *testing.T) {
-	tests := []struct {
-		name              string
-		existingStsSpec   appsv1.StatefulSetSpec
-		updatedStsSpec    appsv1.StatefulSetSpec
-		recreateSts       bool
-		deletePropagation metav1.DeletionPropagation
-		stsPresent        bool
-		expectErr         error
-	}{
-		{
-			name: "Update StatefulSet without recreate in existing Statefulset",
-			existingStsSpec: appsv1.StatefulSetSpec{
-				Replicas: ptr.To(int32(3)),
-			},
-			updatedStsSpec: appsv1.StatefulSetSpec{
-				Replicas: ptr.To(int32(5)),
-			},
-			recreateSts: false,
-			stsPresent:  true,
-		},
-		{
-			name: "Update StatefulSet with recreate in existing Statefulset",
-			existingStsSpec: appsv1.StatefulSetSpec{
-				Replicas: ptr.To(int32(2)),
-			},
-			updatedStsSpec: appsv1.StatefulSetSpec{
-				Replicas: ptr.To(int32(4)),
-			},
-			recreateSts: true,
-			stsPresent:  true,
-		},
-		{
-			name: "Update StatefulSet without recreate StatefulSet is not present",
-			existingStsSpec: appsv1.StatefulSetSpec{
-				Replicas: ptr.To(int32(2)),
-			},
-			updatedStsSpec: appsv1.StatefulSetSpec{
-				Replicas: ptr.To(int32(4)),
-			},
-			recreateSts: false,
-			stsPresent:  false,
-			expectErr:   kerrors.NewNotFound(schema.GroupResource{Group: "apps", Resource: "statefulsets"}, "test-sts"),
-		},
-		{
-			name: "Update StatefulSet without recreate StatefulSet",
-			existingStsSpec: appsv1.StatefulSetSpec{
-				Template: corev1.PodTemplateSpec{
-					ObjectMeta: metav1.ObjectMeta{
-						Labels: map[string]string{
-							"name": "redis",
-						},
-					},
-				},
-			},
-			updatedStsSpec: appsv1.StatefulSetSpec{
-				Template: corev1.PodTemplateSpec{
-					ObjectMeta: metav1.ObjectMeta{
-						Labels: map[string]string{
-							"name": "redis-standalone",
-						},
-					},
-				},
-			},
-			recreateSts: false,
-			stsPresent:  true,
-		},
-		{
-			name: "Update StatefulSet failed with Invalid Reason",
-			existingStsSpec: appsv1.StatefulSetSpec{
-				Replicas: ptr.To(int32(2)),
-			},
-			updatedStsSpec: appsv1.StatefulSetSpec{
-				Replicas: ptr.To(int32(4)),
-			},
-			recreateSts: true,
-			stsPresent:  false,
-			expectErr:   kerrors.NewNotFound(schema.GroupResource{Group: "apps", Resource: "statefulsets"}, "test-sts"),
-		},
+	replicas := func(n int32) appsv1.StatefulSetSpec { return appsv1.StatefulSetSpec{Replicas: &n} }
+	withLabel := func(value string) appsv1.StatefulSetSpec {
+		return appsv1.StatefulSetSpec{Template: corev1.PodTemplateSpec{
+			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"name": value}},
+		}}
 	}
-
-	assert := assert.New(t)
-
-	for i := range tests {
-		test := tests[i]
-		t.Run(test.name, func(t *testing.T) {
-			existingSts := appsv1.StatefulSet{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-sts",
-					Namespace: "test-ns",
-				},
-				Spec: *test.existingStsSpec.DeepCopy(),
+	for _, tt := range []struct {
+		name              string
+		stored, desired   appsv1.StatefulSetSpec
+		recreate, present bool
+	}{
+		{"update replicas", replicas(3), replicas(5), false, true},
+		{"update replicas with recreation enabled", replicas(2), replicas(4), true, true},
+		{"missing StatefulSet", replicas(2), replicas(4), false, false},
+		{"update labels", withLabel("redis"), withLabel("redis-standalone"), false, true},
+		{"missing StatefulSet with recreation enabled", replicas(2), replicas(4), true, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			meta := metav1.ObjectMeta{Name: "test-sts", Namespace: "test-ns"}
+			stored := &appsv1.StatefulSet{ObjectMeta: meta, Spec: tt.stored}
+			desired := &appsv1.StatefulSet{ObjectMeta: meta, Spec: tt.desired}
+			var objects []runtime.Object
+			if tt.present {
+				objects = append(objects, stored)
 			}
-			updatedSts := appsv1.StatefulSet{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-sts",
-					Namespace: "test-ns",
-				},
-				Spec: *test.updatedStsSpec.DeepCopy(),
+			client := k8sClientFake.NewSimpleClientset(objects...)
+			var propagation metav1.DeletionPropagation
+			err := updateStatefulSet(t.Context(), client, meta.Namespace, desired, tt.recreate, &propagation)
+			if !tt.present {
+				assert.Equal(t, kerrors.NewNotFound(schema.GroupResource{Group: "apps", Resource: "statefulsets"}, meta.Name), err)
+				return
 			}
-			var client *k8sClientFake.Clientset
-			if test.stsPresent {
-				client = k8sClientFake.NewSimpleClientset(existingSts.DeepCopyObject())
-			} else {
-				client = k8sClientFake.NewSimpleClientset()
-			}
-			err := updateStatefulSet(context.TODO(), client, updatedSts.GetNamespace(), &updatedSts, test.recreateSts, &test.deletePropagation)
-			if test.expectErr != nil {
-				assert.Error(err, "Expected Error while updating Statefulset")
-				assert.Equal(test.expectErr, err)
-			} else {
-				assert.NoError(err, "Error while updating Statefulset")
-			}
-			if err == nil {
-				getUpdatedSts, err := client.AppsV1().StatefulSets(updatedSts.GetNamespace()).Get(context.TODO(), updatedSts.GetName(), metav1.GetOptions{})
-				assert.NoError(err, "Error getting Updted StatefulSet")
-				assert.NotEqual(getUpdatedSts.DeepCopy(), existingSts.DeepCopy(), "StatefulSet not updated")
-			}
+			require.NoError(t, err)
+			got, err := client.AppsV1().StatefulSets(meta.Namespace).Get(t.Context(), meta.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, tt.desired, got.Spec)
 		})
 	}
 }
 
 func TestCreateOrUpdateStateFul(t *testing.T) {
-	tests := []struct {
-		name                string
-		stsParams           statefulSetParameters
-		stsOwnerDef         metav1.OwnerReference
-		initContainerParams initContainerParameters
-		containerParams     containerParameters
-		sidecar             *[]common.Sidecar
-		existingStatefulSet appsv1.StatefulSetSpec
-		updatedStatefulSet  appsv1.StatefulSetSpec
-		stsPresent          bool
-		expectErr           error
+	sidecars := []common.Sidecar{{Name: "redis-sidecare", Command: []string{"/bin/bash", "-c", "/app/restore.bash"}}}
+	for _, tt := range []struct {
+		name     string
+		present  bool
+		sidecars []common.Sidecar
 	}{
-		{
-			name: "Test1_Create_Statefulset",
-			stsParams: statefulSetParameters{
-				Replicas: ptr.To(int32(4)),
-			},
-			stsOwnerDef: metav1.OwnerReference{
-				Name: "test-sts",
-			},
-			initContainerParams: initContainerParameters{
-				Image: "redis-init:latest",
-			},
-			containerParams: containerParameters{
-				Image: "redis:latest",
-				ReadinessProbe: &corev1.Probe{
-					InitialDelaySeconds: int32(5),
-				},
-				LivenessProbe: &corev1.Probe{
-					InitialDelaySeconds: int32(5),
-				},
-			},
-			sidecar: &[]common.Sidecar{
-				{
-					Name:    "redis-sidecare",
-					Command: []string{"/bin/bash", "-c", "/app/restore.bash"},
-				},
-			},
-			existingStatefulSet: appsv1.StatefulSetSpec{
-				Replicas: ptr.To(int32(4)),
-			},
-			stsPresent: false,
-		},
-		{
-			name: "Test2_udpate_Statefulset",
-			stsParams: statefulSetParameters{
-				Replicas: ptr.To(int32(4)),
-			},
-			stsOwnerDef: metav1.OwnerReference{
-				Name: "test-sts",
-			},
-			initContainerParams: initContainerParameters{
-				Image: "redis-init:latest",
-			},
-			containerParams: containerParameters{
-				Image: "redis:latest",
-				ReadinessProbe: &corev1.Probe{
-					InitialDelaySeconds: int32(5),
-				},
-				LivenessProbe: &corev1.Probe{
-					InitialDelaySeconds: int32(5),
-				},
-			},
-			sidecar: &[]common.Sidecar{
-				{
-					Name:    "redis-sidecare",
-					Command: []string{"/bin/bash", "-c", "/app/restore.bash"},
-				},
-			},
-			existingStatefulSet: appsv1.StatefulSetSpec{
-				Replicas: ptr.To(int32(4)),
-			},
-			updatedStatefulSet: appsv1.StatefulSetSpec{
-				Replicas: ptr.To(int32(6)),
-			},
-			stsPresent: true,
-		},
-		{
-			name: "Test3_Create_Statefulset_With_Error",
-			stsParams: statefulSetParameters{
-				Replicas: ptr.To(int32(4)),
-			},
-			stsOwnerDef: metav1.OwnerReference{
-				Name: "test-sts",
-			},
-			initContainerParams: initContainerParameters{
-				Image: "redis-init:latest",
-			},
-			containerParams: containerParameters{
-				Image: "redis:latest",
-				ReadinessProbe: &corev1.Probe{
-					InitialDelaySeconds: int32(5),
-				},
-				LivenessProbe: &corev1.Probe{
-					InitialDelaySeconds: int32(5),
-				},
-			},
-			sidecar: &[]common.Sidecar{},
-			existingStatefulSet: appsv1.StatefulSetSpec{
-				Replicas: ptr.To(int32(4)),
-			},
-			updatedStatefulSet: appsv1.StatefulSetSpec{
-				Replicas: ptr.To(int32(-6)),
-			},
-			stsPresent: false,
-			expectErr:  kerrors.NewBadRequest("Invalid Value of Replicas"),
-		},
-	}
-
-	assert := assert.New(t)
-
-	for i := range tests {
-		test := tests[i]
-		t.Run(test.name, func(t *testing.T) {
-			var client *k8sClientFake.Clientset
-
-			if test.stsPresent {
-				existingSts := appsv1.StatefulSet{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "test-sts",
-						Namespace: "test-ns",
-					},
-					Spec: *test.existingStatefulSet.DeepCopy(),
-				}
-
-				updatedSts := appsv1.StatefulSet{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "test-sts",
-						Namespace: "test-ns",
-					},
-					Spec: *test.updatedStatefulSet.DeepCopy(),
-				}
-				if test.stsPresent {
-					client = k8sClientFake.NewSimpleClientset(existingSts.DeepCopy())
-				} else {
-					client = k8sClientFake.NewSimpleClientset()
-				}
-				err := CreateOrUpdateStateFul(context.TODO(), client, updatedSts.GetNamespace(), updatedSts.ObjectMeta, test.stsParams, test.stsOwnerDef, test.initContainerParams, test.containerParams, test.sidecar)
-				if test.expectErr != nil {
-					assert.Error(err, "Expected Error while updating Statefulset")
-					assert.Equal(test.expectErr, err)
-				} else {
-					assert.NoError(err, "Error while updating Statefulset")
-				}
-				if err == nil {
-					getUpdatedSts, err := client.AppsV1().StatefulSets(updatedSts.GetNamespace()).Get(context.TODO(), updatedSts.GetName(), metav1.GetOptions{})
-					assert.NoError(err)
-					assert.NotEqual(getUpdatedSts.DeepCopy(), existingSts.DeepCopy(), "StatefulSet Updated")
-				}
-			} else {
-				updatedSts := appsv1.StatefulSet{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "test-sts",
-						Namespace: "",
-					},
-					Spec: *test.updatedStatefulSet.DeepCopy(),
-				}
-
-				client = k8sClientFake.NewSimpleClientset()
-
-				err := CreateOrUpdateStateFul(context.TODO(), client, updatedSts.GetNamespace(), updatedSts.ObjectMeta, test.stsParams, test.stsOwnerDef, test.initContainerParams, test.containerParams, test.sidecar)
-				assert.Nil(err)
+		{"create", false, sidecars},
+		{"update", true, sidecars},
+		{"create without sidecars", false, []common.Sidecar{}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			meta := metav1.ObjectMeta{Name: "test-sts"}
+			var objects []runtime.Object
+			if tt.present {
+				meta.Namespace = "test-ns"
+				objects = append(objects, &appsv1.StatefulSet{
+					ObjectMeta: meta, Spec: appsv1.StatefulSetSpec{Replicas: ptr.To[int32](4)},
+				})
 			}
+			client := k8sClientFake.NewSimpleClientset(objects...)
+			params := containerParameters{
+				Image:          "redis:latest",
+				ReadinessProbe: &corev1.Probe{InitialDelaySeconds: 5},
+				LivenessProbe:  &corev1.Probe{InitialDelaySeconds: 5},
+			}
+			err := CreateOrUpdateStateFul(t.Context(), client, meta.Namespace, meta,
+				statefulSetParameters{Replicas: ptr.To[int32](4)}, metav1.OwnerReference{Name: meta.Name},
+				initContainerParameters{Image: "redis-init:latest"}, params, &tt.sidecars)
+			require.NoError(t, err)
+			got, err := client.AppsV1().StatefulSets(meta.Namespace).Get(t.Context(), meta.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.Len(t, got.Spec.Template.Spec.Containers, 1+len(tt.sidecars))
+			assert.Equal(t, params.Image, got.Spec.Template.Spec.Containers[0].Image)
 		})
 	}
 }
 
 func TestCreateOrUpdateResizingPVC(t *testing.T) {
-	tests := []struct {
-		name                     string
-		startingPVCSize          string
-		newPVCSize               string
-		recreateStatefulSet      bool
-		expectedVCTUpdate        bool
-		expectedAnnotationUpdate bool
-		expectErr                error
+	for _, tt := range []struct {
+		name, newSize                  string
+		recreate, wantAnnotationUpdate bool
+		wantTemplateSize               string
 	}{
-		{
-			name:                     "NoPVCSizeChangeResultsInNoSTSUpdate",
-			startingPVCSize:          "2Gi",
-			newPVCSize:               "2Gi",
-			recreateStatefulSet:      true,
-			expectedVCTUpdate:        false,
-			expectedAnnotationUpdate: false,
-			expectErr:                nil,
-		},
-		{
-			name:                     "NoPVCSizeChangeResultsInNoSTSUpdate_2",
-			startingPVCSize:          "2Gi",
-			newPVCSize:               "2Gi",
-			recreateStatefulSet:      false,
-			expectedVCTUpdate:        false,
-			expectedAnnotationUpdate: false,
-			expectErr:                nil,
-		},
-		{
-			name:                     "PVCSizeChangeResultsInSTSUpdate",
-			startingPVCSize:          "2Gi",
-			newPVCSize:               "3Gi",
-			recreateStatefulSet:      true,
-			expectedVCTUpdate:        true,
-			expectedAnnotationUpdate: true,
-			expectErr:                nil,
-		},
-		{
-			name:                     "PVCResizeChangesAnnotationOnlyIfRecreateNotEnabled",
-			startingPVCSize:          "2Gi",
-			newPVCSize:               "3Gi",
-			recreateStatefulSet:      false,
-			expectedVCTUpdate:        false,
-			expectedAnnotationUpdate: true,
-			expectErr:                nil,
-		},
-	}
-
-	stsOwnerDef := metav1.OwnerReference{
-		Name:       "test-sts",
-		Kind:       "StatefulSet",
-		APIVersion: "apps/v1",
-		UID:        "12345",
-	}
-	initContainerParams := initContainerParameters{Image: "redis-init:latest"}
-	containerParams := containerParameters{
-		PersistenceEnabled: ptr.To(true),
-	}
-	sidecar := &[]common.Sidecar{}
-	objMeta := metav1.ObjectMeta{
-		Name:      "test-sts",
-		Namespace: "test-ns",
-		UID:       "12345",
-	}
-
-	for i := range tests {
-		test := tests[i]
-		t.Run(test.name, func(t *testing.T) {
-			stsParams := statefulSetParameters{
-				Replicas:            ptr.To(int32(4)),
-				RecreateStatefulSet: test.recreateStatefulSet,
-				NodeConfVolume:      true,
-				NodeConfPersistentVolumeClaim: corev1.PersistentVolumeClaim{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: "node-conf",
-						Annotations: map[string]string{
-							"redis.opstreelabs.in":       "true",
-							"redis.opstreelabs.instance": "test-sts",
-						},
-					},
-					Spec: corev1.PersistentVolumeClaimSpec{
-						Resources: corev1.VolumeResourceRequirements{
-							Requests: corev1.ResourceList{
-								corev1.ResourceStorage: resource.MustParse("1Gi"),
-							},
-						},
-					},
-				},
-				PersistentVolumeClaim: corev1.PersistentVolumeClaim{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: objMeta.Name,
-						Annotations: map[string]string{
-							"redis.opstreelabs.in":       "true",
-							"redis.opstreelabs.instance": "test-sts",
-						},
-					},
-					Spec: corev1.PersistentVolumeClaimSpec{
-						Resources: corev1.VolumeResourceRequirements{
-							Requests: corev1.ResourceList{
-								corev1.ResourceStorage: resource.MustParse(test.startingPVCSize),
-							},
-						},
-					},
-				},
+		{"NoPVCSizeChangeResultsInNoSTSUpdate", "2Gi", true, false, "2Gi"},
+		{"NoPVCSizeChangeResultsInNoSTSUpdate_2", "2Gi", false, false, "2Gi"},
+		{"PVCSizeChangeResultsInSTSUpdate", "3Gi", true, true, "3Gi"},
+		{"PVCResizeChangesAnnotationOnlyIfRecreateNotEnabled", "3Gi", false, true, "2Gi"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			meta := metav1.ObjectMeta{Name: "test-sts", Namespace: "test-ns", UID: "12345"}
+			owner := metav1.OwnerReference{Name: meta.Name, Kind: "StatefulSet", APIVersion: "apps/v1", UID: meta.UID}
+			params := statefulSetParameters{
+				Replicas: ptr.To[int32](4), RecreateStatefulSet: tt.recreate, NodeConfVolume: true,
+				NodeConfPersistentVolumeClaim: resizeTestClaim("node-conf", "1Gi"),
+				PersistentVolumeClaim:         resizeTestClaim(meta.Name, "2Gi"),
 			}
 			client := k8sClientFake.NewSimpleClientset()
-			// create the STS with the initial params and PVC so that we know there shouldn't be any other differences
-			err := CreateOrUpdateStateFul(context.Background(), client, objMeta.Namespace, objMeta,
-				stsParams, stsOwnerDef, initContainerParams, containerParams, sidecar)
-			require.NoError(t, err, "Error while creating Statefulset")
-			getCreatedSts, err := client.AppsV1().StatefulSets(objMeta.Namespace).Get(context.Background(), objMeta.Name, metav1.GetOptions{})
-			require.NoError(t, err, "Error getting StatefulSet")
-
-			// only change the PVC sizes from the original request to create the STS
-			stsParams.PersistentVolumeClaim.Spec.Resources.Requests[corev1.ResourceStorage] = resource.MustParse(test.newPVCSize)
-
-			err = CreateOrUpdateStateFul(context.Background(), client, objMeta.Namespace, objMeta,
-				stsParams, stsOwnerDef, initContainerParams, containerParams, sidecar)
-
-			if test.expectErr != nil {
-				require.Error(t, err, "Expected Error while updating Statefulset")
-				require.Equal(t, test.expectErr, err)
-				getUpdatedSts, err := client.AppsV1().StatefulSets(objMeta.Namespace).Get(context.Background(), objMeta.Name, metav1.GetOptions{})
-				require.NoError(t, err, "Error getting StatefulSet")
-				require.Equal(t, getCreatedSts, getUpdatedSts)
-			} else {
-				require.NoError(t, err, "Error while updating Statefulset")
-				getUpdatedSts, err := client.AppsV1().StatefulSets(objMeta.Namespace).Get(context.Background(), objMeta.Name, metav1.GetOptions{})
+			reconcile := func() {
+				t.Helper()
+				err := CreateOrUpdateStateFul(t.Context(), client, meta.Namespace, meta, params, owner,
+					initContainerParameters{Image: "redis-init:latest"}, containerParameters{PersistenceEnabled: ptr.To(true)}, &[]common.Sidecar{})
 				require.NoError(t, err)
-				if test.expectedAnnotationUpdate {
-					expected := resource.MustParse(test.newPVCSize)
-					require.Equal(t, strconv.FormatInt(expected.Value(), 10), getUpdatedSts.Annotations["storageCapacity"])
-				}
-				if test.expectedVCTUpdate {
-					require.Equal(t, resource.MustParse(test.newPVCSize), getUpdatedSts.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests[corev1.ResourceStorage])
-				} else {
-					require.Equal(t, resource.MustParse(test.startingPVCSize), getUpdatedSts.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests[corev1.ResourceStorage])
-				}
 			}
+			reconcile()
+			sets := client.AppsV1().StatefulSets(meta.Namespace)
+			created, err := sets.Get(t.Context(), meta.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			size := resource.MustParse(tt.newSize)
+			params.PersistentVolumeClaim.Spec.Resources.Requests[corev1.ResourceStorage] = size
+			reconcile()
+			got, err := sets.Get(t.Context(), meta.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			wantCapacity := created.Annotations["storageCapacity"]
+			if tt.wantAnnotationUpdate {
+				wantCapacity = strconv.FormatInt(size.Value(), 10)
+			}
+			assert.Equal(t, wantCapacity, got.Annotations["storageCapacity"])
+			assert.Equal(t, resource.MustParse(tt.wantTemplateSize), got.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests[corev1.ResourceStorage])
 		})
+	}
+}
+
+func resizeTestClaim(name, size string) corev1.PersistentVolumeClaim {
+	return corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Annotations: map[string]string{
+			"redis.opstreelabs.in": "true", "redis.opstreelabs.instance": "test-sts",
+		}},
+		Spec: corev1.PersistentVolumeClaimSpec{Resources: corev1.VolumeResourceRequirements{
+			Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse(size)},
+		}},
 	}
 }
 
@@ -1222,591 +772,142 @@ func TestEnableRedisMonitoring(t *testing.T) {
 	}
 }
 
-func TestGenerateContainerDef(t *testing.T) {
-	probe := corev1.Probe{
-		ProbeHandler: corev1.ProbeHandler{
-			Exec: &corev1.ExecAction{
-				Command: []string{"sh", "-ec", redisCLIAuthSanitizer + "\nRESP=\"$(redis-cli -h $(hostname) -p ${REDIS_PORT} ping)\"\n[ \"$RESP\" = \"PONG\" ]"},
-			},
-		},
-	}
-	tests := []struct {
-		name                    string
-		containerName           string
-		containerDef            containerParameters
-		expectedContainerDef    []corev1.Container
-		redisClusterMode        bool
-		containerNodeConfVolume bool
-		containerEnableMetrics  bool
-		containerExternalConfig *string
-		redisClusterVersion     *string
-		containerMountPaths     []corev1.VolumeMount
-		sideCareContainer       []common.Sidecar
-	}{
-		{
-			name:          "redis-1",
-			containerName: "redis",
-			containerDef: containerParameters{
-				Image:              "redis:latest",
-				ImagePullPolicy:    corev1.PullAlways,
-				EnabledPassword:    ptr.To(false),
-				PersistenceEnabled: ptr.To(false),
-				AdditionalEnvVariable: &[]corev1.EnvVar{
-					{
-						Name:  "Add_ENV",
-						Value: "Add_Value",
-					},
-				},
-			},
-			expectedContainerDef: []corev1.Container{
-				{
-					Name:            "redis",
-					Image:           "redis:latest",
-					ImagePullPolicy: corev1.PullAlways,
-					VolumeMounts:    getVolumeMount("redisVolume", ptr.To(false), false, false, nil, []corev1.VolumeMount{}, nil, nil),
-					// Command:         []string{"/bin/bash", "-c", "/app/restore.bash"},
-					Env: []corev1.EnvVar{
-						{
-							Name:  "REDIS_ADDR",
-							Value: "redis://localhost:6379",
-						},
-						{
-							Name:  "REDIS_MAJOR_VERSION",
-							Value: "1.0",
-						},
-						{
-							Name:  "SERVER_MODE",
-							Value: "",
-						},
-						{
-							Name:  "SETUP_MODE",
-							Value: "",
-						},
-						{
-							Name:  "Add_ENV",
-							Value: "Add_Value",
-						},
-					},
-					ReadinessProbe: &probe,
-					LivenessProbe:  &probe,
-				},
-			},
-			redisClusterMode:        false,
-			containerNodeConfVolume: false,
-			containerEnableMetrics:  false,
-			containerExternalConfig: nil,
-			redisClusterVersion:     ptr.To("1.0"),
-			containerMountPaths:     []corev1.VolumeMount{},
-			sideCareContainer:       []common.Sidecar{},
-		},
-		{
-			name:          "redis-2",
-			containerName: "redis",
-			containerDef: containerParameters{
-				Image:              "redis:latest",
-				ImagePullPolicy:    corev1.PullAlways,
-				EnabledPassword:    ptr.To(false),
-				PersistenceEnabled: ptr.To(false),
-				Resources: &corev1.ResourceRequirements{
-					Requests: corev1.ResourceList{
-						corev1.ResourceCPU:    resource.MustParse("250m"),
-						corev1.ResourceMemory: resource.MustParse("64Mi"),
-					},
-					Limits: corev1.ResourceList{
-						corev1.ResourceCPU:    resource.MustParse("500m"),
-						corev1.ResourceMemory: resource.MustParse("128Mi"),
-					},
-				},
-			},
-			expectedContainerDef: []corev1.Container{
-				{
-					Name:            "redis",
-					Image:           "redis:latest",
-					ImagePullPolicy: corev1.PullAlways,
-					VolumeMounts: getVolumeMount("redisVolume", ptr.To(false), false, false, nil, []corev1.VolumeMount{
-						{
-							Name:      "external-config",
-							ReadOnly:  false,
-							MountPath: "/etc/redis/external.conf.d",
-						},
-					}, nil, nil),
-					// Command:         []string{"/bin/bash", "-c", "/app/restore.bash"},
-					Env: []corev1.EnvVar{
-						{
-							Name:  "REDIS_ADDR",
-							Value: "redis://localhost:6379",
-						},
-						{
-							Name:  "REDIS_MAJOR_VERSION",
-							Value: "1.0",
-						},
-						{
-							Name:  "SERVER_MODE",
-							Value: "",
-						},
-						{
-							Name:  "SETUP_MODE",
-							Value: "",
-						},
-					},
-					Resources: corev1.ResourceRequirements{
-						Requests: corev1.ResourceList{
-							corev1.ResourceCPU:    resource.MustParse("250m"),
-							corev1.ResourceMemory: resource.MustParse("64Mi"),
-						},
-						Limits: corev1.ResourceList{
-							corev1.ResourceCPU:    resource.MustParse("500m"),
-							corev1.ResourceMemory: resource.MustParse("128Mi"),
-						},
-					},
-					ReadinessProbe: &probe,
-					LivenessProbe:  &probe,
-				},
-				{
-					Name: "redis-exporter",
-					Ports: []corev1.ContainerPort{
-						{
-							Name:          "redis-exporter",
-							ContainerPort: 9121,
-							Protocol:      corev1.ProtocolTCP,
-						},
-					},
-				},
-				{
-					Name:            "redis-sidecare",
-					Image:           "redis-sidecar:latest",
-					ImagePullPolicy: corev1.PullAlways,
-					Env: []corev1.EnvVar{
-						{
-							Name:  "REDISEXPORTER",
-							Value: "ENVVALUE",
-						},
-					},
-					Resources:    corev1.ResourceRequirements{},
-					VolumeMounts: []corev1.VolumeMount{},
-					Command:      []string{"/bin/bash", "-c", "/app/restore.bash"},
-					Ports: []corev1.ContainerPort{
-						{
-							Name:          "redis-sidecare",
-							ContainerPort: 7000,
-							Protocol:      corev1.ProtocolTCP,
-						},
-					},
-				},
-			},
-			redisClusterMode:        false,
-			containerNodeConfVolume: false,
-			containerEnableMetrics:  true,
-			containerExternalConfig: ptr.To("some-config"),
-			redisClusterVersion:     ptr.To("1.0"),
-			containerMountPaths:     []corev1.VolumeMount{},
-			sideCareContainer: []common.Sidecar{
-				{
-					Name:            "redis-sidecare",
-					Image:           "redis-sidecar:latest",
-					ImagePullPolicy: corev1.PullAlways,
-					EnvVars: &[]corev1.EnvVar{
-						{
-							Name:  "REDISEXPORTER",
-							Value: "ENVVALUE",
-						},
-					},
-					Resources: &corev1.ResourceRequirements{},
-					Volumes:   &[]corev1.VolumeMount{},
-					Command:   []string{"/bin/bash", "-c", "/app/restore.bash"},
-					Ports: &[]corev1.ContainerPort{
-						{
-							Name:          "redis-sidecare",
-							ContainerPort: 7000,
-							Protocol:      corev1.ProtocolTCP,
-						},
-					},
-				},
-			},
-		},
-	}
+func expectedRedisProbe(tlsArgs string) *corev1.Probe {
+	script := redisCLIAuthSanitizer + "\nRESP=\"$(redis-cli -h $(hostname) -p ${REDIS_PORT}" + tlsArgs + " ping)\"\n[ \"$RESP\" = \"PONG\" ]"
+	return &corev1.Probe{ProbeHandler: corev1.ProbeHandler{
+		Exec: &corev1.ExecAction{Command: []string{"sh", "-ec", script}},
+	}}
+}
 
-	for i := range tests {
-		test := tests[i]
-		t.Run(test.name, func(t *testing.T) {
-			containerDef := generateContainerDef(test.containerName, test.containerDef, test.redisClusterMode, test.containerNodeConfVolume, test.containerEnableMetrics, test.containerExternalConfig, test.redisClusterVersion, test.containerMountPaths, test.sideCareContainer)
-			assert.Equal(t, containerDef, test.expectedContainerDef, "Container Configuration")
-		})
+func expectedRedisContainer() corev1.Container {
+	probe := expectedRedisProbe("")
+	return corev1.Container{
+		Name: "redis", Image: "redis:latest", ImagePullPolicy: corev1.PullAlways,
+		Env: []corev1.EnvVar{
+			{Name: "REDIS_ADDR", Value: "redis://localhost:6379"},
+			{Name: "REDIS_MAJOR_VERSION", Value: "1.0"},
+			{Name: "SERVER_MODE"},
+			{Name: "SETUP_MODE"},
+		},
+		ReadinessProbe: probe, LivenessProbe: probe,
 	}
 }
 
-func TestGenerateInitContainerDef(t *testing.T) {
-	tests := []struct {
-		name                     string
-		initContainerName        string
-		initContainerDef         initContainerParameters
-		expectedInitContainerDef []corev1.Container
-		mountPaths               []corev1.VolumeMount
-	}{
-		{
-			name:              "Test1_With_Resources_AdditionalENV",
-			initContainerName: "redis",
-			initContainerDef: initContainerParameters{
-				Enabled:            ptr.To(true),
-				Image:              "redis-init-container:latest",
-				ImagePullPolicy:    corev1.PullAlways,
-				Command:            []string{"/bin/bash", "-c", "/app/restore.bash"},
-				PersistenceEnabled: ptr.To(false),
-				Resources: &corev1.ResourceRequirements{
-					Requests: corev1.ResourceList{
-						corev1.ResourceCPU:    resource.MustParse("220m"),
-						corev1.ResourceMemory: resource.MustParse("500Mi"),
-					},
-					Limits: corev1.ResourceList{
-						corev1.ResourceCPU:    resource.MustParse("250m"),
-						corev1.ResourceMemory: resource.MustParse("500Mi"),
-					},
-				},
-				AdditionalEnvVariable: &[]corev1.EnvVar{
-					{
-						Name:  "TLS_MODE",
-						Value: "true",
-					},
-				},
-			},
-			expectedInitContainerDef: []corev1.Container{
-				{
-					Name:            "initredis",
-					Image:           "redis-init-container:latest",
-					Command:         []string{"/bin/bash", "-c", "/app/restore.bash"},
-					ImagePullPolicy: corev1.PullAlways,
-					VolumeMounts:    getVolumeMount("redisVolume", ptr.To(false), false, false, nil, []corev1.VolumeMount{}, nil, nil),
-					Resources: corev1.ResourceRequirements{
-						Requests: corev1.ResourceList{
-							corev1.ResourceCPU:    resource.MustParse("220m"),
-							corev1.ResourceMemory: resource.MustParse("500Mi"),
-						},
-						Limits: corev1.ResourceList{
-							corev1.ResourceCPU:    resource.MustParse("250m"),
-							corev1.ResourceMemory: resource.MustParse("500Mi"),
-						},
-					},
-					Env: []corev1.EnvVar{
-						{
-							Name:  "TLS_MODE",
-							Value: "true",
-						},
-					},
-				},
-			},
-			mountPaths: []corev1.VolumeMount{},
-		},
-		{
-			name:              "Test2_With_Volume",
-			initContainerName: "redis",
-			initContainerDef: initContainerParameters{
-				Enabled:            ptr.To(true),
-				Image:              "redis-init-container:latest",
-				ImagePullPolicy:    corev1.PullAlways,
-				Command:            []string{"/bin/bash", "-c", "/app/restore.bash"},
-				PersistenceEnabled: ptr.To(true),
-			},
-			expectedInitContainerDef: []corev1.Container{
-				{
-					Name:            "initredis",
-					Image:           "redis-init-container:latest",
-					Command:         []string{"/bin/bash", "-c", "/app/restore.bash"},
-					ImagePullPolicy: corev1.PullAlways,
-					VolumeMounts: getVolumeMount("redis", ptr.To(true), false, false, nil, []corev1.VolumeMount{
-						{
-							Name:      "Redis-1",
-							MountPath: "/data",
-						},
-					}, nil, nil),
-					Env: []corev1.EnvVar{},
-				},
-			},
-			mountPaths: []corev1.VolumeMount{
-				{
-					Name:      "Redis-1",
-					MountPath: "/data",
-				},
-			},
-		},
+func TestGenerateContainerDef(t *testing.T) {
+	extra := corev1.EnvVar{Name: "Add_ENV", Value: "Add_Value"}
+	params := containerParameters{
+		Image: "redis:latest", ImagePullPolicy: corev1.PullAlways,
+		EnabledPassword: ptr.To(false), PersistenceEnabled: ptr.To(false),
+		AdditionalEnvVariable: &[]corev1.EnvVar{extra},
 	}
+	got := generateContainerDef("redis", params, false, false, false, nil, ptr.To("1.0"), nil, nil)
+	want := expectedRedisContainer()
+	want.Env = append(want.Env, extra)
+	assert.Equal(t, []corev1.Container{want}, got)
+}
 
-	for i := range tests {
-		test := tests[i]
-		t.Run(test.name, func(t *testing.T) {
-			initContainer := generateInitContainerDef("", test.initContainerName, test.initContainerDef, nil, test.mountPaths, containerParameters{}, ptr.To("v6"))
-			assert.Equal(t, initContainer, test.expectedInitContainerDef, "Init Container Configuration")
+func TestGenerateContainerDefWithSidecarAndMetrics(t *testing.T) {
+	resources := corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("250m"), corev1.ResourceMemory: resource.MustParse("64Mi")},
+		Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m"), corev1.ResourceMemory: resource.MustParse("128Mi")},
+	}
+	params := containerParameters{
+		Image: "redis:latest", ImagePullPolicy: corev1.PullAlways, Resources: &resources,
+		EnabledPassword: ptr.To(false), PersistenceEnabled: ptr.To(false),
+	}
+	sidecar := common.Sidecar{
+		Name: "redis-sidecare", Image: "redis-sidecar:latest", ImagePullPolicy: corev1.PullAlways,
+		EnvVars:   &[]corev1.EnvVar{{Name: "REDISEXPORTER", Value: "ENVVALUE"}},
+		Resources: &corev1.ResourceRequirements{}, Volumes: &[]corev1.VolumeMount{},
+		Command: []string{"/bin/bash", "-c", "/app/restore.bash"},
+		Ports:   &[]corev1.ContainerPort{{Name: "redis-sidecare", ContainerPort: 7000, Protocol: corev1.ProtocolTCP}},
+	}
+	got := generateContainerDef("redis", params, false, false, true, ptr.To("some-config"), ptr.To("1.0"), nil, []common.Sidecar{sidecar})
+	redis := expectedRedisContainer()
+	redis.Resources = resources
+	redis.VolumeMounts = []corev1.VolumeMount{{Name: "external-config", MountPath: "/etc/redis/external.conf.d"}}
+	assert.Equal(t, []corev1.Container{
+		redis,
+		expectedExporterContainer(),
+		{
+			Name: "redis-sidecare", Image: "redis-sidecar:latest", ImagePullPolicy: corev1.PullAlways,
+			Env: *sidecar.EnvVars, VolumeMounts: []corev1.VolumeMount{}, Command: sidecar.Command, Ports: *sidecar.Ports,
+		},
+	}, got)
+}
+
+func expectedExporterContainer() corev1.Container {
+	return corev1.Container{Name: "redis-exporter", Ports: []corev1.ContainerPort{
+		{Name: "redis-exporter", ContainerPort: 9121, Protocol: corev1.ProtocolTCP},
+	}}
+}
+
+func TestGenerateInitContainerDef(t *testing.T) {
+	resources := corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("220m"), corev1.ResourceMemory: resource.MustParse("500Mi")},
+		Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("250m"), corev1.ResourceMemory: resource.MustParse("500Mi")},
+	}
+	extra := corev1.VolumeMount{Name: "Redis-1", MountPath: "/data"}
+	env := []corev1.EnvVar{{Name: "TLS_MODE", Value: "true"}}
+	for _, tt := range []struct {
+		name               string
+		resources          *corev1.ResourceRequirements
+		env                *[]corev1.EnvVar
+		persistence        bool
+		mounts, wantMounts []corev1.VolumeMount
+		wantResources      corev1.ResourceRequirements
+		wantEnv            []corev1.EnvVar
+	}{
+		{name: "resources and environment", resources: &resources, env: &env, wantResources: resources, wantEnv: env},
+		{
+			name: "volume", persistence: true, mounts: []corev1.VolumeMount{extra},
+			wantMounts: []corev1.VolumeMount{{Name: "redis", MountPath: "/data"}, extra}, wantEnv: []corev1.EnvVar{},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			params := initContainerParameters{
+				Enabled: ptr.To(true), Image: "redis-init-container:latest", ImagePullPolicy: corev1.PullAlways,
+				Command: []string{"/bin/bash", "-c", "/app/restore.bash"}, PersistenceEnabled: &tt.persistence,
+				Resources: tt.resources, AdditionalEnvVariable: tt.env,
+			}
+			got := generateInitContainerDef("", "redis", params, nil, tt.mounts, containerParameters{}, ptr.To("v6"))
+			assert.Equal(t, []corev1.Container{{
+				Name: "initredis", Image: params.Image, ImagePullPolicy: corev1.PullAlways, Command: params.Command,
+				VolumeMounts: tt.wantMounts, Resources: tt.wantResources, Env: tt.wantEnv,
+			}}, got)
 		})
 	}
 }
 
 func TestGenerateInitContainerDefWithSecurityContext(t *testing.T) {
-	// Save original feature gate state
-	originalEnabled := features.Enabled(features.GenerateConfigInInitContainer)
-
-	// Test cases for SecurityContext functionality
-	tests := []struct {
-		name                     string
-		initContainerName        string
-		initContainerDef         initContainerParameters
-		featureEnabled           bool
-		expectedInitContainerDef []corev1.Container
-		mountPaths               []corev1.VolumeMount
-	}{
-		{
-			name:              "Test with SecurityContext when feature is enabled",
-			initContainerName: "redis",
-			initContainerDef: initContainerParameters{
-				Enabled:            ptr.To(true),
-				Image:              "redis-init-container:latest",
-				ImagePullPolicy:    corev1.PullAlways,
-				Command:            []string{"/bin/bash", "-c", "/app/restore.bash"},
-				PersistenceEnabled: ptr.To(false),
-				SecurityContext: &corev1.SecurityContext{
-					RunAsUser:  ptr.To(int64(1000)),
-					RunAsGroup: ptr.To(int64(1000)),
-				},
-				Resources: &corev1.ResourceRequirements{
-					Requests: corev1.ResourceList{
-						corev1.ResourceCPU:    resource.MustParse("100m"),
-						corev1.ResourceMemory: resource.MustParse("128Mi"),
-					},
-				},
-			},
-			featureEnabled: true,
-			expectedInitContainerDef: []corev1.Container{
-				{
-					Name:            "init-config",
-					Image:           "redis-operator:latest", // This will be the operator image
-					ImagePullPolicy: corev1.PullIfNotPresent,
-					Command:         []string{"/operator", "agent"},
-					Args:            []string{"bootstrap"},
-					SecurityContext: &corev1.SecurityContext{
-						RunAsUser:  ptr.To(int64(1000)),
-						RunAsGroup: ptr.To(int64(1000)),
-					},
-					VolumeMounts: []corev1.VolumeMount{
-						{
-							Name:      "config",
-							MountPath: "/etc/redis",
-						},
-					},
-				},
-				{
-					Name:            "initredis",
-					Image:           "redis-init-container:latest",
-					Command:         []string{"/bin/bash", "-c", "/app/restore.bash"},
-					ImagePullPolicy: corev1.PullAlways,
-					VolumeMounts:    getVolumeMount("redis", ptr.To(false), false, false, nil, []corev1.VolumeMount{}, nil, nil),
-					SecurityContext: &corev1.SecurityContext{
-						RunAsUser:  ptr.To(int64(1000)),
-						RunAsGroup: ptr.To(int64(1000)),
-					},
-					Resources: corev1.ResourceRequirements{
-						Requests: corev1.ResourceList{
-							corev1.ResourceCPU:    resource.MustParse("100m"),
-							corev1.ResourceMemory: resource.MustParse("128Mi"),
-						},
-					},
-					Env: []corev1.EnvVar{},
-				},
-			},
-			mountPaths: []corev1.VolumeMount{},
-		},
-		{
-			name:              "Test with SecurityContext when feature is disabled",
-			initContainerName: "redis",
-			initContainerDef: initContainerParameters{
-				Enabled:            ptr.To(true),
-				Image:              "redis-init-container:latest",
-				ImagePullPolicy:    corev1.PullAlways,
-				Command:            []string{"/bin/bash", "-c", "/app/restore.bash"},
-				PersistenceEnabled: ptr.To(false),
-				SecurityContext: &corev1.SecurityContext{
-					RunAsUser:  ptr.To(int64(1000)),
-					RunAsGroup: ptr.To(int64(1000)),
-				},
-				Resources: &corev1.ResourceRequirements{
-					Requests: corev1.ResourceList{
-						corev1.ResourceCPU:    resource.MustParse("100m"),
-						corev1.ResourceMemory: resource.MustParse("128Mi"),
-					},
-				},
-			},
-			featureEnabled: false,
-			expectedInitContainerDef: []corev1.Container{
-				{
-					Name:            "initredis",
-					Image:           "redis-init-container:latest",
-					Command:         []string{"/bin/bash", "-c", "/app/restore.bash"},
-					ImagePullPolicy: corev1.PullAlways,
-					VolumeMounts:    getVolumeMount("redis", ptr.To(false), false, false, nil, []corev1.VolumeMount{}, nil, nil),
-					SecurityContext: &corev1.SecurityContext{
-						RunAsUser:  ptr.To(int64(1000)),
-						RunAsGroup: ptr.To(int64(1000)),
-					},
-					Resources: corev1.ResourceRequirements{
-						Requests: corev1.ResourceList{
-							corev1.ResourceCPU:    resource.MustParse("100m"),
-							corev1.ResourceMemory: resource.MustParse("128Mi"),
-						},
-					},
-					Env: []corev1.EnvVar{},
-				},
-			},
-			mountPaths: []corev1.VolumeMount{},
-		},
-		{
-			name:              "Test without SecurityContext when feature is enabled",
-			initContainerName: "redis",
-			initContainerDef: initContainerParameters{
-				Enabled:            ptr.To(true),
-				Image:              "redis-init-container:latest",
-				ImagePullPolicy:    corev1.PullAlways,
-				Command:            []string{"/bin/bash", "-c", "/app/restore.bash"},
-				PersistenceEnabled: ptr.To(false),
-				Resources: &corev1.ResourceRequirements{
-					Requests: corev1.ResourceList{
-						corev1.ResourceCPU:    resource.MustParse("100m"),
-						corev1.ResourceMemory: resource.MustParse("128Mi"),
-					},
-				},
-			},
-			featureEnabled: true,
-			expectedInitContainerDef: []corev1.Container{
-				{
-					Name:            "init-config",
-					Image:           "redis-operator:latest", // This will be the operator image
-					ImagePullPolicy: corev1.PullIfNotPresent,
-					Command:         []string{"/operator", "agent"},
-					Args:            []string{"bootstrap"},
-					VolumeMounts: []corev1.VolumeMount{
-						{
-							Name:      "config",
-							MountPath: "/etc/redis",
-						},
-					},
-				},
-				{
-					Name:            "initredis",
-					Image:           "redis-init-container:latest",
-					Command:         []string{"/bin/bash", "-c", "/app/restore.bash"},
-					ImagePullPolicy: corev1.PullAlways,
-					VolumeMounts:    getVolumeMount("redis", ptr.To(false), false, false, nil, []corev1.VolumeMount{}, nil, nil),
-					Resources: corev1.ResourceRequirements{
-						Requests: corev1.ResourceList{
-							corev1.ResourceCPU:    resource.MustParse("100m"),
-							corev1.ResourceMemory: resource.MustParse("128Mi"),
-						},
-					},
-					Env: []corev1.EnvVar{},
-				},
-			},
-			mountPaths: []corev1.VolumeMount{},
-		},
-		{
-			name:              "Test sentinel role with SecurityContext when feature is enabled",
-			initContainerName: "sentinel",
-			initContainerDef: initContainerParameters{
-				Enabled:            ptr.To(true),
-				Image:              "redis-sentinel-init:latest",
-				ImagePullPolicy:    corev1.PullAlways,
-				Command:            []string{"/bin/bash", "-c", "/app/sentinel-init.bash"},
-				PersistenceEnabled: ptr.To(false),
-				SecurityContext: &corev1.SecurityContext{
-					RunAsUser:  ptr.To(int64(999)),
-					RunAsGroup: ptr.To(int64(999)),
-				},
-			},
-			featureEnabled: true,
-			expectedInitContainerDef: []corev1.Container{
-				{
-					Name:            "init-config",
-					Image:           "redis-operator:latest", // This will be the operator image
-					ImagePullPolicy: corev1.PullIfNotPresent,
-					Command:         []string{"/operator", "agent"},
-					Args:            []string{"bootstrap", "--sentinel"},
-					SecurityContext: &corev1.SecurityContext{
-						RunAsUser:  ptr.To(int64(999)),
-						RunAsGroup: ptr.To(int64(999)),
-					},
-					VolumeMounts: []corev1.VolumeMount{
-						{
-							Name:      "config",
-							MountPath: "/etc/redis",
-						},
-					},
-				},
-				{
-					Name:            "initsentinel",
-					Image:           "redis-sentinel-init:latest",
-					Command:         []string{"/bin/bash", "-c", "/app/sentinel-init.bash"},
-					ImagePullPolicy: corev1.PullAlways,
-					VolumeMounts:    getVolumeMount("sentinel", ptr.To(false), false, false, nil, []corev1.VolumeMount{}, nil, nil),
-					SecurityContext: &corev1.SecurityContext{
-						RunAsUser:  ptr.To(int64(999)),
-						RunAsGroup: ptr.To(int64(999)),
-					},
-					Resources: corev1.ResourceRequirements{},
-					Env:       []corev1.EnvVar{},
-				},
-			},
-			mountPaths: []corev1.VolumeMount{},
-		},
+	original := features.Enabled(features.GenerateConfigInInitContainer)
+	t.Cleanup(func() {
+		require.NoError(t, features.MutableFeatureGate.Set(fmt.Sprintf("GenerateConfigInInitContainer=%t", original)))
+	})
+	security := func(id int64) *corev1.SecurityContext {
+		return &corev1.SecurityContext{RunAsUser: ptr.To(id), RunAsGroup: ptr.To(id)}
 	}
-
-	for i := range tests {
-		test := tests[i]
-		t.Run(test.name, func(t *testing.T) {
-			// Set feature gate state for this test
-			if test.featureEnabled {
-				if err := features.MutableFeatureGate.Set("GenerateConfigInInitContainer=true"); err != nil {
-					t.Fatalf("failed to set feature gate: %v", err)
-				}
-			} else {
-				if err := features.MutableFeatureGate.Set("GenerateConfigInInitContainer=false"); err != nil {
-					t.Fatalf("failed to set feature gate: %v", err)
-				}
-			}
-
-			// Note: The operator image will be determined by the actual implementation
-			// We'll test the SecurityContext functionality without mocking the image
-
-			initContainer := generateInitContainerDef("", test.initContainerName, test.initContainerDef, nil, test.mountPaths, containerParameters{}, ptr.To("v6"))
-
-			// Verify the SecurityContext is correctly applied
-			if test.featureEnabled {
-				// When feature is enabled, we should have both init-config and user init container
-				assert.Len(t, initContainer, 2, "Should have 2 init containers when feature is enabled")
-
-				// Check init-config container
-				initConfigContainer := initContainer[0]
-				assert.Equal(t, "init-config", initConfigContainer.Name)
-				assert.Equal(t, test.initContainerDef.SecurityContext, initConfigContainer.SecurityContext, "init-config container should have SecurityContext")
-
-				// Check user init container
-				userInitContainer := initContainer[1]
-				assert.Equal(t, "init"+test.initContainerName, userInitContainer.Name)
-				assert.Equal(t, test.initContainerDef.SecurityContext, userInitContainer.SecurityContext, "user init container should have SecurityContext")
-			} else {
-				// When feature is disabled, we should only have user init container
-				assert.Len(t, initContainer, 1, "Should have 1 init container when feature is disabled")
-
-				userInitContainer := initContainer[0]
-				assert.Equal(t, "init"+test.initContainerName, userInitContainer.Name)
-				assert.Equal(t, test.initContainerDef.SecurityContext, userInitContainer.SecurityContext, "user init container should have SecurityContext")
+	for _, tt := range []struct {
+		name, role string
+		enabled    bool
+		security   *corev1.SecurityContext
+		wantNames  []string
+	}{
+		{"enabled", "redis", true, security(1000), []string{"init-config", "initredis"}},
+		{"disabled", "redis", false, security(1000), []string{"initredis"}},
+		{"unspecified context", "redis", true, nil, []string{"init-config", "initredis"}},
+		{"sentinel", "sentinel", true, security(999), []string{"init-config", "initsentinel"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			require.NoError(t, features.MutableFeatureGate.Set(fmt.Sprintf("GenerateConfigInInitContainer=%t", tt.enabled)))
+			params := initContainerParameters{Enabled: ptr.To(true), SecurityContext: tt.security}
+			got := generateInitContainerDef(tt.role, tt.role, params, nil, nil, containerParameters{}, ptr.To("v6"))
+			require.Len(t, got, len(tt.wantNames))
+			for i, name := range tt.wantNames {
+				assert.Equal(t, name, got[i].Name)
+				assert.Equal(t, tt.security, got[i].SecurityContext, name)
 			}
 		})
-	}
-
-	// Restore original feature gate state
-	if originalEnabled {
-		if err := features.MutableFeatureGate.Set("GenerateConfigInInitContainer=true"); err != nil {
-			t.Fatalf("failed to restore feature gate: %v", err)
-		}
-	} else {
-		if err := features.MutableFeatureGate.Set("GenerateConfigInInitContainer=false"); err != nil {
-			t.Fatalf("failed to restore feature gate: %v", err)
-		}
 	}
 }
 
@@ -1904,216 +1005,81 @@ func TestGenerateTLSEnvironmentVariables_NoExplicitCA(t *testing.T) {
 }
 
 func TestGetEnvironmentVariables(t *testing.T) {
-	tests := []struct {
-		name                string
-		role                string
-		enabledPassword     *bool
-		secretName          *string
-		secretKey           *string
-		persistenceEnabled  *bool
-		tlsConfig           *common.TLSConfig
-		aclConfig           *common.ACLConfig
-		envVar              *[]corev1.EnvVar
-		port                *int
-		clusterVersion      *string
-		expectedEnvironment []corev1.EnvVar
+	for _, tt := range []struct {
+		role        string
+		persistence *bool
+		address     string
 	}{
-		{
-			name:               "Test with role sentinel, metrics true, password true, persistence true, exporter env, tls enabled, acl enabled and env var",
-			role:               "sentinel",
-			enabledPassword:    ptr.To(true),
-			secretName:         ptr.To("test-secret"),
-			secretKey:          ptr.To("test-key"),
-			persistenceEnabled: ptr.To(true),
-			tlsConfig: &common.TLSConfig{
-				CaCertFile:  "test_ca.crt",
-				CertKeyFile: "test_tls.crt",
-				KeyFile:     "test_tls.key",
-				Secret: corev1.SecretVolumeSource{
-					SecretName: "tls-secret",
-				},
-			},
-			aclConfig: &common.ACLConfig{
-				Secret: &corev1.SecretVolumeSource{
-					SecretName: "acl-secret",
-				},
-			},
-			envVar: &[]corev1.EnvVar{
-				{Name: "TEST_ENV", Value: "test-value"},
-			},
-			clusterVersion: ptr.To("v6"),
-			expectedEnvironment: []corev1.EnvVar{
-				{Name: "ACL_FILE_PATH", Value: "/etc/redis/user.acl"},
-				{Name: "ACL_MODE", Value: "true"},
-				{Name: "PERSISTENCE_ENABLED", Value: "true"},
-				{Name: "REDIS_ADDR", Value: "redis://localhost:26379"},
-				{Name: "TLS_MODE", Value: "true"},
-				{Name: "REDIS_TLS_CA_CERT", Value: path.Join("/tls/", "test_ca.crt")},
-				{Name: "REDIS_TLS_CERT", Value: path.Join("/tls/", "test_tls.crt")},
-				{Name: "REDIS_TLS_CERT_KEY", Value: path.Join("/tls/", "test_tls.key")},
-				{Name: "REDIS_PASSWORD", ValueFrom: &corev1.EnvVarSource{
-					SecretKeyRef: &corev1.SecretKeySelector{
-						LocalObjectReference: corev1.LocalObjectReference{
-							Name: "test-secret",
-						},
-						Key: "test-key",
-					},
-				}},
-				{Name: "REDISCLI_AUTH", ValueFrom: &corev1.EnvVarSource{
-					SecretKeyRef: &corev1.SecretKeySelector{
-						LocalObjectReference: corev1.LocalObjectReference{
-							Name: "test-secret",
-						},
-						Key: "test-key",
-					},
-				}},
-				{Name: "SERVER_MODE", Value: "sentinel"},
-				{Name: "SETUP_MODE", Value: "sentinel"},
-				{Name: "TEST_ENV", Value: "test-value"},
-				{Name: "REDIS_MAJOR_VERSION", Value: "v6"},
-			},
-		},
-		{
-			name:               "Test with role redis, metrics false, password nil, persistence nil, exporter nil, tls nil, acl nil and nil env var",
-			role:               "redis",
-			enabledPassword:    nil,
-			secretName:         nil,
-			secretKey:          nil,
-			persistenceEnabled: nil,
-			tlsConfig:          nil,
-			aclConfig:          nil,
-			envVar:             nil,
-			port:               nil,
-			clusterVersion:     nil,
-			expectedEnvironment: []corev1.EnvVar{
-				{Name: "REDIS_ADDR", Value: "redis://localhost:6379"},
-				{Name: "SERVER_MODE", Value: "redis"},
-				{Name: "SETUP_MODE", Value: "redis"},
-			},
-		},
-		{
-			name:               "Test with role redis, metrics false, password nil, persistence false, exporter nil, tls nil, acl nil and nil env var",
-			role:               "sentinel",
-			enabledPassword:    nil,
-			secretName:         nil,
-			secretKey:          nil,
-			persistenceEnabled: ptr.To(false),
-			tlsConfig:          nil,
-			aclConfig:          nil,
-			envVar:             nil,
-			expectedEnvironment: []corev1.EnvVar{
-				{Name: "REDIS_ADDR", Value: "redis://localhost:26379"},
-				{Name: "SERVER_MODE", Value: "sentinel"},
-				{Name: "SETUP_MODE", Value: "sentinel"},
-			},
-		},
-		{
-			name:               "Test with role cluster, metrics true, password true, persistence true, exporter env, tls nil, acl enabled and env var",
-			role:               "cluster",
-			enabledPassword:    ptr.To(true),
-			secretName:         ptr.To("test-secret"),
-			secretKey:          ptr.To("test-key"),
-			persistenceEnabled: ptr.To(true),
-			tlsConfig:          nil,
-			aclConfig: &common.ACLConfig{
-				Secret: &corev1.SecretVolumeSource{SecretName: "acl-secret"},
-			},
-			envVar: &[]corev1.EnvVar{
-				{Name: "TEST_ENV", Value: "test-value"},
-			},
-			port: ptr.To(6380),
-			expectedEnvironment: []corev1.EnvVar{
-				{Name: "ACL_FILE_PATH", Value: "/etc/redis/user.acl"},
-				{Name: "ACL_MODE", Value: "true"},
-				{Name: "PERSISTENCE_ENABLED", Value: "true"},
-				{Name: "REDIS_ADDR", Value: "redis://localhost:6379"},
-				{Name: "REDIS_PASSWORD", ValueFrom: &corev1.EnvVarSource{
-					SecretKeyRef: &corev1.SecretKeySelector{
-						LocalObjectReference: corev1.LocalObjectReference{
-							Name: "test-secret",
-						},
-						Key: "test-key",
-					},
-				}},
-				{Name: "REDISCLI_AUTH", ValueFrom: &corev1.EnvVarSource{
-					SecretKeyRef: &corev1.SecretKeySelector{
-						LocalObjectReference: corev1.LocalObjectReference{
-							Name: "test-secret",
-						},
-						Key: "test-key",
-					},
-				}},
-				{Name: "SERVER_MODE", Value: "cluster"},
-				{Name: "SETUP_MODE", Value: "cluster"},
-				{Name: "TEST_ENV", Value: "test-value"},
-				{Name: "REDIS_PORT", Value: "6380"},
-			},
-		},
-		{
-			name:               "Test with cluster role and acl pvc",
-			role:               "cluster",
-			enabledPassword:    ptr.To(true),
-			secretName:         ptr.To("test-secret"),
-			secretKey:          ptr.To("test-key"),
-			persistenceEnabled: ptr.To(true),
-			tlsConfig:          nil,
-			aclConfig: &common.ACLConfig{
-				PersistentVolumeClaim: ptr.To("acl-pvc"),
-			},
-			envVar: nil,
-			port:   ptr.To(6381),
-			expectedEnvironment: []corev1.EnvVar{
-				{Name: "ACL_FILE_PATH", Value: "/data/redis/user.acl"},
-				{Name: "ACL_MODE", Value: "true"},
-				{Name: "PERSISTENCE_ENABLED", Value: "true"},
-				{Name: "REDIS_ADDR", Value: "redis://localhost:6379"},
-				{Name: "REDIS_PASSWORD", ValueFrom: &corev1.EnvVarSource{
-					SecretKeyRef: &corev1.SecretKeySelector{
-						LocalObjectReference: corev1.LocalObjectReference{
-							Name: "test-secret",
-						},
-						Key: "test-key",
-					},
-				}},
-				{Name: "REDISCLI_AUTH", ValueFrom: &corev1.EnvVarSource{
-					SecretKeyRef: &corev1.SecretKeySelector{
-						LocalObjectReference: corev1.LocalObjectReference{
-							Name: "test-secret",
-						},
-						Key: "test-key",
-					},
-				}},
-				{Name: "REDIS_PORT", Value: "6381"},
-				{Name: "SERVER_MODE", Value: "cluster"},
-				{Name: "SETUP_MODE", Value: "cluster"},
-			},
-		},
-		{
-			name:               "Test with cluster role and only metrics enabled",
-			role:               "cluster",
-			enabledPassword:    nil,
-			secretName:         nil,
-			secretKey:          nil,
-			persistenceEnabled: nil,
-			tlsConfig:          nil,
-			aclConfig:          nil,
-			envVar:             nil,
-			expectedEnvironment: []corev1.EnvVar{
-				{Name: "REDIS_ADDR", Value: "redis://localhost:6379"},
-				{Name: "SERVER_MODE", Value: "cluster"},
-				{Name: "SETUP_MODE", Value: "cluster"},
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			actualEnvironment := getEnvironmentVariables(tt.role, tt.enabledPassword, tt.secretName,
-				tt.secretKey, tt.persistenceEnabled, tt.tlsConfig, tt.aclConfig, tt.envVar, tt.port, tt.clusterVersion, nil, nil)
-
-			assert.ElementsMatch(t, tt.expectedEnvironment, actualEnvironment)
+		{"redis", nil, "redis://localhost:6379"},
+		{"sentinel", ptr.To(false), "redis://localhost:26379"},
+		{"cluster", nil, "redis://localhost:6379"},
+	} {
+		t.Run(tt.role, func(t *testing.T) {
+			params := containerParameters{Role: tt.role, PersistenceEnabled: tt.persistence}
+			assert.ElementsMatch(t, []corev1.EnvVar{
+				{Name: "REDIS_ADDR", Value: tt.address},
+				{Name: "SERVER_MODE", Value: tt.role},
+				{Name: "SETUP_MODE", Value: tt.role},
+			}, getEnvironmentVariables(params, nil, nil))
 		})
 	}
+}
+
+func TestGetEnvironmentVariablesWithAuthAndACL(t *testing.T) {
+	acl := &common.ACLConfig{Secret: &corev1.SecretVolumeSource{SecretName: "acl-secret"}}
+	extra := []corev1.EnvVar{{Name: "TEST_ENV", Value: "test-value"}}
+	t.Run("sentinel with TLS", func(t *testing.T) {
+		params := containerParameters{
+			Role: "sentinel", ACLConfig: acl,
+			TLSConfig: &common.TLSConfig{
+				CaCertFile: "test_ca.crt", CertKeyFile: "test_tls.crt", KeyFile: "test_tls.key",
+				Secret: corev1.SecretVolumeSource{SecretName: "tls-secret"},
+			},
+		}
+		want := []corev1.EnvVar{
+			{Name: "TEST_ENV", Value: "test-value"},
+			{Name: "REDIS_MAJOR_VERSION", Value: "v6"},
+			{Name: "TLS_MODE", Value: "true"},
+			{Name: "REDIS_TLS_CA_CERT", Value: "/tls/test_ca.crt"},
+			{Name: "REDIS_TLS_CERT", Value: "/tls/test_tls.crt"},
+			{Name: "REDIS_TLS_CERT_KEY", Value: "/tls/test_tls.key"},
+		}
+		checkAuthenticatedEnv(t, params, ptr.To("v6"), extra, "redis://localhost:26379", "/etc/redis/user.acl", want)
+	})
+	t.Run("cluster with ACL secret", func(t *testing.T) {
+		params := containerParameters{Role: "cluster", ACLConfig: acl, Port: ptr.To(6380)}
+		want := []corev1.EnvVar{{Name: "REDIS_PORT", Value: "6380"}, {Name: "TEST_ENV", Value: "test-value"}}
+		checkAuthenticatedEnv(t, params, nil, extra, "redis://localhost:6379", "/etc/redis/user.acl", want)
+	})
+	t.Run("cluster with ACL PVC", func(t *testing.T) {
+		params := containerParameters{
+			Role: "cluster", ACLConfig: &common.ACLConfig{PersistentVolumeClaim: ptr.To("acl-pvc")}, Port: ptr.To(6381),
+		}
+		want := []corev1.EnvVar{{Name: "REDIS_PORT", Value: "6381"}}
+		checkAuthenticatedEnv(t, params, nil, nil, "redis://localhost:6379", "/data/redis/user.acl", want)
+	})
+}
+
+func checkAuthenticatedEnv(t *testing.T, params containerParameters, version *string, extra []corev1.EnvVar, address, aclPath string, wantExtra []corev1.EnvVar) {
+	t.Helper()
+	params.EnabledPassword = ptr.To(true)
+	params.SecretName = ptr.To("test-secret")
+	params.SecretKey = ptr.To("test-key")
+	params.PersistenceEnabled = ptr.To(true)
+	source := &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+		LocalObjectReference: corev1.LocalObjectReference{Name: "test-secret"}, Key: "test-key",
+	}}
+	want := []corev1.EnvVar{
+		{Name: "ACL_FILE_PATH", Value: aclPath},
+		{Name: "ACL_MODE", Value: "true"},
+		{Name: "PERSISTENCE_ENABLED", Value: "true"},
+		{Name: "REDIS_ADDR", Value: address},
+		{Name: "REDIS_PASSWORD", ValueFrom: source},
+		{Name: "REDISCLI_AUTH", ValueFrom: source},
+		{Name: "SERVER_MODE", Value: params.Role},
+		{Name: "SETUP_MODE", Value: params.Role},
+	}
+	assert.ElementsMatch(t, append(want, wantExtra...), getEnvironmentVariables(params, version, extra))
 }
 
 func Test_getExporterEnvironmentVariables(t *testing.T) {
@@ -2174,423 +1140,132 @@ func Test_getExporterEnvironmentVariables(t *testing.T) {
 	}
 }
 
-func TestGenerateStatefulSetsDef(t *testing.T) {
-	probe := &corev1.Probe{
-		ProbeHandler: corev1.ProbeHandler{
-			Exec: &corev1.ExecAction{
-				Command: []string{"sh", "-ec", redisCLIAuthSanitizer + "\nRESP=\"$(redis-cli -h $(hostname) -p ${REDIS_PORT} ping)\"\n[ \"$RESP\" = \"PONG\" ]"},
-			},
-		},
+func statefulSetTestMetadata() (metav1.ObjectMeta, metav1.OwnerReference) {
+	meta := metav1.ObjectMeta{
+		Name: "test-sts", Namespace: "test-sts",
+		Annotations: map[string]string{"redis.opstreelabs.in": "true", "redis.opstreelabs.instance": "test-sts"},
 	}
-	probeWithTLS := &corev1.Probe{
-		ProbeHandler: corev1.ProbeHandler{
-			Exec: &corev1.ExecAction{
-				Command: []string{"sh", "-ec", redisCLIAuthSanitizer + "\nRESP=\"$(redis-cli -h $(hostname) -p ${REDIS_PORT} --tls --cert ${REDIS_TLS_CERT} --key ${REDIS_TLS_CERT_KEY} ${REDIS_TLS_CA_CERT:+--cacert} ${REDIS_TLS_CA_CERT} ping)\"\n[ \"$RESP\" = \"PONG\" ]"},
-			},
-		},
-	}
-	tests := []struct {
-		name                string
-		statefulSetMeta     metav1.ObjectMeta
-		stsParams           statefulSetParameters
-		expectedStsDef      *appsv1.StatefulSet
-		stsOwnerDef         metav1.OwnerReference
-		initContainerParams initContainerParameters
-		containerParams     containerParameters
-		sideCareContainer   []common.Sidecar
-	}{
-		{
-			name: "Test1_With_cluster_mode_ExternalConfig_tls",
-			statefulSetMeta: metav1.ObjectMeta{
-				Name:      "test-sts",
-				Namespace: "test-sts",
-				Annotations: map[string]string{
-					"redis.opstreelabs.in":       "true",
-					"redis.opstreelabs.instance": "test-sts",
-				},
-			},
-			stsOwnerDef: metav1.OwnerReference{
-				Kind:       "StatefulSet",
-				APIVersion: "apps/v1",
-				Name:       "test-sts",
-			},
-			stsParams: statefulSetParameters{
-				Replicas:       ptr.To(int32(3)),
-				ClusterMode:    true,
-				NodeConfVolume: true,
-				ExternalConfig: ptr.To(""),
-				Tolerations: &[]corev1.Toleration{
-					{
-						Key:      "node.kubernetes.io/unreachable",
-						Operator: corev1.TolerationOpExists,
-						Effect:   corev1.TaintEffectNoExecute,
-					},
-				},
-				ServiceAccountName: ptr.To("redis"),
-			},
-			expectedStsDef: &appsv1.StatefulSet{
-				TypeMeta: metav1.TypeMeta{
-					Kind:       "StatefulSet",
-					APIVersion: "apps/v1",
-				},
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-sts",
-					Namespace: "test-sts",
-					OwnerReferences: []metav1.OwnerReference{
-						{
-							Kind:       "StatefulSet",
-							APIVersion: "apps/v1",
-							Name:       "test-sts",
-						},
-					},
-					Annotations: map[string]string{
-						"redis.opstreelabs.in":       "true",
-						"redis.opstreelabs.instance": "test-sts",
-					},
-				},
-				Spec: appsv1.StatefulSetSpec{
-					ServiceName: "test-sts-headless",
-					Selector: &metav1.LabelSelector{
-						MatchLabels: map[string]string{},
-					},
-					Replicas: ptr.To(int32(3)),
-					Template: corev1.PodTemplateSpec{
-						ObjectMeta: metav1.ObjectMeta{
-							Annotations: map[string]string{
-								"redis.opstreelabs.in":       "true",
-								"redis.opstreelabs.instance": "test-sts",
-							},
-						},
-						Spec: corev1.PodSpec{
-							Tolerations: []corev1.Toleration{
-								{
-									Key:      "node.kubernetes.io/unreachable",
-									Operator: corev1.TolerationOpExists,
-									Effect:   corev1.TaintEffectNoExecute,
-								},
-							},
-							ServiceAccountName: "redis",
-							InitContainers:     []corev1.Container{},
-							Containers: []corev1.Container{
-								{
-									Name:  "test-sts",
-									Image: "redis:latest",
-									Env: []corev1.EnvVar{
-										{
-											Name:  "ACL_FILE_PATH",
-											Value: "/etc/redis/user.acl",
-										},
-										{
-											Name:  "ACL_MODE",
-											Value: "true",
-										},
-										{
-											Name:  "REDIS_ADDR",
-											Value: "redis://localhost:6379",
-										},
-										{
-											Name:  "REDIS_MAJOR_VERSION",
-											Value: "1.0",
-										},
-										{
-											Name:  "REDIS_TLS_CERT",
-											Value: path.Join("/tls/", "tls.crt"),
-										},
-										{
-											Name:  "REDIS_TLS_CERT_KEY",
-											Value: path.Join("/tls/", "tls.key"),
-										},
-										{
-											Name:  "SERVER_MODE",
-											Value: "",
-										},
-										{
-											Name:  "SETUP_MODE",
-											Value: "",
-										},
-										{
-											Name:  "TLS_MODE",
-											Value: "true",
-										},
-									},
-									ReadinessProbe: probeWithTLS,
-									LivenessProbe:  probeWithTLS,
-									VolumeMounts: []corev1.VolumeMount{
-										{
-											Name:      "tls-certs",
-											MountPath: "/tls",
-											ReadOnly:  true,
-										},
-										{
-											Name:      "acl-secret",
-											MountPath: "/etc/redis/user.acl",
-											SubPath:   "user.acl",
-										},
-										{
-											Name:      "external-config",
-											MountPath: "/etc/redis/external.conf.d",
-										},
-									},
-								},
-							},
-							Volumes: []corev1.Volume{
-								{
-									Name: "config",
-									VolumeSource: corev1.VolumeSource{
-										EmptyDir: &corev1.EmptyDirVolumeSource{},
-									},
-								},
-								{
-									Name: "external-config",
-									VolumeSource: corev1.VolumeSource{
-										ConfigMap: &corev1.ConfigMapVolumeSource{},
-									},
-								},
-								{
-									Name: "tls-certs",
-									VolumeSource: corev1.VolumeSource{
-										Secret: &corev1.SecretVolumeSource{
-											SecretName: "sts-secret",
-										},
-									},
-								},
-								{
-									Name: "acl-secret",
-									VolumeSource: corev1.VolumeSource{
-										Secret: &corev1.SecretVolumeSource{
-											SecretName: "sts-acl",
-										},
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-			initContainerParams: initContainerParameters{},
-			containerParams: containerParameters{
-				Image: "redis:latest",
-				EnvVars: &[]corev1.EnvVar{
-					{
-						Name:  "REDIS_MAJOR_VERSION",
-						Value: "1.0",
-					},
-				},
-				TLSConfig: &common.TLSConfig{
-					Secret: corev1.SecretVolumeSource{
-						SecretName: "sts-secret",
-					},
-				},
-				ACLConfig: &common.ACLConfig{
-					Secret: &corev1.SecretVolumeSource{
-						SecretName: "sts-acl",
-					},
-				},
-			},
-			sideCareContainer: []common.Sidecar{},
-		},
-		{
-			name: "Test2_With_initcontainer_sidecare_enabledMetrics_enable_volume_clustermode",
-			statefulSetMeta: metav1.ObjectMeta{
-				Name:      "test-sts",
-				Namespace: "test-sts",
-				Annotations: map[string]string{
-					"redis.opstreelabs.in":       "true",
-					"redis.opstreelabs.instance": "test-sts",
-				},
-			},
-			stsOwnerDef: metav1.OwnerReference{
-				Kind:       "StatefulSet",
-				APIVersion: "apps/v1",
-				Name:       "test-sts",
-			},
-			stsParams: statefulSetParameters{
-				Replicas:       ptr.To(int32(3)),
-				EnableMetrics:  true,
-				ClusterMode:    true,
-				NodeConfVolume: true,
-				ImagePullSecrets: &[]corev1.LocalObjectReference{
-					{
-						Name: "redis-secret",
-					},
-				},
-			},
-			expectedStsDef: &appsv1.StatefulSet{
-				TypeMeta: metav1.TypeMeta{
-					Kind:       "StatefulSet",
-					APIVersion: "apps/v1",
-				},
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-sts",
-					Namespace: "test-sts",
-					OwnerReferences: []metav1.OwnerReference{
-						{
-							Kind:       "StatefulSet",
-							APIVersion: "apps/v1",
-							Name:       "test-sts",
-						},
-					},
-					Annotations: map[string]string{
-						"redis.opstreelabs.in":       "true",
-						"redis.opstreelabs.instance": "test-sts",
-					},
-				},
-				Spec: appsv1.StatefulSetSpec{
-					ServiceName: "test-sts-headless",
-					Selector: &metav1.LabelSelector{
-						MatchLabels: map[string]string{},
-					},
-					Replicas: ptr.To(int32(3)),
-					Template: corev1.PodTemplateSpec{
-						ObjectMeta: metav1.ObjectMeta{
-							Annotations: map[string]string{
-								"redis.opstreelabs.in":       "true",
-								"redis.opstreelabs.instance": "test-sts",
-							},
-						},
-						Spec: corev1.PodSpec{
-							InitContainers: []corev1.Container{
-								{
-									Env:   []corev1.EnvVar{},
-									Name:  "inittest-sts",
-									Image: "redis-init:latest",
-								},
-							},
-							Containers: []corev1.Container{
-								{
-									Name:  "test-sts",
-									Image: "redis:latest",
-									Env: []corev1.EnvVar{
-										{
-											Name:  "PERSISTENCE_ENABLED",
-											Value: "true",
-										},
-										{
-											Name:  "REDIS_ADDR",
-											Value: "redis://localhost:6379",
-										},
-										{
-											Name:  "SERVER_MODE",
-											Value: "",
-										},
-										{
-											Name:  "SETUP_MODE",
-											Value: "",
-										},
-									},
-									ReadinessProbe: probe,
-									LivenessProbe:  probe,
-									VolumeMounts: []corev1.VolumeMount{
-										{
-											Name:      "node-conf",
-											MountPath: "/node-conf",
-											ReadOnly:  false,
-										},
-										{
-											Name:      "test-sts",
-											MountPath: "/data",
-											ReadOnly:  false,
-										},
-									},
-								},
-								{
-									Name: "redis-exporter",
-									Ports: []corev1.ContainerPort{
-										{
-											Name:          "redis-exporter",
-											ContainerPort: 9121,
-											Protocol:      corev1.ProtocolTCP,
-										},
-									},
-								},
-								{
-									Name:            "redis-sidecare",
-									Image:           "redis-sidecar:latest",
-									ImagePullPolicy: corev1.PullAlways,
-								},
-							},
-							Volumes: []corev1.Volume{
-								{
-									Name: "config",
-									VolumeSource: corev1.VolumeSource{
-										EmptyDir: &corev1.EmptyDirVolumeSource{},
-									},
-								},
-								{
-									Name: "additional-vol",
-								},
-							},
-							ImagePullSecrets: []corev1.LocalObjectReference{
-								{
-									Name: "redis-secret",
-								},
-							},
-						},
-					},
-					VolumeClaimTemplates: []corev1.PersistentVolumeClaim{
-						{
-							ObjectMeta: metav1.ObjectMeta{
-								Name: "node-conf",
-								Annotations: map[string]string{
-									"redis.opstreelabs.in":       "true",
-									"redis.opstreelabs.instance": "test-sts",
-								},
-							},
-							Spec: corev1.PersistentVolumeClaimSpec{
-								AccessModes: []corev1.PersistentVolumeAccessMode{
-									corev1.ReadWriteOnce,
-								},
-								VolumeMode: ptr.To(corev1.PersistentVolumeFilesystem),
-							},
-						},
-						{
-							ObjectMeta: metav1.ObjectMeta{
-								Name: "test-sts",
-								Annotations: map[string]string{
-									"redis.opstreelabs.in":       "true",
-									"redis.opstreelabs.instance": "test-sts",
-								},
-							},
-							Spec: corev1.PersistentVolumeClaimSpec{
-								AccessModes: []corev1.PersistentVolumeAccessMode{
-									corev1.ReadWriteOnce,
-								},
-								VolumeMode: ptr.To(corev1.PersistentVolumeFilesystem),
-							},
-						},
-					},
-				},
-			},
-			initContainerParams: initContainerParameters{
-				Enabled: ptr.To(true),
-				Image:   "redis-init:latest",
-			},
-			containerParams: containerParameters{
-				Image:              "redis:latest",
-				PersistenceEnabled: ptr.To(true),
-				AdditionalVolume: []corev1.Volume{
-					{
-						Name: "additional-vol",
-					},
-				},
-			},
-			sideCareContainer: []common.Sidecar{
-				{
-					Name:            "redis-sidecare",
-					Image:           "redis-sidecar:latest",
-					ImagePullPolicy: corev1.PullAlways,
-				},
-			},
-		},
-	}
+	owner := metav1.OwnerReference{Kind: "StatefulSet", APIVersion: "apps/v1", Name: "test-sts"}
+	return meta, owner
+}
 
-	for i := range tests {
-		test := tests[i]
-		t.Run(test.name, func(t *testing.T) {
-			stsDef := generateStatefulSetsDef(test.statefulSetMeta, test.stsParams, test.stsOwnerDef, test.initContainerParams, test.containerParams, test.sideCareContainer)
-			assert.Equal(t, stsDef, test.expectedStsDef, "StatefulSet Configuration")
+func expectedStatefulSet(pod corev1.PodSpec) *appsv1.StatefulSet {
+	meta, owner := statefulSetTestMetadata()
+	meta.OwnerReferences = []metav1.OwnerReference{owner}
+	return &appsv1.StatefulSet{
+		TypeMeta:   metav1.TypeMeta{Kind: "StatefulSet", APIVersion: "apps/v1"},
+		ObjectMeta: meta,
+		Spec: appsv1.StatefulSetSpec{
+			ServiceName: "test-sts-headless", Replicas: ptr.To[int32](3),
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{}},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Annotations: meta.Annotations},
+				Spec:       pod,
+			},
+		},
+	}
+}
+
+func TestGenerateStatefulSetsDefWithExternalConfigAndTLS(t *testing.T) {
+	meta, owner := statefulSetTestMetadata()
+	tolerations := []corev1.Toleration{{
+		Key: "node.kubernetes.io/unreachable", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoExecute,
+	}}
+	params := statefulSetParameters{
+		Replicas: ptr.To[int32](3), ClusterMode: true, NodeConfVolume: true, ExternalConfig: ptr.To(""),
+		Tolerations: &tolerations, ServiceAccountName: ptr.To("redis"),
+	}
+	container := containerParameters{
+		Image: "redis:latest", EnvVars: &[]corev1.EnvVar{{Name: "REDIS_MAJOR_VERSION", Value: "1.0"}},
+		TLSConfig: &common.TLSConfig{Secret: corev1.SecretVolumeSource{SecretName: "sts-secret"}},
+		ACLConfig: &common.ACLConfig{Secret: &corev1.SecretVolumeSource{SecretName: "sts-acl"}},
+	}
+	got := generateStatefulSetsDef(meta, params, owner, initContainerParameters{}, container, nil)
+	want := expectedStatefulSet(corev1.PodSpec{
+		Tolerations: tolerations, ServiceAccountName: "redis", InitContainers: []corev1.Container{},
+		Containers: []corev1.Container{expectedTLSRedisContainer()},
+		Volumes: []corev1.Volume{
+			{Name: "config", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+			{Name: "external-config", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{}}},
+			{Name: "tls-certs", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "sts-secret"}}},
+			{Name: "acl-secret", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "sts-acl"}}},
+		},
+	})
+	assert.Equal(t, want, got)
+}
+
+func expectedTLSRedisContainer() corev1.Container {
+	probe := expectedRedisProbe(" --tls --cert ${REDIS_TLS_CERT} --key ${REDIS_TLS_CERT_KEY} ${REDIS_TLS_CA_CERT:+--cacert} ${REDIS_TLS_CA_CERT}")
+	return corev1.Container{
+		Name: "test-sts", Image: "redis:latest",
+		Env: []corev1.EnvVar{
+			{Name: "ACL_FILE_PATH", Value: "/etc/redis/user.acl"},
+			{Name: "ACL_MODE", Value: "true"},
+			{Name: "REDIS_ADDR", Value: "redis://localhost:6379"},
+			{Name: "REDIS_MAJOR_VERSION", Value: "1.0"},
+			{Name: "REDIS_TLS_CERT", Value: "/tls/tls.crt"},
+			{Name: "REDIS_TLS_CERT_KEY", Value: "/tls/tls.key"},
+			{Name: "SERVER_MODE"},
+			{Name: "SETUP_MODE"},
+			{Name: "TLS_MODE", Value: "true"},
+		},
+		ReadinessProbe: probe, LivenessProbe: probe,
+		VolumeMounts: []corev1.VolumeMount{
+			{Name: "tls-certs", MountPath: "/tls", ReadOnly: true},
+			{Name: "acl-secret", MountPath: "/etc/redis/user.acl", SubPath: "user.acl"},
+			{Name: "external-config", MountPath: "/etc/redis/external.conf.d"},
+		},
+	}
+}
+
+func TestGenerateStatefulSetsDefWithPersistentCluster(t *testing.T) {
+	meta, owner := statefulSetTestMetadata()
+	pullSecrets := []corev1.LocalObjectReference{{Name: "redis-secret"}}
+	params := statefulSetParameters{
+		Replicas: ptr.To[int32](3), EnableMetrics: true, ClusterMode: true, NodeConfVolume: true,
+		ImagePullSecrets: &pullSecrets,
+	}
+	init := initContainerParameters{Enabled: ptr.To(true), Image: "redis-init:latest"}
+	container := containerParameters{
+		Image: "redis:latest", PersistenceEnabled: ptr.To(true),
+		AdditionalVolume: []corev1.Volume{{Name: "additional-vol"}},
+	}
+	sidecars := []common.Sidecar{{Name: "redis-sidecare", Image: "redis-sidecar:latest", ImagePullPolicy: corev1.PullAlways}}
+	got := generateStatefulSetsDef(meta, params, owner, init, container, sidecars)
+	probe := expectedRedisProbe("")
+	want := expectedStatefulSet(corev1.PodSpec{
+		InitContainers: []corev1.Container{{Name: "inittest-sts", Image: "redis-init:latest", Env: []corev1.EnvVar{}}},
+		Containers: []corev1.Container{
+			{
+				Name: "test-sts", Image: "redis:latest",
+				Env: []corev1.EnvVar{
+					{Name: "PERSISTENCE_ENABLED", Value: "true"},
+					{Name: "REDIS_ADDR", Value: "redis://localhost:6379"},
+					{Name: "SERVER_MODE"},
+					{Name: "SETUP_MODE"},
+				},
+				ReadinessProbe: probe, LivenessProbe: probe,
+				VolumeMounts: []corev1.VolumeMount{{Name: "node-conf", MountPath: "/node-conf"}, {Name: "test-sts", MountPath: "/data"}},
+			},
+			expectedExporterContainer(),
+			{Name: "redis-sidecare", Image: "redis-sidecar:latest", ImagePullPolicy: corev1.PullAlways},
+		},
+		Volumes: []corev1.Volume{
+			{Name: "config", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+			{Name: "additional-vol"},
+		},
+		ImagePullSecrets: pullSecrets,
+	})
+	for _, name := range []string{"node-conf", "test-sts"} {
+		want.Spec.VolumeClaimTemplates = append(want.Spec.VolumeClaimTemplates, corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Annotations: want.Annotations},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+				VolumeMode:  ptr.To(corev1.PersistentVolumeFilesystem),
+			},
 		})
 	}
+	assert.Equal(t, want, got)
 }
 
 func TestGenerateStatefulSetsDefPodManagementPolicy(t *testing.T) {
@@ -2871,6 +1546,249 @@ func TestGenerateInitContainerDefMountsACLFile(t *testing.T) {
 			}
 			require.Len(t, aclMounts, 1)
 			assert.Equal(t, tt.wantMount, aclMounts[0])
+		})
+	}
+}
+
+func TestComputeConfigMapChecksum(t *testing.T) {
+	// nil ConfigMap yields an empty checksum.
+	assert.Empty(t, computeConfigMapChecksum(nil))
+
+	base := &corev1.ConfigMap{Data: map[string]string{"redis.conf": "maxmemory 100mb", "extra.conf": "appendonly yes"}}
+	// Reordered keys must produce an identical checksum (map iteration order
+	// must not affect the digest).
+	reordered := &corev1.ConfigMap{Data: map[string]string{"extra.conf": "appendonly yes", "redis.conf": "maxmemory 100mb"}}
+	assert.Equal(t, computeConfigMapChecksum(base), computeConfigMapChecksum(reordered))
+	assert.NotEmpty(t, computeConfigMapChecksum(base))
+
+	// Changing a value changes the checksum.
+	changed := &corev1.ConfigMap{Data: map[string]string{"redis.conf": "maxmemory 200mb", "extra.conf": "appendonly yes"}}
+	assert.NotEqual(t, computeConfigMapChecksum(base), computeConfigMapChecksum(changed))
+
+	// BinaryData is included in the checksum.
+	withBinary := &corev1.ConfigMap{
+		Data:       map[string]string{"redis.conf": "maxmemory 100mb", "extra.conf": "appendonly yes"},
+		BinaryData: map[string][]byte{"blob": []byte("payload")},
+	}
+	assert.NotEqual(t, computeConfigMapChecksum(base), computeConfigMapChecksum(withBinary))
+}
+
+func TestCreateOrUpdateStateFulKeepsTemplateWhenConfigIsUnavailable(t *testing.T) {
+	ctx := context.Background()
+	meta := metav1.ObjectMeta{Name: "redis", Namespace: "default"}
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "config", Namespace: meta.Namespace}}
+	cl := k8sClientFake.NewSimpleClientset(cm)
+	params := statefulSetParameters{Replicas: ptr.To(int32(1)), ExternalConfig: &cm.Name}
+	container := containerParameters{Image: "redis:7"}
+	apply := func() error {
+		return CreateOrUpdateStateFul(ctx, cl, meta.Namespace, meta, params, metav1.OwnerReference{Name: meta.Name, UID: "redis"}, initContainerParameters{}, container, nil)
+	}
+	template := func() corev1.PodTemplateSpec {
+		t.Helper()
+		sts, err := cl.AppsV1().StatefulSets(meta.Namespace).Get(ctx, meta.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		return sts.Spec.Template
+	}
+
+	require.NoError(t, apply())
+	before := template()
+	require.NotEmpty(t, before.Annotations[externalConfigChecksumAnnotation])
+	require.NoError(t, cl.CoreV1().ConfigMaps(meta.Namespace).Delete(ctx, cm.Name, metav1.DeleteOptions{}))
+	container.Image = "redis:8"
+	require.NoError(t, apply())
+	assert.Equal(t, before, template())
+
+	cl.PrependReactor("get", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, kerrors.NewServiceUnavailable("temporary failure")
+	})
+	require.True(t, kerrors.IsServiceUnavailable(apply()))
+	assert.Equal(t, before, template())
+}
+
+// externalConfigChecksumAnnotation mirrors common.AnnotationKeyExternalConfigChecksum.
+// It is duplicated as a literal here on purpose so the test fails if the wire value
+// of the annotation key ever changes unintentionally.
+const externalConfigChecksumAnnotation = "redis.opstreelabs.in/external-config-checksum"
+
+func TestCreateOrUpdateStateFulExternalConfigChecksum(t *testing.T) {
+	ns := "test-ns"
+	cmName := "redis-external-config"
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: cmName, Namespace: ns},
+		Data:       map[string]string{"redis.conf": "maxmemory 100mb"},
+	}
+	client := k8sClientFake.NewSimpleClientset(cm)
+
+	stsMeta := metav1.ObjectMeta{Name: "test-sts", Namespace: ns}
+	params := statefulSetParameters{
+		Replicas:       ptr.To(int32(1)),
+		ExternalConfig: ptr.To(cmName),
+	}
+	ownerDef := metav1.OwnerReference{Name: "test-sts", UID: "test-uid"}
+	containerParams := containerParameters{Image: "redis:latest"}
+
+	// First reconcile creates the StatefulSet with a checksum annotation on the pod template.
+	require.NoError(t, CreateOrUpdateStateFul(context.TODO(), client, ns, stsMeta, params, ownerDef, initContainerParameters{}, containerParams, nil))
+
+	sts, err := client.AppsV1().StatefulSets(ns).Get(context.TODO(), "test-sts", metav1.GetOptions{})
+	require.NoError(t, err)
+	firstChecksum := sts.Spec.Template.Annotations[externalConfigChecksumAnnotation]
+	assert.NotEmpty(t, firstChecksum, "expected external config checksum annotation on pod template")
+
+	// Editing the ConfigMap must change the checksum and roll the StatefulSet.
+	cm.Data["redis.conf"] = "maxmemory 200mb"
+	_, err = client.CoreV1().ConfigMaps(ns).Update(context.TODO(), cm, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	require.NoError(t, CreateOrUpdateStateFul(context.TODO(), client, ns, stsMeta, params, ownerDef, initContainerParameters{}, containerParams, nil))
+
+	sts, err = client.AppsV1().StatefulSets(ns).Get(context.TODO(), "test-sts", metav1.GetOptions{})
+	require.NoError(t, err)
+	secondChecksum := sts.Spec.Template.Annotations[externalConfigChecksumAnnotation]
+	assert.NotEmpty(t, secondChecksum)
+	assert.NotEqual(t, firstChecksum, secondChecksum, "checksum annotation must change when the ConfigMap content changes")
+}
+
+func TestCreateOrUpdateStateFulNoExternalConfigChecksum(t *testing.T) {
+	ns := "test-ns"
+	client := k8sClientFake.NewSimpleClientset()
+
+	stsMeta := metav1.ObjectMeta{Name: "test-sts", Namespace: ns}
+	params := statefulSetParameters{Replicas: ptr.To(int32(1))} // ExternalConfig nil
+	containerParams := containerParameters{Image: "redis:latest"}
+
+	require.NoError(t, CreateOrUpdateStateFul(context.TODO(), client, ns, stsMeta, params, metav1.OwnerReference{Name: "test-sts"}, initContainerParameters{}, containerParams, nil))
+
+	sts, err := client.AppsV1().StatefulSets(ns).Get(context.TODO(), "test-sts", metav1.GetOptions{})
+	require.NoError(t, err)
+	_, ok := sts.Spec.Template.Annotations[externalConfigChecksumAnnotation]
+	assert.False(t, ok, "no checksum annotation should be set when ExternalConfig is nil")
+}
+
+// TestCreateOrUpdateStateFulClusterPerStatefulSetChecksum mirrors the cluster path,
+// where leader and follower are generated as separate StatefulSets each with their
+// own external config ConfigMap, and asserts they get independent checksums.
+func TestCreateOrUpdateStateFulClusterPerStatefulSetChecksum(t *testing.T) {
+	ns := "test-ns"
+	leaderCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "leader-config", Namespace: ns},
+		Data:       map[string]string{"redis.conf": "maxmemory 100mb"},
+	}
+	followerCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "follower-config", Namespace: ns},
+		Data:       map[string]string{"redis.conf": "maxmemory 200mb"},
+	}
+	client := k8sClientFake.NewSimpleClientset(leaderCM, followerCM)
+	containerParams := containerParameters{Image: "redis:latest"}
+
+	create := func(name, cmName string) *appsv1.StatefulSet {
+		meta := metav1.ObjectMeta{Name: name, Namespace: ns}
+		params := statefulSetParameters{Replicas: ptr.To(int32(1)), ExternalConfig: ptr.To(cmName)}
+		require.NoError(t, CreateOrUpdateStateFul(context.TODO(), client, ns, meta, params, metav1.OwnerReference{Name: name, UID: apimachinerytypes.UID("uid-" + name)}, initContainerParameters{}, containerParams, nil))
+		sts, err := client.AppsV1().StatefulSets(ns).Get(context.TODO(), name, metav1.GetOptions{})
+		require.NoError(t, err)
+		return sts
+	}
+
+	leaderSts := create("test-leader", "leader-config")
+	followerSts := create("test-follower", "follower-config")
+
+	leaderChecksum := leaderSts.Spec.Template.Annotations[externalConfigChecksumAnnotation]
+	followerChecksum := followerSts.Spec.Template.Annotations[externalConfigChecksumAnnotation]
+	assert.NotEmpty(t, leaderChecksum)
+	assert.NotEmpty(t, followerChecksum)
+	assert.NotEqual(t, leaderChecksum, followerChecksum, "leader and follower reference different ConfigMaps and must get different checksums")
+}
+
+func TestCreateOrUpdateStateFulSecretVersions(t *testing.T) {
+	ctx := context.Background()
+	const ns = "test-ns"
+	tls := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "tls", Namespace: ns, ResourceVersion: "11"}}
+	auth := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "auth", Namespace: ns, ResourceVersion: "12"}}
+	cl := k8sClientFake.NewSimpleClientset(tls, auth)
+	meta := metav1.ObjectMeta{Name: "redis", Namespace: ns}
+	params := statefulSetParameters{Replicas: ptr.To(int32(1))}
+	container := containerParameters{
+		Image: "redis:7", TLSConfig: &common.TLSConfig{Secret: corev1.SecretVolumeSource{SecretName: tls.Name}},
+		EnabledPassword: ptr.To(true), SecretName: &auth.Name, SecretKey: ptr.To("password"),
+	}
+	apply := func() error {
+		return CreateOrUpdateStateFul(ctx, cl, ns, meta, params, metav1.OwnerReference{Name: meta.Name, UID: "redis"}, initContainerParameters{}, container, nil)
+	}
+	template := func() corev1.PodTemplateSpec {
+		t.Helper()
+		sts, err := cl.AppsV1().StatefulSets(ns).Get(ctx, meta.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		return sts.Spec.Template
+	}
+	require.NoError(t, apply())
+	before := template()
+	assert.JSONEq(t, `{"tls":"11","auth":"12"}`, before.Annotations["redis.opstreelabs.in/secret-versions"])
+	require.NoError(t, cl.CoreV1().Secrets(ns).Delete(ctx, auth.Name, metav1.DeleteOptions{}))
+	require.NoError(t, apply())
+	assert.Equal(t, before, template())
+}
+
+// TestCreateOrUpdateStateFulRequeuesOnTransientChecksumError verifies that a transient
+// source-lookup failure still applies the StatefulSet but surfaces an error, so the
+// controller requeues and converges (important for the standalone controller, which
+// has no periodic requeue).
+func TestCreateOrUpdateStateFulRequeuesOnTransientChecksumError(t *testing.T) {
+	ns := "test-ns"
+	client := k8sClientFake.NewSimpleClientset()
+	client.PrependReactor("get", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, kerrors.NewServiceUnavailable("apiserver is having a moment")
+	})
+
+	meta := metav1.ObjectMeta{Name: "test-sts", Namespace: ns}
+	params := statefulSetParameters{Replicas: ptr.To(int32(1)), ExternalConfig: ptr.To("redis-external-config")}
+	containerParams := containerParameters{Image: "redis:latest"}
+
+	err := CreateOrUpdateStateFul(context.TODO(), client, ns, meta, params, metav1.OwnerReference{Name: "test-sts", UID: "test-uid"}, initContainerParameters{}, containerParams, nil)
+	require.Error(t, err, "a transient checksum lookup error must be surfaced so the reconcile requeues")
+
+	// The StatefulSet is still applied (without the checksum, which will be stamped on retry).
+	sts, getErr := client.AppsV1().StatefulSets(ns).Get(context.TODO(), "test-sts", metav1.GetOptions{})
+	require.NoError(t, getErr)
+	_, ok := sts.Spec.Template.Annotations[externalConfigChecksumAnnotation]
+	assert.False(t, ok, "no checksum should be stamped when the source could not be read")
+}
+
+func TestIsStatefulSetReadyHandlesUpdateStrategies(t *testing.T) {
+	onDelete := appsv1.StatefulSetUpdateStrategy{Type: appsv1.OnDeleteStatefulSetStrategyType}
+	rolling := appsv1.StatefulSetUpdateStrategy{Type: appsv1.RollingUpdateStatefulSetStrategyType}
+	partitioned := appsv1.StatefulSetUpdateStrategy{
+		Type:          appsv1.RollingUpdateStatefulSetStrategyType,
+		RollingUpdate: &appsv1.RollingUpdateStatefulSetStrategy{Partition: ptr.To[int32](1)},
+	}
+	for _, tt := range []struct {
+		name                           string
+		strategy                       appsv1.StatefulSetUpdateStrategy
+		desired, total, ready, updated int32
+		want                           bool
+	}{
+		{"OnDelete passes once every pod runs the update revision", onDelete, 3, 3, 3, 3, true},
+		{"OnDelete stays unready until every pod runs the update revision", onDelete, 3, 3, 3, 2, false},
+		{"OnDelete waits for surplus pods to be deleted", onDelete, 1, 2, 1, 1, false},
+		{"RollingUpdate still waits for CurrentRevision to catch up", rolling, 3, 3, 3, 3, false},
+		{"RollingUpdate has updated all pods above the partition", partitioned, 3, 3, 3, 2, true},
+		{"RollingUpdate waits for remaining pods above the partition", partitioned, 3, 3, 3, 1, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			sts := &appsv1.StatefulSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "redis-leader", Namespace: "default", Generation: 2},
+				Spec:       appsv1.StatefulSetSpec{Replicas: &tt.desired, UpdateStrategy: tt.strategy},
+				Status: appsv1.StatefulSetStatus{
+					ObservedGeneration: 2,
+					Replicas:           tt.total,
+					ReadyReplicas:      tt.ready,
+					UpdatedReplicas:    tt.updated,
+					CurrentRevision:    "old",
+					UpdateRevision:     "new",
+				},
+			}
+			svc := NewStatefulSetService(k8sClientFake.NewSimpleClientset(sts))
+			assert.Equal(t, tt.want, svc.IsStatefulSetReady(t.Context(), sts.Namespace, sts.Name))
 		})
 	}
 }

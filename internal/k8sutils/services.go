@@ -4,14 +4,17 @@ import (
 	"context"
 	"strconv"
 
+	commonapi "github.com/OT-CONTAINER-KIT/redis-operator/api/common/v1beta2"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/util/maps"
 	"github.com/banzaicloud/k8s-objectmatcher/patch"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -30,6 +33,15 @@ type exporterPortProvider func() (port int, enable bool)
 
 var disableMetrics exporterPortProvider = func() (int, bool) {
 	return 0, false
+}
+
+func metricsPortProvider(exporter *commonapi.RedisExporter) exporterPortProvider {
+	if exporter == nil {
+		return disableMetrics
+	}
+	return func() (int, bool) {
+		return ptr.Deref(exporter.Port, common.RedisExporterPort), exporter.Enabled
+	}
 }
 
 // generateServiceDef generates service definition for Redis
@@ -224,4 +236,45 @@ func CreateOrUpdateMetricsService(ctx context.Context, namespace string, service
 		return err
 	}
 	return patchService(ctx, storedService, service, namespace, cl)
+}
+
+// ReconcileMetricsService creates or updates the metrics Service while the exporter
+// is enabled and deletes the owner's metrics Service when the exporter is disabled.
+func ReconcileMetricsService(ctx context.Context, namespace string, serviceName string, selectorLabels map[string]string, ownerDef metav1.OwnerReference, exporterPort int, enabled bool, cl kubernetes.Interface) error {
+	if enabled {
+		return CreateOrUpdateMetricsService(ctx, namespace, serviceName, selectorLabels, ownerDef, exporterPort, cl)
+	}
+	storedService, err := getService(ctx, cl, namespace, serviceName)
+	if errors.IsNotFound(err) {
+		log.FromContext(ctx).V(1).Info("Metrics Service is absent", "service", serviceName)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, ref := range storedService.OwnerReferences {
+		if ownerDef.UID != "" && ref.UID == ownerDef.UID {
+			return deleteService(ctx, cl, namespace, serviceName, storedService.UID)
+		}
+	}
+	log.FromContext(ctx).V(1).Info("Skipping metrics Service deletion because ownership does not match", "service", serviceName, "ownerUID", ownerDef.UID)
+	return nil
+}
+
+func deleteService(ctx context.Context, cl kubernetes.Interface, namespace, serviceName string, uid types.UID) error {
+	opts := metav1.DeleteOptions{}
+	if uid != "" {
+		opts.Preconditions = &metav1.Preconditions{UID: &uid}
+	}
+	err := cl.CoreV1().Services(namespace).Delete(ctx, serviceName, opts)
+	if errors.IsNotFound(err) {
+		log.FromContext(ctx).V(1).Info("Redis Service is already absent", "service", serviceName)
+		return nil
+	}
+	if err != nil {
+		log.FromContext(ctx).Error(err, "Redis Service deletion failed")
+		return err
+	}
+	log.FromContext(ctx).V(1).Info("Redis Service delete was successful", "service", serviceName)
+	return nil
 }

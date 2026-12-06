@@ -80,6 +80,9 @@ Redis replication configuration can be customized by [values.yaml](https://githu
 | sentinel.announceHostnames | string | `"no"` | Whether Sentinel announces hostnames to clients |
 | sentinel.redisSecret.secretName | string | `""` | Secret containing the Sentinel password (`requirepass` on port 26379) |
 | sentinel.redisSecret.secretKey | string | `""` | Key in the secret containing the Sentinel password |
+| sentinel.pdb.enabled | bool | `false` | Creates a PodDisruptionBudget for the Sentinel pods, named after the Sentinel StatefulSet. The top-level `pdb` covers only the Redis pods |
+| sentinel.pdb.minAvailable | int | `null` | Minimum number of Sentinel pods that must stay available. With neither this nor `maxUnavailable` set, a majority of the Sentinels |
+| sentinel.pdb.maxUnavailable | int | `null` | Maximum number of Sentinel pods that can be unavailable. Takes precedence over `minAvailable` |
 
 ## RedisReplication Instance Configuration
 
@@ -180,9 +183,9 @@ The sentinel image only configures the TLS listener, so the operator adds `tls-r
 
 Sentinel-aware clients must connect to the Sentinel service over TLS and present a client certificate signed by the same CA.
 
-When the certificate is reissued, the operator uses the new one from its next reconcile on, because it reads the secret every time it connects. The secret is mounted as a directory, so the files in the Sentinel pods are updated too, but a running Sentinel keeps the certificate it loaded at startup: Sentinel has no `CONFIG` command, and `SENTINEL CONFIG SET` does not accept the TLS settings. The Sentinel pods have to restart before the old certificate expires. Sentinels with the old and the new certificate keep working together as long as both are signed by the same CA. The Redis pods likewise keep the certificate they loaded until they restart.
+On certificate renewal, the operator records the TLS Secret's new resource version in both the Redis and embedded Sentinel pod templates. With rolling updates, Kubernetes replaces the pods so the processes load the new certificate. Keep the old and new certificates valid under the same CA during the rollout so pods can still communicate.
 
-Restart the Sentinel pods one at a time, each after the previous one is ready again. The operator copies the annotations of the RedisReplication to the Redis and the Sentinel StatefulSets and their pod templates, except those listed in `spec.kubernetesConfig.ignoreAnnotations` and `spec.sentinel.ignoreAnnotations` respectively, and keeps changes others make to a pod template, such as the annotation `kubectl rollout restart` adds. A tool that restarts workloads when a Secret changes can therefore be pointed at both StatefulSets through the annotations of the RedisReplication.
+Changes to the Redis password or the embedded Sentinel password also update both templates. Sentinel uses the Redis password to monitor the master, and Redis uses the Sentinel password in its preStop hook. An external Secret reloader is unnecessary for these rotations. The operator still copies annotations from the RedisReplication to both StatefulSets and their pod templates, subject to `spec.kubernetesConfig.ignoreAnnotations` for Redis and `spec.sentinel.ignoreAnnotations` for Sentinel.
 
 ```yaml
 apiVersion: redis.redis.opstreelabs.in/v1beta2
