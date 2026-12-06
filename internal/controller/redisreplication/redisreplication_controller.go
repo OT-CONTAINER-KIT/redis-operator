@@ -87,17 +87,18 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 type replicationRound struct {
 	observation     *redishealer.SentinelObservation
-	recheck         func() (*redishealer.SentinelObservation, error)
+	demotionPending bool
+	recheck         func(bool) (*redishealer.SentinelObservation, error)
 	masterToMonitor string
 }
 
 func (r *Reconciler) reconcileReplication(ctx context.Context, instance *rrvb2.RedisReplication) (ctrl.Result, error) {
-	obs, err := r.observeSentinels(ctx, instance)
+	obs, err := r.observeSentinels(ctx, instance, false)
 	if err != nil {
 		return intctrlutil.RequeueE(ctx, err, "could not observe linked Sentinel")
 	}
-	round := replicationRound{observation: obs, recheck: func() (*redishealer.SentinelObservation, error) {
-		return r.observeSentinels(ctx, instance)
+	round := replicationRound{observation: obs, recheck: func(readReplicas bool) (*redishealer.SentinelObservation, error) {
+		return r.observeSentinels(ctx, instance, readReplicas)
 	}}
 	result, err := r.reconcileRedisLinks(ctx, instance, &round)
 	if err != nil || result.Requeue {
@@ -105,7 +106,13 @@ func (r *Reconciler) reconcileReplication(ctx context.Context, instance *rrvb2.R
 	}
 	configErr := r.configureReplicationSentinel(ctx, instance, round.masterToMonitor, round.observation)
 	result, statusErr := r.reconcileStatus(ctx, instance, round.observation)
-	return result, errors.Join(configErr, statusErr)
+	if err := errors.Join(configErr, statusErr); err != nil || result.Requeue {
+		return result, err
+	}
+	if round.demotionPending {
+		return intctrlutil.RequeueAfter(ctx, 5*time.Second, "waiting for Sentinel to demote returning masters")
+	}
+	return result, nil
 }
 
 // UpdateRedisReplicationMaster records masterNode as the master of the
@@ -254,14 +261,14 @@ func replicationLinkRetry(err error) time.Duration {
 	return replicationLinkRetryInterval
 }
 
-func (r *Reconciler) createRedisReplicationLink(ctx context.Context, instance *rrvb2.RedisReplication, pods []string, realMaster string) error {
-	if err := r.ensureMasterHoldsData(ctx, instance, pods, realMaster); err != nil {
+func (r *Reconciler) createRedisReplicationLink(ctx context.Context, instance *rrvb2.RedisReplication, candidates, targets []string, realMaster string) error {
+	if err := r.ensureMasterHoldsData(ctx, instance, candidates, realMaster); err != nil {
 		return err
 	}
 	if r.CreateRedisReplicationLink != nil {
-		return r.CreateRedisReplicationLink(ctx, r.K8sClient, instance, pods, realMaster)
+		return r.CreateRedisReplicationLink(ctx, r.K8sClient, instance, targets, realMaster)
 	}
-	return k8sutils.CreateMasterSlaveReplication(ctx, r.K8sClient, instance, pods, realMaster)
+	return k8sutils.CreateMasterSlaveReplication(ctx, r.K8sClient, instance, targets, realMaster)
 }
 
 func (r *Reconciler) configureReplicationSentinel(ctx context.Context, instance *rrvb2.RedisReplication, masterPodName string, obs *redishealer.SentinelObservation) error {
@@ -301,7 +308,7 @@ func (r *Reconciler) observedRedisReplicationMaster(ctx context.Context, instanc
 }
 
 func initialStandaloneBootstrap(instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, obs *redishealer.SentinelObservation) bool {
-	return !instance.EnableSentinel() && instance.Status.MasterNode == "" && len(topology.Slaves) == 0 && obs.Monitored == 0
+	return !instance.EnableSentinel() && instance.Status.MasterNode == "" && len(topology.Slaves) == 0 && obs.Monitored == 0 && len(obs.UnreachablePods) == 0
 }
 
 func (r *Reconciler) verifyInitializingMaster(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, host string) (string, error) {
@@ -560,7 +567,7 @@ func (r *Reconciler) unreadyStatefulSet(ctx context.Context, instance *rrvb2.Red
 func (r *Reconciler) reconcileReplicationTopology(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, round *replicationRound) (ctrl.Result, error) {
 	repair := r.needsLinkRepair(ctx, instance, topology)
 	if repair {
-		if err := round.recheckElection(); err != nil {
+		if err := round.recheckElection(len(topology.Masters) > 1); err != nil {
 			return retryMasterObservation(ctx, err)
 		}
 	}
@@ -571,10 +578,12 @@ func (r *Reconciler) reconcileReplicationTopology(ctx context.Context, instance 
 	}
 	configure := instance.EnableSentinel()
 	if repair && obs.InitializingHost() == "" {
-		master, configure, err = r.repairReplicationLinks(ctx, instance, topology, master, obs)
+		master, configure, err = r.repairReplicationLinks(ctx, instance, topology, master, round)
 		if err != nil {
 			log.FromContext(ctx).Error(err, "Failed to configure Redis replication", "master", master)
-			return intctrlutil.RequeueAfter(ctx, replicationLinkRetry(err), "")
+			if !round.demotionPending {
+				return intctrlutil.RequeueAfter(ctx, replicationLinkRetry(err), "")
+			}
 		}
 	}
 	if configure {
@@ -584,15 +593,15 @@ func (r *Reconciler) reconcileReplicationTopology(ctx context.Context, instance 
 	return intctrlutil.Reconciled()
 }
 
-func (round *replicationRound) recheckElection() error {
+func (round *replicationRound) recheckElection(readReplicas bool) error {
 	if round.observation == nil || round.recheck == nil {
 		return nil
 	}
-	fresh, err := round.recheck()
+	fresh, err := round.recheck(readReplicas)
 	if err != nil {
 		return fmt.Errorf("recheck linked Sentinel: %w", err)
 	}
-	if fresh == nil {
+	if fresh == nil || (round.observation.Monitored > 0 && fresh.Monitored == 0) {
 		return redishealer.ErrSentinelUnconverged
 	}
 	round.observation = fresh
@@ -609,12 +618,12 @@ func (r *Reconciler) needsLinkRepair(ctx context.Context, instance *rrvb2.RedisR
 	return len(topology.Masters) == 1 && len(topology.Slaves) > 0 && r.redisReplicationRealMaster(ctx, instance, topology.Masters) == ""
 }
 
-func (r *Reconciler) repairReplicationLinks(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, master string, obs *redishealer.SentinelObservation) (string, bool, error) {
+func (r *Reconciler) repairReplicationLinks(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, master string, round *replicationRound) (string, bool, error) {
 	if len(topology.Masters) > 1 {
-		master, err := r.reconcileMultipleMasters(ctx, instance, topology, master)
+		master, err := r.reconcileMultipleMasters(ctx, instance, topology, master, round)
 		return master, instance.EnableSentinel(), err
 	}
-	configure, err := r.reconcileDisconnectedReplicas(ctx, instance, topology, master, obs)
+	configure, err := r.reconcileDisconnectedReplicas(ctx, instance, topology, master, round.observation)
 	return master, configure, err
 }
 
@@ -625,14 +634,40 @@ func retryMasterObservation(ctx context.Context, err error) (ctrl.Result, error)
 	return intctrlutil.RequeueE(ctx, err, "could not verify replication master")
 }
 
-func (r *Reconciler) reconcileMultipleMasters(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, master string) (string, error) {
+func (r *Reconciler) reconcileMultipleMasters(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, master string, round *replicationRound) (string, error) {
 	if master == "" && len(topology.Slaves) == 0 {
 		master = r.bootstrapReplicationMaster(ctx, instance, topology.Masters)
 	}
 	if master == "" {
 		return "", nil
 	}
-	return master, r.createRedisReplicationLink(ctx, instance, topology.Masters, master)
+	targets := topology.Masters
+	if obs := round.observation; obs != nil && obs.ElectedHost != "" {
+		var err error
+		targets, err = untrackedMasters(topology.Masters, master, obs.TrackedReplicas)
+		if err != nil {
+			return master, err
+		}
+		round.demotionPending = len(targets) < len(topology.Masters)
+	}
+	if len(targets) == 1 {
+		return master, nil
+	}
+	return master, r.createRedisReplicationLink(ctx, instance, topology.Masters, targets, master)
+}
+
+func untrackedMasters(masters []string, elected string, tracked map[string]bool) ([]string, error) {
+	targets := make([]string, 0, len(masters))
+	for _, name := range masters {
+		known, observed := tracked[name]
+		if !observed {
+			return nil, fmt.Errorf("%w: no Sentinel replica observation for pod %s", redishealer.ErrSentinelUnconverged, name)
+		}
+		if name == elected || !known {
+			targets = append(targets, name)
+		}
+	}
+	return targets, nil
 }
 
 func (r *Reconciler) bootstrapReplicationMaster(ctx context.Context, instance *rrvb2.RedisReplication, masters []string) string {
@@ -656,11 +691,15 @@ func (r *Reconciler) reconcileDisconnectedReplicas(ctx context.Context, instance
 		return r.recoverOrphanedReplicas(ctx, instance, topology, master, obs)
 	}
 	if obs != nil && obs.ElectedHost != "" {
+		if obs.ElectionDisputed() {
+			return false, redishealer.ErrSentinelUnconverged
+		}
 		if _, err := r.electedCandidate(ctx, instance, topology.Masters, obs.ElectedHost); err != nil {
 			return false, err
 		}
 	}
-	return false, r.createRedisReplicationLink(ctx, instance, append(topology.Masters, topology.Slaves...), master)
+	pods := append(topology.Masters, topology.Slaves...)
+	return false, r.createRedisReplicationLink(ctx, instance, pods, pods, master)
 }
 
 func recordReplicationSize(instance *rrvb2.RedisReplication, observed int) {

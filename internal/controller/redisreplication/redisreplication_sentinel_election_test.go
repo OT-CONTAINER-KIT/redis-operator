@@ -228,7 +228,7 @@ func TestQuerySentinelFailoverInProgressAsksTheLinkedStandaloneSentinel(t *testi
 	}
 
 	r.sentinelClient = redisClient
-	obs, err := r.observeSentinels(context.Background(), newReplicationInstanceForTest())
+	obs, err := r.observeSentinels(context.Background(), newReplicationInstanceForTest(), false)
 
 	require.NoError(t, err)
 	assert.True(t, obs.FailoverInProgress)
@@ -239,7 +239,7 @@ func TestQuerySentinelFailoverInProgressIsFalseWithoutLinkedSentinel(t *testing.
 	r := &Reconciler{Client: emptyCtrlClient(), K8sClient: fake.NewSimpleClientset()}
 
 	r.sentinelClient = redisClient
-	obs, err := r.observeSentinels(context.Background(), newReplicationInstanceForTest())
+	obs, err := r.observeSentinels(context.Background(), newReplicationInstanceForTest(), false)
 
 	require.NoError(t, err)
 	assert.Nil(t, obs)
@@ -253,7 +253,7 @@ func embeddedSentinelSTS(inst *rrvb2.RedisReplication) *appsv1.StatefulSet {
 
 func (r *Reconciler) querySentinelMonitoredMaster(ctx context.Context, client redis.Client, inst *rrvb2.RedisReplication, candidates []string) (string, error) {
 	r.sentinelClient = client
-	obs, err := r.observeSentinels(ctx, inst)
+	obs, err := r.observeSentinels(ctx, inst, false)
 	if err != nil || obs == nil || obs.ElectedHost == "" {
 		return "", err
 	}
@@ -332,9 +332,81 @@ func TestReconcileDefersDemotionUntilNewestEpochConverges(t *testing.T) {
 	require.Empty(t, f.configured)
 	f.sentinel["10.0.1.11"]["config-epoch"] = "2"
 	f.sentinel["10.0.1.11"]["ip"] = masterIP
-	require.Equal(t, 30*time.Second, f.reconcile(t))
-	require.Len(t, f.writes, 1)
+	require.Equal(t, 5*time.Second, f.reconcile(t))
+	require.Empty(t, f.writes)
+	require.Empty(t, f.configured)
+
+	f.sentinel["10.0.1.10"]["ip"], f.sentinel["10.0.1.10"]["config-epoch"] = masterIP, "2"
+	f.sentinelClient.(*fakeSentinelInfoClient).replicasByHost = map[string][]string{"10.0.1.12": {"10.0.0.10:6379"}}
+	require.Equal(t, 5*time.Second, f.reconcile(t))
+	require.Empty(t, f.writes)
+	require.Equal(t, pod1, f.Healer.(*fakeHealer).master)
 	require.Equal(t, []string{pod1}, f.configured)
+
+	f.RedisReplicationTopology = topologyOf([]string{pod1}, []string{pod0, pod2}, nil)
+	f.RedisReplicationRealMaster = func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string { return pod1 }
+	f.sentinelClient.(*fakeSentinelInfoClient).replicaErrByHost = map[string]error{"10.0.1.12": errors.New("unexpected steady-state lookup")}
+	require.Equal(t, 30*time.Second, f.reconcile(t))
+	require.Empty(t, f.writes)
+}
+
+func TestReconcileLinksOnlyTheUntrackedMaster(t *testing.T) {
+	f := newRecoveryFixture(t)
+	f.RedisReplicationTopology = topologyOf([]string{pod0, pod1, pod2}, nil, nil)
+	f.sentinelClient.(*fakeSentinelInfoClient).replicasByHost = map[string][]string{
+		"10.0.1.12": {replicationPodHostname(f.inst, pod0) + ":6379", "10.0.0.12:6380"},
+	}
+	require.Equal(t, 5*time.Second, f.reconcile(t))
+	require.Len(t, f.writes, 1)
+	require.ElementsMatch(t, []string{pod1, pod2}, f.writes[0])
+	require.Equal(t, []string{pod1}, f.configured)
+	require.Equal(t, pod1, f.Healer.(*fakeHealer).master)
+	var updated rrvb2.RedisReplication
+	require.NoError(t, f.Get(t.Context(), client.ObjectKeyFromObject(f.inst), &updated))
+	require.Equal(t, pod1, updated.Status.MasterNode)
+}
+
+func TestReconcileKeepsDataGuardForMixedMasterRepair(t *testing.T) {
+	f := newRecoveryFixture(t)
+	f.RedisReplicationTopology = topologyOf([]string{pod0, pod1, pod2}, nil, nil)
+	f.sentinelClient.(*fakeSentinelInfoClient).replicasByHost = map[string][]string{"10.0.1.12": {"10.0.0.10:6379"}}
+	f.Checker = keyCountsOf(map[string]int64{pod0: 100, pod1: 0, pod2: 0})
+	require.Equal(t, 5*time.Second, f.reconcile(t))
+	require.Empty(t, f.writes)
+	require.Equal(t, []string{pod1}, f.configured)
+	require.Equal(t, pod1, f.Healer.(*fakeHealer).master)
+}
+
+func TestReconcileAbortsRepairWhenSentinelRecheckFails(t *testing.T) {
+	for _, failure := range []string{"disagreement", "unreachable voter", "lost group", "replica lookup"} {
+		t.Run(failure, func(t *testing.T) {
+			f := newRecoveryFixture(t)
+			sentinels := f.sentinelClient.(*fakeSentinelInfoClient)
+			lookupErr := errors.New("NOPERM SENTINEL REPLICAS")
+			f.RedisReplicationTopology = func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication) (k8sutils.RedisReplicationTopology, error) {
+				switch failure {
+				case "disagreement":
+					f.sentinel["10.0.1.12"]["ip"] = "10.0.0.10"
+				case "unreachable voter":
+					sentinels.errByHost = map[string]error{"10.0.1.12": errors.New("NOAUTH")}
+				case "lost group":
+					clear(f.sentinel)
+				case "replica lookup":
+					sentinels.replicaErrByHost = map[string]error{"10.0.1.12": lookupErr}
+				}
+				return k8sutils.RedisReplicationTopology{Masters: []string{pod0, pod1, pod2}}, nil
+			}
+			result, err := f.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.inst)})
+			if failure == "replica lookup" {
+				require.ErrorIs(t, err, lookupErr)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, 5*time.Second, result.RequeueAfter)
+			}
+			require.Empty(t, f.writes)
+			require.Empty(t, f.configured)
+		})
+	}
 }
 
 func TestReconcileDefersDemotionWhenFailoverLeaderIsMissing(t *testing.T) {
@@ -420,7 +492,7 @@ func TestStandaloneSentinelBootstrapBeforeMonitoring(t *testing.T) {
 			r.RedisReplicationTopology = topologyOf([]string{pod0, pod2}, nil, nil)
 			r.RedisReplicationRealMaster = func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string { return "" }
 			inst.Status.MasterNode = ""
-			obs, err := r.observeSentinels(context.Background(), inst)
+			obs, err := r.observeSentinels(context.Background(), inst, false)
 			require.NoError(t, err)
 			result, err := r.reconcileRedis(context.Background(), inst, obs)
 			require.NoError(t, err)

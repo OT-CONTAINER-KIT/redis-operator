@@ -52,11 +52,12 @@ func newRecoveryFixture(t *testing.T) *recoveryFixture {
 	replicas := []string{inst.Name + "-0", inst.Name + "-2"}
 	f := &recoveryFixture{inst: inst, sentinel: map[string]map[string]string{}, info: map[string]map[string]string{}}
 	labels := common.GetRedisLabels(inst.SentinelStatefulSet(), common.SetupTypeSentinel, "sentinel", inst.GetLabels())
+	redisLabels := common.GetRedisLabels(inst.Name, common.SetupTypeReplication, "replication", inst.GetLabels())
 	pods := []runtime.Object{replicationSTS(inst), embeddedSentinelSTS(inst)}
 	for i := 0; i < 3; i++ {
 		name := fmt.Sprintf("%s-%d", inst.Name, i)
 		ip := fmt.Sprintf("10.0.0.%d", 10+i)
-		pods = append(pods, newRunningPodForTest(inst.Namespace, name, ip, map[string]string{"app": inst.Name}, true))
+		pods = append(pods, newRunningPodForTest(inst.Namespace, name, ip, redisLabels, true))
 		f.info[ip] = map[string]string{"role": "slave", "master_host": oldIP, "master_link_status": "down"}
 		ip = fmt.Sprintf("10.0.1.%d", 10+i)
 		pods = append(pods, newRunningPodForTest(inst.Namespace, fmt.Sprintf("%s-%d", inst.SentinelStatefulSet(), i), ip, labels, true))

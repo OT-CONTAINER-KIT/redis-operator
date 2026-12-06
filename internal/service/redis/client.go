@@ -85,6 +85,8 @@ type Service interface {
 	// SentinelMaster returns the fields of SENTINEL MASTER masterGroupName
 	// (ip, quorum, flags...), or nil when the sentinel does not monitor it.
 	SentinelMaster(ctx context.Context, masterGroupName string) (map[string]string, error)
+	// SentinelReplicas returns the normalized host:port of each replica tracked in the group.
+	SentinelReplicas(ctx context.Context, masterGroupName string) ([]string, error)
 	GetClusterInfo(ctx context.Context) (*ClusterStatus, error)
 }
 
@@ -394,6 +396,29 @@ func (c *service) SentinelMaster(ctx context.Context, masterGroupName string) (m
 	}
 	defer client.Close()
 	return sentinelMaster(ctx, client, masterGroupName)
+}
+
+func (c *service) SentinelReplicas(ctx context.Context, group string) ([]string, error) {
+	client := c.createClient()
+	if client == nil {
+		return nil, fmt.Errorf("cannot read Sentinel replicas without a connection")
+	}
+	defer client.Close()
+
+	cmd := rediscli.NewMapStringStringSliceCmd(ctx, "SENTINEL", "REPLICAS", group)
+	if err := client.Process(ctx, cmd); err != nil {
+		return nil, err
+	}
+	var endpoints []string
+	for _, replica := range cmd.Val() {
+		host := NormalizeHost(replica["ip"])
+		port, err := strconv.ParseUint(replica["port"], 10, 16)
+		if host == "" || err != nil || port == 0 {
+			return nil, fmt.Errorf("invalid Sentinel replica address %q port %q", host, replica["port"])
+		}
+		endpoints = append(endpoints, net.JoinHostPort(host, strconv.FormatUint(port, 10)))
+	}
+	return endpoints, nil
 }
 
 // SentinelFailoverInProgress reports whether the fields of SENTINEL MASTER

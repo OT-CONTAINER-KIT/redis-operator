@@ -36,7 +36,8 @@ func (r *Reconciler) recoverOrphanedReplicas(ctx context.Context, inst *rrvb2.Re
 		return bootstrap, nil
 	}
 	log.FromContext(ctx).Info("Reattaching orphaned replicas", "master", master, "replicas", targets)
-	return false, r.createRedisReplicationLink(ctx, inst, append(targets, master), master)
+	pods := append(targets, master)
+	return false, r.createRedisReplicationLink(ctx, inst, pods, pods, master)
 }
 
 func (r *Reconciler) orphanRecoveryTargets(ctx context.Context, inst *rrvb2.RedisReplication, replicas []string, master string, obs *redishealer.SentinelObservation) ([]string, bool, error) {

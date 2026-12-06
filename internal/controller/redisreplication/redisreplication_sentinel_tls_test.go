@@ -24,6 +24,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	clientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 // A standalone RedisSentinel with spec.TLS only accepts TLS connections: the
@@ -57,6 +58,32 @@ func TestQuerySentinelMonitoredMasterReachesTLSSentinelsOverTLS(t *testing.T) {
 
 	require.NoError(t, err)
 	assertSentinelConnectionsUseTLS(t, redisClient.connections)
+}
+
+func TestStandaloneSentinelDefersTrackedMasterOverTLS(t *testing.T) {
+	r := tlsSentinelReconciler(t)
+	inst := newReplicationInstanceForTest()
+	rs, err := r.linkedStandaloneSentinel(t.Context(), inst)
+	require.NoError(t, err)
+	require.NotNil(t, rs)
+	r.Client = clientfake.NewClientBuilder().WithScheme(r.Scheme()).WithStatusSubresource(inst).WithObjects(rs, inst).Build()
+	r.RedisReplicationTopology = topologyOf([]string{pod0, pod2}, nil, nil)
+	healer := &fakeHealer{}
+	r.Healer = healer
+	sentinels := &fakeSentinelInfoClient{infoByHost: map[string]map[string]string{}, replicasByHost: map[string][]string{}}
+	for i := range 3 {
+		host := replicationPodHostname(inst, fmt.Sprintf("%s-%d", rs.GetStatefulSetName(), i))
+		sentinels.infoByHost[host] = standaloneSentinelInfo(rs.Spec.RedisSentinelConfig.MasterGroupName, "10.0.0.10")
+		sentinels.replicasByHost[host] = []string{"10.0.0.12:6379"}
+	}
+	r.sentinelClient = sentinels
+	result, err := r.reconcileReplication(t.Context(), inst)
+	require.NoError(t, err)
+	require.Equal(t, 5*time.Second, result.RequeueAfter)
+	require.Equal(t, pod0, healer.master)
+	require.Len(t, sentinels.connections, 6)
+	assertSentinelConnectionsUseTLS(t, sentinels.connections[:3])
+	assertSentinelConnectionsUseTLS(t, sentinels.connections[3:])
 }
 
 func selfSignedTLSSecret(t *testing.T, namespace, name string) *corev1.Secret {
@@ -102,7 +129,7 @@ func TestQuerySentinelFailoverInProgressReachesTheEmbeddedSentinelOverTLS(t *tes
 	r := &Reconciler{K8sClient: fake.NewSimpleClientset(objects...)}
 
 	r.sentinelClient = redisClient
-	obs, err := r.observeSentinels(context.Background(), instance)
+	obs, err := r.observeSentinels(context.Background(), instance, false)
 
 	require.NoError(t, err)
 	assert.False(t, obs.FailoverInProgress)
