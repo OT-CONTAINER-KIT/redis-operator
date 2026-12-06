@@ -5,7 +5,6 @@ import (
 
 	rvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redis/v1beta2"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common"
-	"github.com/OT-CONTAINER-KIT/redis-operator/internal/util"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -14,15 +13,7 @@ import (
 // CreateStandaloneService method will create standalone service for Redis
 func CreateStandaloneService(ctx context.Context, cr *rvb2.Redis, cl kubernetes.Interface) error {
 	labels := getRedisLabels(cr.Name, standalone, "standalone", cr.Labels)
-	var epp exporterPortProvider
-	if cr.Spec.RedisExporter != nil {
-		epp = func() (port int, enable bool) {
-			defaultP := ptr.To(common.RedisExporterPort)
-			return *util.Coalesce(cr.Spec.RedisExporter.Port, defaultP), cr.Spec.RedisExporter.Enabled
-		}
-	} else {
-		epp = disableMetrics
-	}
+	epp := metricsPortProvider(cr.Spec.RedisExporter)
 	objectMetaInfo := generateObjectMetaInformation(
 		cr.Name,
 		cr.Namespace,
@@ -68,11 +59,7 @@ func CreateStandaloneService(ctx context.Context, cr *rvb2.Redis, cl kubernetes.
 			return err
 		}
 	}
-	exporterEnabled := cr.Spec.RedisExporter != nil && cr.Spec.RedisExporter.Enabled
-	exporterPort := common.RedisExporterPort
-	if exporterEnabled {
-		exporterPort = *util.Coalesce(cr.Spec.RedisExporter.Port, ptr.To(common.RedisExporterPort))
-	}
+	exporterPort, exporterEnabled := epp()
 	selectorLabels := getRedisStableLabels(cr.Name, string(standalone), "standalone")
 	if err = ReconcileMetricsService(ctx, cr.Namespace, cr.Name+"-metrics", selectorLabels, redisAsOwner(cr), exporterPort, exporterEnabled, cl); err != nil {
 		log.FromContext(ctx).Error(err, "Cannot reconcile metrics service for Redis")
@@ -148,7 +135,6 @@ func generateRedisStandaloneParams(cr *rvb2.Redis) statefulSetParameters {
 	return res
 }
 
-// generateRedisStandaloneContainerParams generates Redis container information
 func generateRedisStandaloneContainerParams(cr *rvb2.Redis) containerParameters {
 	trueProperty := true
 	falseProperty := false
@@ -160,12 +146,14 @@ func generateRedisStandaloneContainerParams(cr *rvb2.Redis) containerParameters 
 		SecurityContext: cr.Spec.SecurityContext,
 		Port:            ptr.To(common.RedisPort),
 		HostPort:        cr.Spec.HostPort,
+		EnvVars:         cr.Spec.EnvVars,
+		ReadinessProbe:  cr.Spec.ReadinessProbe,
+		LivenessProbe:   cr.Spec.LivenessProbe,
+		TLSConfig:       cr.Spec.TLS,
+		ACLConfig:       cr.Spec.ACL,
 	}
 	if cr.Spec.RedisConfig != nil {
 		containerProp.MaxMemoryPercentOfLimit = cr.Spec.RedisConfig.MaxMemoryPercentOfLimit
-	}
-	if cr.Spec.EnvVars != nil {
-		containerProp.EnvVars = cr.Spec.EnvVars
 	}
 	if cr.Spec.Storage != nil {
 		containerProp.AdditionalVolume = cr.Spec.Storage.VolumeMount.Volume
@@ -179,33 +167,15 @@ func generateRedisStandaloneContainerParams(cr *rvb2.Redis) containerParameters 
 	} else {
 		containerProp.EnabledPassword = &falseProperty
 	}
-	if cr.Spec.RedisExporter != nil {
-		containerProp.RedisExporterImage = cr.Spec.RedisExporter.Image
-		containerProp.RedisExporterImagePullPolicy = cr.Spec.RedisExporter.ImagePullPolicy
-
-		if cr.Spec.RedisExporter.Resources != nil {
-			containerProp.RedisExporterResources = cr.Spec.RedisExporter.Resources
-		}
-
-		if cr.Spec.RedisExporter.EnvVars != nil {
-			containerProp.RedisExporterEnv = cr.Spec.RedisExporter.EnvVars
-		}
-		containerProp.RedisExporterSecurityContext = cr.Spec.RedisExporter.SecurityContext
-	}
-	if cr.Spec.ReadinessProbe != nil {
-		containerProp.ReadinessProbe = cr.Spec.ReadinessProbe
-	}
-	if cr.Spec.LivenessProbe != nil {
-		containerProp.LivenessProbe = cr.Spec.LivenessProbe
+	if exporter := cr.Spec.RedisExporter; exporter != nil {
+		containerProp.RedisExporterImage = exporter.Image
+		containerProp.RedisExporterImagePullPolicy = exporter.ImagePullPolicy
+		containerProp.RedisExporterSecurityContext = exporter.SecurityContext
+		containerProp.RedisExporterResources = exporter.Resources
+		containerProp.RedisExporterEnv = exporter.EnvVars
 	}
 	if storageHasVolumeClaimTemplate(cr.Spec.Storage) {
 		containerProp.PersistenceEnabled = &trueProperty
-	}
-	if cr.Spec.TLS != nil {
-		containerProp.TLSConfig = cr.Spec.TLS
-	}
-	if cr.Spec.ACL != nil {
-		containerProp.ACLConfig = cr.Spec.ACL
 	}
 	return containerProp
 }
