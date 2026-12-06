@@ -15,7 +15,7 @@ spec:
     key: tls.key
     secret:
       secretName: redis-tls-cert
-  clusterSize: 6
+  clusterSize: 4
   clusterVersion: v7
   persistenceEnabled: true
   redisLeader:

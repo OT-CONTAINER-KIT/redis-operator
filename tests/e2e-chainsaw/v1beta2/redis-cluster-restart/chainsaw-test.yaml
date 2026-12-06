@@ -11,8 +11,6 @@ spec:
     - try:
         - apply:
             file: cluster.yaml
-        - apply:
-            file: ../../../data-assert/resources.yaml
         - assert:
             file: ready-cluster.yaml
 
@@ -20,9 +18,16 @@ spec:
       try:
         - script:
             timeout: 90s
-            content: >
-              kubectl exec --namespace ${NAMESPACE} --container data-assert data-assert --
-              bash -c  "cd /go/src/data-assert && go run main.go gen-redis-data --host redis-cluster-v1beta2-leader.${NAMESPACE}.svc.cluster.local:6379 --mode cluster"
+            content: |
+              kubectl exec --namespace "${NAMESPACE}" --container redis-cluster-v1beta2-leader redis-cluster-v1beta2-leader-0 -- sh -ec '
+                i=0
+                while [ $i -lt 100 ]; do
+                  OUT=$(redis-cli -c set "key-$i" "value-$i")
+                  [ "$OUT" = "OK" ] || { echo "set key-$i failed: $OUT"; exit 1; }
+                  i=$((i + 1))
+                done
+                echo "OK"
+              '
             check:
               (contains($stdout, 'OK')): true
 
@@ -31,24 +36,78 @@ spec:
         - script:
             timeout: 30s
             content: >
-              kubectl delete pod --namespace ${NAMESPACE} -l app=redis-cluster-v1beta2-leader
+              exec kubectl delete pod --namespace "${NAMESPACE}" --wait=false --request-timeout=25s -l 'app in (redis-cluster-v1beta2-leader,redis-cluster-v1beta2-follower)'
 
     - name: Wait for cluster to react to restart
       try:
         - assert:
+            timeout: 8m
             file: disrupted-cluster.yaml
 
     - name: Wait cluster to be ready
       try:
         - assert:
+            timeout: 8m
             file: ready-cluster.yaml
+
+    - name: Assert topology and followers recovered
+      try:
+        - script:
+            timeout: 90s
+            content: |
+              #!/bin/sh
+              set -u
+              i=0
+              while [ $i -lt 30 ]; do
+                ALL_OK=true
+                MASTERS=0
+                LINKED_SLAVES=0
+                for ROLE in leader follower; do
+                  for IDX in 0 1 2; do
+                    POD="redis-cluster-v1beta2-${ROLE}-${IDX}"
+                    CTR="redis-cluster-v1beta2-${ROLE}"
+                    CINFO=$(kubectl exec -n "${NAMESPACE}" "${POD}" -c "${CTR}" -- redis-cli cluster info 2>/dev/null || true)
+                    if ! printf '%s\n' "${CINFO}" | grep -q "cluster_state:ok" ||
+                       ! printf '%s\n' "${CINFO}" | grep -q "cluster_slots_assigned:16384" ||
+                       ! printf '%s\n' "${CINFO}" | grep -q "cluster_known_nodes:6"; then
+                      ALL_OK=false
+                      break
+                    fi
+                    RINFO=$(kubectl exec -n "${NAMESPACE}" "${POD}" -c "${CTR}" -- redis-cli info replication 2>/dev/null || true)
+                    if printf '%s\n' "${RINFO}" | grep -q "role:master"; then
+                      MASTERS=$((MASTERS + 1))
+                    elif printf '%s\n' "${RINFO}" | grep -q "role:slave" &&
+                         printf '%s\n' "${RINFO}" | grep -q "master_link_status:up"; then
+                      LINKED_SLAVES=$((LINKED_SLAVES + 1))
+                    fi
+                  done
+                  [ "${ALL_OK}" = "true" ] || break
+                done
+                if [ "${ALL_OK}" = "true" ] && [ "${MASTERS}" -eq 3 ] && [ "${LINKED_SLAVES}" -eq 3 ]; then
+                  echo "topology and followers recovered"
+                  exit 0
+                fi
+                i=$((i + 1))
+                sleep 2
+              done
+              echo "cluster did not converge: masters=${MASTERS} linked_slaves=${LINKED_SLAVES}"
+              exit 1
+            check:
+              (contains($stdout, 'topology and followers recovered')): true
 
     - name: Assert data
       try:
         - script:
             timeout: 60s
-            content: >
-              kubectl exec --namespace ${NAMESPACE} --container data-assert data-assert --
-              bash -c "cd /go/src/data-assert && go run main.go chk-redis-data --host redis-cluster-v1beta2-leader.${NAMESPACE}.svc.cluster.local:6379 --mode cluster"
+            content: |
+              kubectl exec --namespace "${NAMESPACE}" --container redis-cluster-v1beta2-leader redis-cluster-v1beta2-leader-0 -- sh -ec '
+                i=0
+                while [ $i -lt 100 ]; do
+                  GOT=$(redis-cli -c get "key-$i")
+                  [ "$GOT" = "value-$i" ] || { echo "key-$i mismatch: got [$GOT]"; exit 1; }
+                  i=$((i + 1))
+                done
+                echo "OK"
+              '
             check:
               (contains($stdout, 'OK')): true

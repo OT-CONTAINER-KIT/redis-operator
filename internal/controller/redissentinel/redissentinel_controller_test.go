@@ -14,6 +14,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/yaml"
@@ -132,6 +133,32 @@ var _ = Describe("Redis Sentinel Controller", func() {
 			minAvailable := intstr.FromInt(1)
 			Expect(pdb.Spec.MinAvailable).To(Equal(&minAvailable))
 		})
+	})
+
+	It("creates a metrics Service exposing only the exporter port when enabled", func() {
+		rs := &rsvb2.RedisSentinel{
+			ObjectMeta: metav1.ObjectMeta{Name: "redis-sentinel-metrics", Namespace: ns},
+			Spec: rsvb2.RedisSentinelSpec{
+				Size:             ptr.To(int32(1)),
+				KubernetesConfig: common.KubernetesConfig{Image: testutil.DefaultRedisImage},
+				RedisExporter: &common.RedisExporter{
+					Enabled: true,
+					Image:   "quay.io/opstree/redis-exporter:v1.44.0",
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, rs)).To(Succeed())
+		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, rs)) })
+
+		metricsSvc := &corev1.Service{}
+		Eventually(func() error {
+			return k8sClient.Get(ctx, types.NamespacedName{Name: rs.Name + "-sentinel-metrics", Namespace: ns}, metricsSvc)
+		}, timeout, interval).Should(Succeed())
+		Expect(metricsSvc.Labels).To(HaveKeyWithValue("app.kubernetes.io/component", "metrics"))
+		Expect(metricsSvc.Spec.Ports).To(HaveLen(1))
+		Expect(metricsSvc.Spec.Ports[0].Port).To(Equal(int32(controllercommon.RedisExporterPort)))
+		Expect(metricsSvc.GetOwnerReferences()).To(HaveLen(1))
+		Expect(metricsSvc.GetOwnerReferences()[0].Name).To(Equal(rs.Name))
 	})
 
 	Context("When testing skip-reconcile annotation behavior", func() {
