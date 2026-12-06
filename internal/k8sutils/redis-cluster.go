@@ -3,12 +3,12 @@ package k8sutils
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
 	rcvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/rediscluster/v1beta2"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common"
-	"github.com/OT-CONTAINER-KIT/redis-operator/internal/util"
 	"github.com/banzaicloud/k8s-objectmatcher/patch"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -120,127 +120,84 @@ func generateRedisClusterInitContainerParams(cr *rcvb2.RedisCluster) initContain
 	return initcontainerProp
 }
 
-// generateRedisClusterContainerParams generates Redis container information. It
-// returns an error when the per-pod NodePort Services required to build the
-// cluster announce variables cannot be read, so that an incomplete pod template
-// is never handed to the StatefulSet reconciler.
 func generateRedisClusterContainerParams(ctx context.Context, cl kubernetes.Interface, cr *rcvb2.RedisCluster, securityContext *corev1.SecurityContext, readinessProbeDef *corev1.Probe, livenessProbeDef *corev1.Probe, role string, resources *corev1.ResourceRequirements) (containerParameters, error) {
-	trueProperty := true
-	falseProperty := false
+	envVars, err := clusterContainerEnvVars(ctx, cl, cr, role)
+	if err != nil {
+		return containerParameters{}, err
+	}
+	secret := cr.Spec.KubernetesConfig.ExistingPasswordSecret
 	containerProp := containerParameters{
-		Role:            "cluster",
-		Image:           cr.Spec.KubernetesConfig.Image,
-		ImagePullPolicy: cr.Spec.KubernetesConfig.ImagePullPolicy,
-		Resources:       resources,
-		SecurityContext: securityContext,
-		Port:            cr.Spec.Port,
-		HostPort:        cr.Spec.HostPort,
+		Role:               "cluster",
+		Image:              cr.Spec.KubernetesConfig.Image,
+		ImagePullPolicy:    cr.Spec.KubernetesConfig.ImagePullPolicy,
+		Resources:          resources,
+		SecurityContext:    securityContext,
+		Port:               cr.Spec.Port,
+		HostPort:           cr.Spec.HostPort,
+		EnvVars:            envVars,
+		ReadinessProbe:     readinessProbeDef,
+		LivenessProbe:      livenessProbeDef,
+		PersistenceEnabled: ptr.To(cr.Spec.Storage != nil && ptr.Deref(cr.Spec.PersistenceEnabled, false)),
+		EnabledPassword:    ptr.To(secret != nil),
+		TLSConfig:          cr.Spec.TLS,
+		ACLConfig:          cr.Spec.ACL,
 	}
 	if cr.Spec.RedisConfig != nil {
 		containerProp.MaxMemoryPercentOfLimit = cr.Spec.RedisConfig.MaxMemoryPercentOfLimit
-	}
-	if cr.Spec.EnvVars != nil {
-		containerProp.EnvVars = cr.Spec.EnvVars
-	}
-	if cr.Spec.KubernetesConfig.GetServiceType() == "NodePort" {
-		// Start from a copy: containerProp.EnvVars may alias cr.Spec.EnvVars, which is
-		// shared between the leader and the follower render of the same reconciliation.
-		// Appending in place would leak one role's announce variables into the other.
-		envVars := &[]corev1.EnvVar{}
-		if containerProp.EnvVars != nil {
-			*envVars = append(*envVars, *containerProp.EnvVars...)
-		}
-		*envVars = append(*envVars, corev1.EnvVar{
-			Name:  "NODEPORT",
-			Value: "true",
-		})
-		*envVars = append(*envVars, corev1.EnvVar{
-			Name: "HOST_IP",
-			ValueFrom: &corev1.EnvVarSource{
-				FieldRef: &corev1.ObjectFieldSelector{
-					FieldPath: "status.hostIP",
-				},
-			},
-		})
-
-		replicas := cr.Spec.GetReplicaCounts(role)
-		for i := 0; i < int(replicas); i++ {
-			serviceName := cr.Name + "-" + role + "-" + strconv.Itoa(i)
-			svc, err := getService(ctx, cl, cr.Namespace, serviceName)
-			if err != nil {
-				// Rendering the StatefulSet without the announce variables makes Redis
-				// announce an address nothing listens on, so fail instead of shipping a
-				// pod template that is known to be incomplete.
-				return containerParameters{}, fmt.Errorf("cannot get nodeport service %s/%s: %w", cr.Namespace, serviceName, err)
-			}
-			announcePort, announceBusPort, err := clusterAnnounceNodePorts(svc)
-			if err != nil {
-				return containerParameters{}, err
-			}
-			envSuffix := strings.ReplaceAll(svc.Name, "-", "_")
-			*envVars = append(*envVars, corev1.EnvVar{
-				Name:  "announce_port_" + envSuffix,
-				Value: strconv.Itoa(int(announcePort)),
-			})
-			*envVars = append(*envVars, corev1.EnvVar{
-				Name:  "announce_bus_port_" + envSuffix,
-				Value: strconv.Itoa(int(announceBusPort)),
-			})
-		}
-		containerProp.EnvVars = envVars
 	}
 	if cr.Spec.Storage != nil {
 		containerProp.AdditionalVolume = cr.Spec.Storage.VolumeMount.Volume
 		containerProp.AdditionalMountPath = cr.Spec.Storage.VolumeMount.MountPath
 	}
-	if cr.Spec.KubernetesConfig.ExistingPasswordSecret != nil {
-		containerProp.EnabledPassword = &trueProperty
-		containerProp.SecretName = cr.Spec.KubernetesConfig.ExistingPasswordSecret.Name
-		containerProp.SecretKey = cr.Spec.KubernetesConfig.ExistingPasswordSecret.Key
-	} else {
-		containerProp.EnabledPassword = &falseProperty
+	if secret != nil {
+		containerProp.SecretName = secret.Name
+		containerProp.SecretKey = secret.Key
 	}
-	if cr.Spec.RedisExporter != nil {
-		containerProp.RedisExporterImage = cr.Spec.RedisExporter.Image
-		containerProp.RedisExporterImagePullPolicy = cr.Spec.RedisExporter.ImagePullPolicy
-		containerProp.RedisExporterSecurityContext = cr.Spec.RedisExporter.SecurityContext
-
-		if cr.Spec.RedisExporter.Resources != nil {
-			containerProp.RedisExporterResources = cr.Spec.RedisExporter.Resources
-		}
-		if cr.Spec.RedisExporter.EnvVars != nil {
-			containerProp.RedisExporterEnv = cr.Spec.RedisExporter.EnvVars
-		}
-		if cr.Spec.RedisExporter.Port != nil {
-			containerProp.RedisExporterPort = cr.Spec.RedisExporter.Port
-		}
+	if exporter := cr.Spec.RedisExporter; exporter != nil {
+		containerProp.RedisExporterImage = exporter.Image
+		containerProp.RedisExporterImagePullPolicy = exporter.ImagePullPolicy
+		containerProp.RedisExporterSecurityContext = exporter.SecurityContext
+		containerProp.RedisExporterResources = exporter.Resources
+		containerProp.RedisExporterEnv = exporter.EnvVars
+		containerProp.RedisExporterPort = exporter.Port
 	}
-	if readinessProbeDef != nil {
-		containerProp.ReadinessProbe = readinessProbeDef
-	}
-	if livenessProbeDef != nil {
-		containerProp.LivenessProbe = livenessProbeDef
-	}
-	if cr.Spec.Storage != nil && cr.Spec.PersistenceEnabled != nil && *cr.Spec.PersistenceEnabled {
-		containerProp.PersistenceEnabled = &trueProperty
-	} else {
-		containerProp.PersistenceEnabled = &falseProperty
-	}
-	if cr.Spec.TLS != nil {
-		containerProp.TLSConfig = cr.Spec.TLS
-	}
-	if cr.Spec.ACL != nil {
-		containerProp.ACLConfig = cr.Spec.ACL
-	}
-	// Bound the cluster preStop demotion wait by the role's grace period so the
-	// hook returns before the kubelet sends SIGKILL.
 	if role == "follower" {
 		containerProp.PreStopWaitSeconds = preStopWaitSeconds(cr.Spec.RedisFollower.TerminationGracePeriodSeconds)
 	} else {
 		containerProp.PreStopWaitSeconds = preStopWaitSeconds(cr.Spec.RedisLeader.TerminationGracePeriodSeconds)
 	}
-
 	return containerProp, nil
+}
+
+func clusterContainerEnvVars(ctx context.Context, cl kubernetes.Interface, cr *rcvb2.RedisCluster, role string) (*[]corev1.EnvVar, error) {
+	if cr.Spec.KubernetesConfig.GetServiceType() != "NodePort" {
+		return cr.Spec.EnvVars, nil
+	}
+	envVars := slices.Clone(ptr.Deref(cr.Spec.EnvVars, nil))
+	envVars = append(envVars,
+		corev1.EnvVar{Name: "NODEPORT", Value: "true"},
+		corev1.EnvVar{Name: "HOST_IP", ValueFrom: &corev1.EnvVarSource{
+			FieldRef: &corev1.ObjectFieldSelector{FieldPath: "status.hostIP"},
+		}},
+	)
+	replicas := cr.Spec.GetReplicaCounts(role)
+	for i := 0; i < int(replicas); i++ {
+		serviceName := cr.Name + "-" + role + "-" + strconv.Itoa(i)
+		svc, err := getService(ctx, cl, cr.Namespace, serviceName)
+		if err != nil {
+			return nil, fmt.Errorf("cannot get nodeport service %s/%s: %w", cr.Namespace, serviceName, err)
+		}
+		announcePort, announceBusPort, err := clusterAnnounceNodePorts(svc)
+		if err != nil {
+			return nil, err
+		}
+		envSuffix := strings.ReplaceAll(svc.Name, "-", "_")
+		envVars = append(envVars,
+			corev1.EnvVar{Name: "announce_port_" + envSuffix, Value: strconv.Itoa(int(announcePort))},
+			corev1.EnvVar{Name: "announce_bus_port_" + envSuffix, Value: strconv.Itoa(int(announceBusPort))},
+		)
+	}
+	return &envVars, nil
 }
 
 // clusterAnnounceNodePorts returns the allocated client and cluster-bus node ports
@@ -320,6 +277,14 @@ func CreateRedisFollowerService(ctx context.Context, cr *rcvb2.RedisCluster, cl 
 	return prop.CreateRedisClusterService(ctx, cr, cl)
 }
 
+// ReconcileRedisFollowerMetricsService removes the follower metrics Service when the exporter is disabled.
+func ReconcileRedisFollowerMetricsService(ctx context.Context, cr *rcvb2.RedisCluster, cl kubernetes.Interface) error {
+	if cr.Spec.RedisExporter != nil && cr.Spec.RedisExporter.Enabled {
+		return nil
+	}
+	return ReconcileMetricsService(ctx, cr.Namespace, cr.Name+"-follower-metrics", nil, redisClusterAsOwner(cr), common.RedisExporterPort, false, cl)
+}
+
 func (service RedisClusterSTS) getReplicaCount(cr *rcvb2.RedisCluster) int32 {
 	return cr.Spec.GetReplicaCounts(service.RedisStateFulType)
 }
@@ -359,76 +324,35 @@ func (service RedisClusterSTS) CreateRedisClusterSetup(ctx context.Context, cr *
 func (service RedisClusterService) CreateRedisClusterService(ctx context.Context, cr *rcvb2.RedisCluster, cl kubernetes.Interface) error {
 	serviceName := cr.Name + "-" + service.RedisServiceRole
 	labels := getRedisLabels(serviceName, cluster, service.RedisServiceRole, cr.Labels)
-	var epp exporterPortProvider
-	if cr.Spec.RedisExporter != nil {
-		epp = func() (port int, enable bool) {
-			defaultP := ptr.To(common.RedisExporterPort)
-			return *util.Coalesce(cr.Spec.RedisExporter.Port, defaultP), cr.Spec.RedisExporter.Enabled
-		}
-	} else {
-		epp = disableMetrics
+	epp := metricsPortProvider(cr.Spec.RedisExporter)
+	config := &cr.Spec.KubernetesConfig
+	owner := redisClusterAsOwner(cr)
+	port := *cr.Spec.Port
+	serviceMeta := func(name string, annotations map[string]string) metav1.ObjectMeta {
+		return generateObjectMetaInformation(name, cr.Namespace, labels, generateServiceAnots(cr.ObjectMeta, annotations, epp))
 	}
 
-	busPort := corev1.ServicePort{
-		Name:     redisBusPortName,
-		Port:     int32(*cr.Spec.Port + 10000),
-		Protocol: corev1.ProtocolTCP,
-		TargetPort: intstr.IntOrString{
-			Type:   intstr.Int,
-			IntVal: int32(*cr.Spec.Port + 10000),
-		},
-	}
-
-	objectMetaInfo := generateObjectMetaInformation(
-		serviceName,
-		cr.Namespace,
-		labels,
-		generateServiceAnots(cr.ObjectMeta, nil, epp),
-	)
-	headlessObjectMetaInfo := generateObjectMetaInformation(
-		serviceName+"-headless",
-		cr.Namespace,
-		labels,
-		generateServiceAnots(cr.ObjectMeta, cr.Spec.KubernetesConfig.GetHeadlessServiceAnnotations(), epp),
-	)
-	additionalObjectMetaInfo := generateObjectMetaInformation(
-		serviceName+"-additional",
-		cr.Namespace,
-		labels,
-		generateServiceAnots(cr.ObjectMeta, cr.Spec.KubernetesConfig.GetServiceAnnotations(), epp),
-	)
-	headlessExtraPorts := []corev1.ServicePort{}
-	if cr.Spec.KubernetesConfig.ShouldIncludeBusPortForHeadless() {
-		headlessExtraPorts = append(headlessExtraPorts, busPort)
-	}
-	err := CreateOrUpdateService(ctx, cr.Namespace, headlessObjectMetaInfo, redisClusterAsOwner(cr), disableMetrics, true, "ClusterIP", *cr.Spec.Port, cl, headlessExtraPorts...)
+	headless := serviceMeta(serviceName+"-headless", config.GetHeadlessServiceAnnotations())
+	err := CreateOrUpdateService(ctx, cr.Namespace, headless, owner, disableMetrics, true, "ClusterIP", port, cl, optionalClusterBusPort(port, config.ShouldIncludeBusPortForHeadless())...)
 	if err != nil {
 		log.FromContext(ctx).Error(err, "Cannot create headless service for Redis", "Setup.Type", service.RedisServiceRole)
 		return err
 	}
-	extraPorts := []corev1.ServicePort{}
-	if cr.Spec.KubernetesConfig.ShouldIncludeBusPort() {
-		extraPorts = append(extraPorts, busPort)
-	}
-	err = CreateOrUpdateService(ctx, cr.Namespace, objectMetaInfo, redisClusterAsOwner(cr), epp, false, "ClusterIP", *cr.Spec.Port, cl, extraPorts...)
+	err = CreateOrUpdateService(ctx, cr.Namespace, serviceMeta(serviceName, nil), owner, epp, false, "ClusterIP", port, cl, optionalClusterBusPort(port, config.ShouldIncludeBusPort())...)
 	if err != nil {
 		log.FromContext(ctx).Error(err, "Cannot create service for Redis", "Setup.Type", service.RedisServiceRole)
 		return err
 	}
-	if cr.Spec.KubernetesConfig.GetServiceType() == "NodePort" {
-		err = service.createOrUpdateClusterNodePortService(ctx, cr, cl)
-		if err != nil {
+	if config.GetServiceType() == "NodePort" {
+		if err := service.createOrUpdateClusterNodePortService(ctx, cr, cl); err != nil {
 			log.FromContext(ctx).Error(err, "Cannot create nodeport service for Redis", "Setup.Type", service.RedisServiceRole)
 			return err
 		}
 	}
-	additionalExtraPorts := []corev1.ServicePort{}
-	if cr.Spec.KubernetesConfig.ShouldIncludeBusPortForAdditional() {
-		additionalExtraPorts = append(additionalExtraPorts, busPort)
-	}
-	if cr.Spec.KubernetesConfig.ShouldCreateAdditionalService() {
-		err = CreateOrUpdateService(ctx, cr.Namespace, additionalObjectMetaInfo, redisClusterAsOwner(cr), disableMetrics, false, cr.Spec.KubernetesConfig.GetServiceType(), *cr.Spec.Port, cl, additionalExtraPorts...)
-		if err != nil {
+	if config.ShouldCreateAdditionalService() {
+		additional := serviceMeta(serviceName+"-additional", config.GetServiceAnnotations())
+		busPorts := optionalClusterBusPort(port, config.ShouldIncludeBusPortForAdditional())
+		if err := CreateOrUpdateService(ctx, cr.Namespace, additional, owner, disableMetrics, false, config.GetServiceType(), port, cl, busPorts...); err != nil {
 			log.FromContext(ctx).Error(err, "Cannot create additional service for Redis", "Setup.Type", service.RedisServiceRole)
 			return err
 		}
@@ -444,23 +368,36 @@ func (service RedisClusterService) CreateRedisClusterService(ctx context.Context
 		},
 		generateServiceAnots(cr.ObjectMeta, nil, epp),
 	)
-	err = CreateOrUpdateService(ctx, cr.Namespace, masterObjectMetaInfo, redisClusterAsOwner(cr), disableMetrics, false, "ClusterIP", *cr.Spec.Port, cl)
+	err = CreateOrUpdateService(ctx, cr.Namespace, masterObjectMetaInfo, owner, disableMetrics, false, "ClusterIP", port, cl)
 	if err != nil {
 		log.FromContext(ctx).Error(err, "Cannot create master service for Redis", "Setup.Type", service.RedisServiceRole)
 		return err
 	}
 
-	exporterEnabled := cr.Spec.RedisExporter != nil && cr.Spec.RedisExporter.Enabled
-	exporterPort := common.RedisExporterPort
-	if exporterEnabled {
-		exporterPort = *util.Coalesce(cr.Spec.RedisExporter.Port, ptr.To(common.RedisExporterPort))
-	}
+	exporterPort, exporterEnabled := epp()
 	selectorLabels := getRedisStableLabels(serviceName, string(cluster), service.RedisServiceRole)
-	if err = ReconcileMetricsService(ctx, cr.Namespace, serviceName+"-metrics", selectorLabels, redisClusterAsOwner(cr), exporterPort, exporterEnabled, cl); err != nil {
+	if err = ReconcileMetricsService(ctx, cr.Namespace, serviceName+"-metrics", selectorLabels, owner, exporterPort, exporterEnabled, cl); err != nil {
 		log.FromContext(ctx).Error(err, "Cannot reconcile metrics service for Redis", "Setup.Type", service.RedisServiceRole)
 		return err
 	}
 	return nil
+}
+
+func optionalClusterBusPort(redisPort int, include bool) []corev1.ServicePort {
+	if !include {
+		return nil
+	}
+	return []corev1.ServicePort{clusterBusPort(redisPort)}
+}
+
+func clusterBusPort(redisPort int) corev1.ServicePort {
+	port := int32(redisPort + 10000)
+	return corev1.ServicePort{
+		Name:       redisBusPortName,
+		Port:       port,
+		Protocol:   corev1.ProtocolTCP,
+		TargetPort: intstr.FromInt32(port),
+	}
 }
 
 func (service RedisClusterService) createOrUpdateClusterNodePortService(ctx context.Context, cr *rcvb2.RedisCluster, cl kubernetes.Interface) error {
@@ -483,16 +420,7 @@ func (service RedisClusterService) clusterNodePortServiceParams(cr *rcvb2.RedisC
 		"statefulset.kubernetes.io/pod-name": serviceName,
 	})
 	annotations := generateServiceAnots(cr.ObjectMeta, nil, disableMetrics)
-	busPort := corev1.ServicePort{
-		Name:     redisBusPortName,
-		Port:     int32(*cr.Spec.Port + 10000),
-		Protocol: corev1.ProtocolTCP,
-		TargetPort: intstr.IntOrString{
-			Type:   intstr.Int,
-			IntVal: int32(*cr.Spec.Port + 10000),
-		},
-	}
-	return generateObjectMetaInformation(serviceName, cr.Namespace, labels, annotations), busPort
+	return generateObjectMetaInformation(serviceName, cr.Namespace, labels, annotations), clusterBusPort(*cr.Spec.Port)
 }
 
 func (service RedisClusterService) createOrUpdateClusterNodePortServiceForReplica(ctx context.Context, cr *rcvb2.RedisCluster, cl kubernetes.Interface, replica int) error {

@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -79,6 +80,33 @@ func (f *fakeStatefulSet) IsStatefulSetReady(context.Context, string, string) bo
 
 func (f *fakeStatefulSet) GetStatefulSetReplicas(context.Context, string, string) int32 {
 	return f.replicas
+}
+
+func TestReconcileFollowerRemovesDisabledMetricsServiceAtZeroReplicas(t *testing.T) {
+	instance := &rcvb2.RedisCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "cache", Namespace: "default", UID: "cluster-uid"},
+		Spec: rcvb2.RedisClusterSpec{
+			ClusterSize:   ptr.To(int32(3)),
+			RedisFollower: rcvb2.RedisFollower{RedisFollower: commonapi.RedisFollower{Replicas: ptr.To(int32(0))}},
+			RedisExporter: &commonapi.RedisExporter{Enabled: false},
+		},
+		Status: rcvb2.RedisClusterStatus{ReadyLeaderReplicas: 3},
+	}
+	instance.SetDefault()
+	metrics := &corev1.Service{ObjectMeta: metav1.ObjectMeta{
+		Name:            "cache-follower-metrics",
+		Namespace:       instance.Namespace,
+		UID:             "service-uid",
+		OwnerReferences: []metav1.OwnerReference{{Name: instance.Name, UID: instance.UID}},
+	}}
+	client := k8sfake.NewSimpleClientset(metrics)
+	r := &Reconciler{K8sClient: client, StatefulSet: &fakeStatefulSet{ready: true}}
+
+	result, err := r.reconcileFollower(t.Context(), instance)
+	require.NoError(t, err)
+	require.True(t, result.IsZero())
+	_, err = client.CoreV1().Services(instance.Namespace).Get(t.Context(), metrics.Name, metav1.GetOptions{})
+	assert.True(t, apierrors.IsNotFound(err), "expected follower metrics Service to be deleted, got %v", err)
 }
 
 // A RedisCluster whose desired leader count is 0 while its leader StatefulSet
