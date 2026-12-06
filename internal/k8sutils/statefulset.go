@@ -44,55 +44,43 @@ func NewStatefulSetService(kubeClient kubernetes.Interface) *StatefulSetService 
 	}
 }
 
+// IsStatefulSetReady reports whether the desired replicas are ready and their rollout is complete.
+// With OnDelete, CurrentRevision can stay behind even after every pod has been replaced.
 func (s *StatefulSetService) IsStatefulSetReady(ctx context.Context, namespace, name string) bool {
-	var (
-		partition = 0
-		replicas  = 1
-	)
-
 	sts, err := s.kubeClient.AppsV1().StatefulSets(namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		log.FromContext(ctx).Error(err, "failed to get statefulset")
 		return false
 	}
 
-	if sts.Spec.UpdateStrategy.RollingUpdate != nil && sts.Spec.UpdateStrategy.RollingUpdate.Partition != nil {
-		partition = int(*sts.Spec.UpdateStrategy.RollingUpdate.Partition)
-	}
-	if sts.Spec.Replicas != nil {
-		replicas = int(*sts.Spec.Replicas)
+	replicas := ptr.Deref(sts.Spec.Replicas, 1)
+	var partition int32
+	if rolling := sts.Spec.UpdateStrategy.RollingUpdate; rolling != nil {
+		partition = ptr.Deref(rolling.Partition, 0)
 	}
 
-	if expectedUpdateReplicas := replicas - partition; sts.Status.UpdatedReplicas < int32(expectedUpdateReplicas) {
+	if expectedUpdateReplicas := replicas - partition; sts.Status.UpdatedReplicas < expectedUpdateReplicas {
 		log.FromContext(ctx).V(1).Info("StatefulSet is not ready", "Status.UpdatedReplicas", sts.Status.UpdatedReplicas, "ExpectedUpdateReplicas", expectedUpdateReplicas)
-		return false
-	}
-	// Kubernetes only advances Status.CurrentRevision under the RollingUpdate
-	// strategy. With OnDelete it stays on the old revision, so the pods running
-	// the update revision above is what tells the rollout is complete.
-	if !revisionCaughtUp(sts, partition) {
-		log.FromContext(ctx).V(1).Info("StatefulSet is not ready", "Status.CurrentRevision", sts.Status.CurrentRevision, "Status.UpdateRevision", sts.Status.UpdateRevision)
 		return false
 	}
 	if sts.Status.ObservedGeneration != sts.Generation {
 		log.FromContext(ctx).V(1).Info("StatefulSet is not ready", "Status.ObservedGeneration", sts.Status.ObservedGeneration, "Generation", sts.Generation)
 		return false
 	}
-	if int(sts.Status.ReadyReplicas) != replicas {
+	if sts.Status.ReadyReplicas != replicas {
 		log.FromContext(ctx).V(1).Info("StatefulSet is not ready", "Status.ReadyReplicas", sts.Status.ReadyReplicas, "Replicas", replicas)
 		return false
 	}
-	return true
-}
-
-// revisionCaughtUp reports whether the StatefulSet has finished its rollout.
-// Kubernetes only advances Status.CurrentRevision under RollingUpdate; with
-// OnDelete it stays on the old revision after every pod was replaced by hand.
-func revisionCaughtUp(sts *appsv1.StatefulSet, partition int) bool {
 	if sts.Spec.UpdateStrategy.Type == appsv1.OnDeleteStatefulSetStrategyType {
-		return true
+		if sts.Status.Replicas != replicas {
+			log.FromContext(ctx).V(1).Info("StatefulSet is not ready", "Status.Replicas", sts.Status.Replicas, "Replicas", replicas)
+			return false
+		}
+	} else if partition == 0 && sts.Status.CurrentRevision != sts.Status.UpdateRevision {
+		log.FromContext(ctx).V(1).Info("StatefulSet is not ready", "Status.CurrentRevision", sts.Status.CurrentRevision, "Status.UpdateRevision", sts.Status.UpdateRevision)
+		return false
 	}
-	return partition != 0 || sts.Status.CurrentRevision == sts.Status.UpdateRevision
+	return true
 }
 
 func (s *StatefulSetService) GetStatefulSetReplicas(ctx context.Context, namespace, name string) int32 {
@@ -227,28 +215,9 @@ func patchStatefulSet(ctx context.Context, storedStateful, newStateful *appsv1.S
 	// Sync system-managed fields to ensure atomic update.
 	syncManagedFields(storedStateful, newStateful)
 
-	vctModified := false
-	if hasVolumeClaimTemplates(newStateful, storedStateful) {
-		originalCap := storedStateful.Annotations["storageCapacity"]
-		if err := HandlePVCResizing(ctx, storedStateful, newStateful, cl); err != nil {
-			return err
-		}
-		// NOTE: this way of detecting changes is hacky because we rely on
-		// HandlePVCResizing updating the storedStateful.Annotations as a side
-		// effect.  Also, the code will not detect when other VCT fields change
-		vctModified = storedStateful.Annotations["storageCapacity"] != originalCap
-		if !recreateStatefulSet {
-			// Since VolumeClaimTemplate fields are immutable, revert to the stored configuration
-			// if we are not recreating the StatefulSet.
-			if newStateful.Annotations == nil {
-				newStateful.Annotations = make(map[string]string)
-			}
-			newStateful.Annotations["storageCapacity"] = storedStateful.Annotations["storageCapacity"]
-			newStateful.Spec.VolumeClaimTemplates = storedStateful.Spec.VolumeClaimTemplates
-			if vctModified {
-				log.FromContext(ctx).V(1).Info("VolumeClaimTemplate change is being ignored because the field is immutable. Consider enabling recreating the statefulset option.")
-			}
-		}
+	vctModified, err := reconcileVolumeClaimTemplates(ctx, cl, storedStateful, newStateful, recreateStatefulSet)
+	if err != nil {
+		return err
 	}
 
 	// Since PodManagementPolicy is immutable, revert to the stored value if we
@@ -290,6 +259,29 @@ func patchStatefulSet(ctx context.Context, storedStateful, newStateful *appsv1.S
 	}
 
 	return updateStatefulSet(ctx, cl, namespace, newStateful, recreateStatefulSet, deletePropagation)
+}
+
+func reconcileVolumeClaimTemplates(ctx context.Context, cl kubernetes.Interface, stored, desired *appsv1.StatefulSet, recreate bool) (bool, error) {
+	if !hasVolumeClaimTemplates(desired, stored) {
+		return false, nil
+	}
+	before := stored.Annotations["storageCapacity"]
+	if err := HandlePVCResizing(ctx, stored, desired, cl); err != nil {
+		return false, err
+	}
+	capacity := stored.Annotations["storageCapacity"]
+	changed := capacity != before
+	if !recreate {
+		if desired.Annotations == nil {
+			desired.Annotations = make(map[string]string)
+		}
+		desired.Annotations["storageCapacity"] = capacity
+		desired.Spec.VolumeClaimTemplates = stored.Spec.VolumeClaimTemplates
+		if changed {
+			log.FromContext(ctx).V(1).Info("VolumeClaimTemplate change is being ignored because the field is immutable. Consider enabling recreating the statefulset option.")
+		}
+	}
+	return changed, nil
 }
 
 // syncManagedFields syncs system-managed fields from the stored object to the new object.
@@ -339,6 +331,8 @@ func generateStatefulSetsDef(stsMeta metav1.ObjectMeta, params statefulSetParame
 			Selector:                             LabelSelectors(selectorLabels),
 			ServiceName:                          fmt.Sprintf("%s-headless", stsMeta.Name),
 			Replicas:                             params.Replicas,
+			PodManagementPolicy:                  appsv1.PodManagementPolicyType(ptr.Deref(params.PodManagementPolicy, "")),
+			VolumeClaimTemplates:                 statefulSetClaimTemplates(stsMeta, params, containerParams.PersistenceEnabled),
 			UpdateStrategy:                       params.UpdateStrategy,
 			PersistentVolumeClaimRetentionPolicy: params.PersistentVolumeClaimRetentionPolicy,
 			MinReadySeconds:                      params.MinReadySeconds,
@@ -359,6 +353,13 @@ func generateStatefulSetsDef(stsMeta metav1.ObjectMeta, params statefulSetParame
 						containerParams.AdditionalMountPath,
 						sidecars,
 					),
+					InitContainers: generateInitContainerDef(
+						containerParams.Role, stsMeta.Name, initcontainerParams, params.ExternalConfig,
+						initcontainerParams.AdditionalMountPath, containerParams, params.ClusterVersion,
+					),
+					Tolerations:                   ptr.Deref(params.Tolerations, nil),
+					ImagePullSecrets:              ptr.Deref(params.ImagePullSecrets, nil),
+					ServiceAccountName:            ptr.Deref(params.ServiceAccountName, ""),
 					NodeSelector:                  params.NodeSelector,
 					TopologySpreadConstraints:     params.TopologySpreadConstraints,
 					SecurityContext:               params.PodSecurityContext,
@@ -366,76 +367,57 @@ func generateStatefulSetsDef(stsMeta metav1.ObjectMeta, params statefulSetParame
 					Affinity:                      params.Affinity,
 					TerminationGracePeriodSeconds: params.TerminationGracePeriodSeconds,
 					HostNetwork:                   params.HostNetwork,
-					Volumes:                       []corev1.Volume{generateConfigVolume(common.VolumeNameConfig)},
+					Volumes:                       statefulSetVolumes(params.ExternalConfig, containerParams),
 				},
 			},
 		},
 	}
 
-	statefulset.Spec.Template.Spec.InitContainers = generateInitContainerDef(containerParams.Role, stsMeta.GetName(), initcontainerParams, params.ExternalConfig, initcontainerParams.AdditionalMountPath, containerParams, params.ClusterVersion)
-
-	if params.PodManagementPolicy != nil {
-		statefulset.Spec.PodManagementPolicy = appsv1.PodManagementPolicyType(*params.PodManagementPolicy)
-	}
-
-	if params.Tolerations != nil {
-		statefulset.Spec.Template.Spec.Tolerations = *params.Tolerations
-	}
-	if params.ImagePullSecrets != nil {
-		statefulset.Spec.Template.Spec.ImagePullSecrets = *params.ImagePullSecrets
-	}
-	if containerParams.PersistenceEnabled != nil && params.ClusterMode && params.NodeConfVolume {
-		statefulset.Spec.VolumeClaimTemplates = append(statefulset.Spec.VolumeClaimTemplates, createPVCTemplate("node-conf", stsMeta, params.NodeConfPersistentVolumeClaim))
-	}
-	if containerParams.PersistenceEnabled != nil && *containerParams.PersistenceEnabled {
-		pvcTplName := util.CoalesceEnv1(common.EnvOperatorSTSPVCTemplateName, stsMeta.GetName())
-		statefulset.Spec.VolumeClaimTemplates = append(statefulset.Spec.VolumeClaimTemplates, createPVCTemplate(pvcTplName, stsMeta, params.PersistentVolumeClaim))
-	}
-	if params.ExternalConfig != nil {
-		statefulset.Spec.Template.Spec.Volumes = append(statefulset.Spec.Template.Spec.Volumes, getExternalConfig(*params.ExternalConfig)...)
-	}
-	if containerParams.AdditionalVolume != nil {
-		statefulset.Spec.Template.Spec.Volumes = append(statefulset.Spec.Template.Spec.Volumes, containerParams.AdditionalVolume...)
-	}
-
-	if containerParams.TLSConfig != nil {
-		statefulset.Spec.Template.Spec.Volumes = append(statefulset.Spec.Template.Spec.Volumes,
-			corev1.Volume{
-				Name: "tls-certs",
-				VolumeSource: corev1.VolumeSource{
-					Secret: &containerParams.TLSConfig.Secret,
-				},
-			})
-	}
-
-	if containerParams.ACLConfig != nil {
-		if containerParams.ACLConfig.Secret != nil {
-			statefulset.Spec.Template.Spec.Volumes = append(statefulset.Spec.Template.Spec.Volumes,
-				corev1.Volume{
-					Name: "acl-secret",
-					VolumeSource: corev1.VolumeSource{
-						Secret: containerParams.ACLConfig.Secret,
-					},
-				})
-		} else if containerParams.ACLConfig.PersistentVolumeClaim != nil {
-			statefulset.Spec.Template.Spec.Volumes = append(statefulset.Spec.Template.Spec.Volumes,
-				corev1.Volume{
-					Name: "acl-pvc",
-					VolumeSource: corev1.VolumeSource{
-						PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
-							ClaimName: *containerParams.ACLConfig.PersistentVolumeClaim,
-						},
-					},
-				})
-		}
-	}
-
-	if params.ServiceAccountName != nil {
-		statefulset.Spec.Template.Spec.ServiceAccountName = *params.ServiceAccountName
-	}
-
 	AddOwnerRefToObject(statefulset, ownerDef)
 	return statefulset
+}
+
+func statefulSetClaimTemplates(stsMeta metav1.ObjectMeta, params statefulSetParameters, persistence *bool) []corev1.PersistentVolumeClaim {
+	var templates []corev1.PersistentVolumeClaim
+	if persistence != nil && params.ClusterMode && params.NodeConfVolume {
+		templates = append(templates, createPVCTemplate("node-conf", stsMeta, params.NodeConfPersistentVolumeClaim))
+	}
+	if ptr.Deref(persistence, false) {
+		pvcTplName := util.CoalesceEnv1(common.EnvOperatorSTSPVCTemplateName, stsMeta.GetName())
+		templates = append(templates, createPVCTemplate(pvcTplName, stsMeta, params.PersistentVolumeClaim))
+	}
+	return templates
+}
+
+func statefulSetVolumes(externalConfig *string, params containerParameters) []corev1.Volume {
+	volumes := []corev1.Volume{generateConfigVolume(common.VolumeNameConfig)}
+	if externalConfig != nil {
+		volumes = append(volumes, getExternalConfig(*externalConfig)...)
+	}
+	volumes = append(volumes, params.AdditionalVolume...)
+
+	if params.TLSConfig != nil {
+		volumes = append(volumes, corev1.Volume{
+			Name: "tls-certs", VolumeSource: corev1.VolumeSource{Secret: &params.TLSConfig.Secret},
+		})
+	}
+	acl := params.ACLConfig
+	if acl == nil {
+		return volumes
+	}
+	if acl.Secret != nil {
+		volumes = append(volumes, corev1.Volume{
+			Name: "acl-secret", VolumeSource: corev1.VolumeSource{Secret: acl.Secret},
+		})
+	} else if acl.PersistentVolumeClaim != nil {
+		volumes = append(volumes, corev1.Volume{
+			Name: "acl-pvc",
+			VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
+				ClaimName: *acl.PersistentVolumeClaim,
+			}},
+		})
+	}
+	return volumes
 }
 
 func generateConfigVolume(volumeName string) corev1.Volume {
@@ -531,73 +513,31 @@ func createPVCTemplate(volumeName string, stsMeta metav1.ObjectMeta, storageSpec
 func generateContainerDef(name string, containerParams containerParameters, clusterMode, nodeConfVolume, enableMetrics bool, externalConfig, clusterVersion *string, mountpath []corev1.VolumeMount, sidecars []commonapi.Sidecar) []corev1.Container {
 	sentinelCntr := containerParams.Role == "sentinel"
 	enableTLS := containerParams.TLSConfig != nil
-	containerDefinition := []corev1.Container{
-		{
-			Name:            name,
-			Image:           containerParams.Image,
-			ImagePullPolicy: containerParams.ImagePullPolicy,
-			SecurityContext: containerParams.SecurityContext,
-			Env: getEnvironmentVariables(
-				containerParams.Role,
-				containerParams.EnabledPassword,
-				containerParams.SecretName,
-				containerParams.SecretKey,
-				containerParams.PersistenceEnabled,
-				containerParams.TLSConfig,
-				containerParams.ACLConfig,
-				containerParams.EnvVars,
-				containerParams.Port,
-				clusterVersion,
-				containerParams.Resources,
-				containerParams.MaxMemoryPercentOfLimit,
-			),
-			ReadinessProbe: GetProbeInfo(containerParams.ReadinessProbe, sentinelCntr, enableTLS),
-			LivenessProbe:  GetProbeInfo(containerParams.LivenessProbe, sentinelCntr, enableTLS),
-			VolumeMounts:   getVolumeMount(name, containerParams.PersistenceEnabled, clusterMode, nodeConfVolume, externalConfig, mountpath, containerParams.TLSConfig, containerParams.ACLConfig),
-		},
+	redis := corev1.Container{
+		Name:            name,
+		Image:           containerParams.Image,
+		ImagePullPolicy: containerParams.ImagePullPolicy,
+		SecurityContext: containerParams.SecurityContext,
+		Env:             getEnvironmentVariables(containerParams, clusterVersion, ptr.Deref(containerParams.EnvVars, nil)),
+		ReadinessProbe:  GetProbeInfo(containerParams.ReadinessProbe, sentinelCntr, enableTLS),
+		LivenessProbe:   GetProbeInfo(containerParams.LivenessProbe, sentinelCntr, enableTLS),
+		VolumeMounts:    getVolumeMount(name, containerParams.PersistenceEnabled, clusterMode, nodeConfVolume, externalConfig, mountpath, containerParams.TLSConfig, containerParams.ACLConfig),
 	}
 
 	if features.Enabled(features.GenerateConfigInInitContainer) {
 		if sentinelCntr {
-			containerDefinition[0].Command = []string{"redis-sentinel"}
-			containerDefinition[0].Args = []string{"/etc/redis/sentinel.conf"}
+			redis.Command = []string{"redis-sentinel"}
+			redis.Args = []string{"/etc/redis/sentinel.conf"}
 		} else {
-			containerDefinition[0].Command = []string{"redis-server"}
-			containerDefinition[0].Args = []string{"/etc/redis/redis.conf"}
+			redis.Command = []string{"redis-server"}
+			redis.Args = []string{"/etc/redis/redis.conf"}
 		}
 	}
 
-	preStopCfg := PreStopConfig{
-		Role:               containerParams.Role,
-		EnableTLS:          enableTLS,
-		SentinelService:    containerParams.SentinelService,
-		SentinelMasterName: containerParams.SentinelMasterName,
-		SentinelPort:       containerParams.SentinelPort,
-		WaitSeconds:        containerParams.PreStopWaitSeconds,
-	}
-	if preStopCmd := GeneratePreStopCommand(preStopCfg); preStopCmd != "" {
-		if secret := containerParams.SentinelPasswordSecret; preStopCfg.Role == "replication" && secret != nil && secret.Name != nil && secret.Key != nil {
-			containerDefinition[0].Env = append(containerDefinition[0].Env, corev1.EnvVar{
-				Name: sentinelCLIAuthEnv,
-				ValueFrom: &corev1.EnvVarSource{
-					SecretKeyRef: &corev1.SecretKeySelector{
-						LocalObjectReference: corev1.LocalObjectReference{Name: *secret.Name},
-						Key:                  *secret.Key,
-					},
-				},
-			})
-		}
-		containerDefinition[0].Lifecycle = &corev1.Lifecycle{
-			PreStop: &corev1.LifecycleHandler{
-				Exec: &corev1.ExecAction{
-					Command: []string{"sh", "-c", preStopCmd},
-				},
-			},
-		}
-	}
+	setPreStopHook(&redis, containerParams)
 
 	if containerParams.HostPort != nil {
-		containerDefinition[0].Ports = []corev1.ContainerPort{
+		redis.Ports = []corev1.ContainerPort{
 			{
 				HostPort:      int32(*containerParams.HostPort),
 				ContainerPort: int32(*containerParams.Port),
@@ -605,42 +545,54 @@ func generateContainerDef(name string, containerParams containerParameters, clus
 		}
 	}
 
-	if containerParams.Resources != nil {
-		containerDefinition[0].Resources = *containerParams.Resources
-	}
+	redis.Resources = ptr.Deref(containerParams.Resources, corev1.ResourceRequirements{})
+	redis.Env = append(redis.Env, ptr.Deref(containerParams.AdditionalEnvVariable, nil)...)
+
+	containers := []corev1.Container{redis}
 	if enableMetrics {
-		containerDefinition = append(containerDefinition, enableRedisMonitoring(containerParams))
+		containers = append(containers, enableRedisMonitoring(containerParams))
 	}
 	for _, sidecar := range sidecars {
-		container := corev1.Container{
-			Name:            sidecar.Name,
-			Image:           sidecar.Image,
-			ImagePullPolicy: sidecar.ImagePullPolicy,
-			SecurityContext: sidecar.SecurityContext,
-		}
-		if sidecar.Command != nil {
-			container.Command = sidecar.Command
-		}
-		if sidecar.Ports != nil {
-			container.Ports = append(container.Ports, *sidecar.Ports...)
-		}
-		if sidecar.Volumes != nil {
-			container.VolumeMounts = *sidecar.Volumes
-		}
-		if sidecar.Resources != nil {
-			container.Resources = *sidecar.Resources
-		}
-		if sidecar.EnvVars != nil {
-			container.Env = *sidecar.EnvVars
-		}
-		containerDefinition = append(containerDefinition, container)
+		containers = append(containers, sidecarContainer(sidecar))
 	}
+	return containers
+}
 
-	if containerParams.AdditionalEnvVariable != nil {
-		containerDefinition[0].Env = append(containerDefinition[0].Env, *containerParams.AdditionalEnvVariable...)
+func setPreStopHook(container *corev1.Container, containerParams containerParameters) {
+	preStopCfg := PreStopConfig{
+		Role:               containerParams.Role,
+		EnableTLS:          containerParams.TLSConfig != nil,
+		SentinelService:    containerParams.SentinelService,
+		SentinelMasterName: containerParams.SentinelMasterName,
+		SentinelPort:       containerParams.SentinelPort,
+		WaitSeconds:        containerParams.PreStopWaitSeconds,
 	}
+	preStopCmd := GeneratePreStopCommand(preStopCfg)
+	if preStopCmd == "" {
+		return
+	}
+	if secret := containerParams.SentinelPasswordSecret; preStopCfg.Role == "replication" && secret != nil && secret.Name != nil && secret.Key != nil {
+		container.Env = append(container.Env, secretEnvVar(sentinelCLIAuthEnv, *secret.Name, *secret.Key))
+	}
+	container.Lifecycle = &corev1.Lifecycle{
+		PreStop: &corev1.LifecycleHandler{
+			Exec: &corev1.ExecAction{Command: []string{"sh", "-c", preStopCmd}},
+		},
+	}
+}
 
-	return containerDefinition
+func sidecarContainer(sidecar commonapi.Sidecar) corev1.Container {
+	return corev1.Container{
+		Name:            sidecar.Name,
+		Image:           sidecar.Image,
+		ImagePullPolicy: sidecar.ImagePullPolicy,
+		SecurityContext: sidecar.SecurityContext,
+		Command:         sidecar.Command,
+		Ports:           append([]corev1.ContainerPort(nil), ptr.Deref(sidecar.Ports, nil)...),
+		VolumeMounts:    ptr.Deref(sidecar.Volumes, nil),
+		Resources:       ptr.Deref(sidecar.Resources, corev1.ResourceRequirements{}),
+		Env:             ptr.Deref(sidecar.EnvVars, nil),
+	}
 }
 
 // redisCLIAuthSanitizer strips CR/LF from REDISCLI_AUTH before redis-cli reads
@@ -904,66 +856,10 @@ func generateInitContainerDef(role, name string, initcontainerParams initContain
 	containers := []corev1.Container{}
 
 	if features.Enabled(features.GenerateConfigInInitContainer) {
-		// give all container env vars to init container
-		envVars := append(
-			ptr.Deref(containerParams.EnvVars, []corev1.EnvVar{}),
-			ptr.Deref(containerParams.AdditionalEnvVariable, []corev1.EnvVar{})...,
-		)
-
-		VolumeMounts := []corev1.VolumeMount{
-			generateConfigVolumeMount(common.VolumeNameConfig),
-		}
-		if externalConfig != nil {
-			VolumeMounts = append(VolumeMounts, externalConfigMount)
-		}
-		if aclMount := generateACLVolumeMount(containerParams.ACLConfig, true); aclMount != nil {
-			VolumeMounts = append(VolumeMounts, *aclMount)
-		}
-		if containerParams.PersistenceEnabled != nil && *containerParams.PersistenceEnabled {
-			const aofDataRoot = "/aof-data"
-			VolumeMounts = append(VolumeMounts, corev1.VolumeMount{
-				Name:      util.CoalesceEnv1(common.EnvOperatorSTSPVCTemplateName, name),
-				MountPath: path.Join(aofDataRoot, "data"),
-				ReadOnly:  true,
-			})
-			envVars = append(envVars, corev1.EnvVar{Name: consts.ENV_KEY_AOF_DATA_ROOT, Value: aofDataRoot})
-		}
-
-		container := corev1.Container{
-			Name:            "init-config",
-			Image:           envs.GetInitContainerImage(),
-			ImagePullPolicy: corev1.PullIfNotPresent,
-			Command:         []string{"/operator", "agent"},
-			SecurityContext: initcontainerParams.SecurityContext,
-			Env: getEnvironmentVariables(
-				containerParams.Role,
-				containerParams.EnabledPassword,
-				containerParams.SecretName,
-				containerParams.SecretKey,
-				containerParams.PersistenceEnabled,
-				containerParams.TLSConfig,
-				containerParams.ACLConfig,
-				&envVars,
-				containerParams.Port,
-				clusterVersion,
-				containerParams.Resources,
-				containerParams.MaxMemoryPercentOfLimit,
-			),
-			VolumeMounts: VolumeMounts,
-		}
-		// Set init-config resources to match main container if present
-		if containerParams.Resources != nil {
-			container.Resources = *containerParams.Resources
-		}
-		if role == "sentinel" {
-			container.Args = []string{"bootstrap", "--sentinel"}
-		} else {
-			container.Args = []string{"bootstrap"}
-		}
-		containers = append(containers, container)
+		containers = append(containers, configInitContainer(role, name, initcontainerParams.SecurityContext, externalConfig, containerParams, clusterVersion))
 	}
 
-	if initcontainerParams.Enabled != nil && *initcontainerParams.Enabled {
+	if ptr.Deref(initcontainerParams.Enabled, false) {
 		containers = append(containers, corev1.Container{
 			Name:            "init" + name,
 			Image:           initcontainerParams.Image,
@@ -977,6 +873,48 @@ func generateInitContainerDef(role, name string, initcontainerParams initContain
 		})
 	}
 	return containers
+}
+
+func configInitContainer(role, name string, securityContext *corev1.SecurityContext, externalConfig *string, containerParams containerParameters, clusterVersion *string) corev1.Container {
+	envVars := append(
+		ptr.Deref(containerParams.EnvVars, []corev1.EnvVar{}),
+		ptr.Deref(containerParams.AdditionalEnvVariable, []corev1.EnvVar{})...,
+	)
+
+	mounts := []corev1.VolumeMount{
+		generateConfigVolumeMount(common.VolumeNameConfig),
+	}
+	if externalConfig != nil {
+		mounts = append(mounts, externalConfigMount)
+	}
+	if aclMount := generateACLVolumeMount(containerParams.ACLConfig, true); aclMount != nil {
+		mounts = append(mounts, *aclMount)
+	}
+	if ptr.Deref(containerParams.PersistenceEnabled, false) {
+		const aofDataRoot = "/aof-data"
+		mounts = append(mounts, corev1.VolumeMount{
+			Name:      util.CoalesceEnv1(common.EnvOperatorSTSPVCTemplateName, name),
+			MountPath: path.Join(aofDataRoot, "data"),
+			ReadOnly:  true,
+		})
+		envVars = append(envVars, corev1.EnvVar{Name: consts.ENV_KEY_AOF_DATA_ROOT, Value: aofDataRoot})
+	}
+
+	args := []string{"bootstrap"}
+	if role == "sentinel" {
+		args = append(args, "--sentinel")
+	}
+	return corev1.Container{
+		Args:            args,
+		Resources:       ptr.Deref(containerParams.Resources, corev1.ResourceRequirements{}),
+		Name:            "init-config",
+		Image:           envs.GetInitContainerImage(),
+		ImagePullPolicy: corev1.PullIfNotPresent,
+		Command:         []string{"/operator", "agent"},
+		SecurityContext: securityContext,
+		Env:             getEnvironmentVariables(containerParams, clusterVersion, envVars),
+		VolumeMounts:    mounts,
+	}
 }
 
 func GenerateTLSEnvironmentVariables(tlsconfig *commonapi.TLSConfig) []corev1.EnvVar {
@@ -1085,18 +1023,8 @@ func getExporterEnvironmentVariables(params containerParameters) []corev1.EnvVar
 			Value: redisHost + strconv.Itoa(*params.Port),
 		})
 	}
-	if params.EnabledPassword != nil && *params.EnabledPassword {
-		envVars = append(envVars, corev1.EnvVar{
-			Name: "REDIS_PASSWORD",
-			ValueFrom: &corev1.EnvVarSource{
-				SecretKeyRef: &corev1.SecretKeySelector{
-					LocalObjectReference: corev1.LocalObjectReference{
-						Name: *params.SecretName,
-					},
-					Key: *params.SecretKey,
-				},
-			},
-		})
+	if ptr.Deref(params.EnabledPassword, false) {
+		envVars = append(envVars, secretEnvVar("REDIS_PASSWORD", *params.SecretName, *params.SecretKey))
 	}
 	if params.RedisExporterEnv != nil {
 		envVars = append(envVars, *params.RedisExporterEnv...)
@@ -1218,109 +1146,74 @@ func GetProbeInfo(probe *corev1.Probe, sentinel, enableTLS bool) *corev1.Probe {
 }
 
 // getEnvironmentVariables returns all the required Environment Variables
-func getEnvironmentVariables(role string, enabledPassword *bool, secretName *string,
-	secretKey *string, persistenceEnabled *bool, tlsConfig *commonapi.TLSConfig,
-	aclConfig *commonapi.ACLConfig, envVar *[]corev1.EnvVar, port *int, clusterVersion *string,
-	resources *corev1.ResourceRequirements, maxMemoryPercentOfLimit *int,
-) []corev1.EnvVar {
+func getEnvironmentVariables(params containerParameters, clusterVersion *string, extra []corev1.EnvVar) []corev1.EnvVar {
 	envVars := []corev1.EnvVar{
-		{Name: "SERVER_MODE", Value: role},
-		{Name: "SETUP_MODE", Value: role},
+		{Name: "SERVER_MODE", Value: params.Role},
+		{Name: "SETUP_MODE", Value: params.Role},
 	}
-
 	if clusterVersion != nil {
-		envVars = append(envVars, corev1.EnvVar{
-			Name:  "REDIS_MAJOR_VERSION",
-			Value: *clusterVersion,
-		})
+		envVars = append(envVars, corev1.EnvVar{Name: "REDIS_MAJOR_VERSION", Value: *clusterVersion})
 	}
-
-	if resources != nil && resources.Limits != nil && maxMemoryPercentOfLimit != nil && *maxMemoryPercentOfLimit > 0 {
-		if memLimit := resources.Limits.Memory().Value(); memLimit > 0 {
-			maxMem := int(float64(memLimit) * float64(*maxMemoryPercentOfLimit) / 100)
-			envVars = append(envVars, corev1.EnvVar{
-				Name:  consts.ENV_KEY_REDIS_MAX_MEMORY,
-				Value: strconv.FormatInt(int64(maxMem), 10),
-			})
+	if maxMemory := maxMemoryEnv(params.Resources, params.MaxMemoryPercentOfLimit); maxMemory != nil {
+		envVars = append(envVars, *maxMemory)
+	}
+	envVars = append(envVars, redisConnectionEnv(params.Role, params.Port)...)
+	if params.TLSConfig != nil {
+		envVars = append(envVars, GenerateTLSEnvironmentVariables(params.TLSConfig)...)
+	}
+	if acl := params.ACLConfig; acl != nil {
+		aclFile := "/etc/redis/user.acl"
+		if acl.PersistentVolumeClaim != nil {
+			aclFile = "/data/redis/user.acl"
 		}
+		envVars = append(envVars, corev1.EnvVar{Name: "ACL_MODE", Value: "true"}, corev1.EnvVar{Name: "ACL_FILE_PATH", Value: aclFile})
 	}
-
-	var redisHost string
-	if role == "sentinel" {
-		redisHost = "redis://localhost:" + strconv.Itoa(common.SentinelPort)
-		if port != nil {
-			envVars = append(envVars, corev1.EnvVar{
-				Name: "SENTINEL_PORT", Value: strconv.Itoa(*port),
-			})
-		}
-	} else {
-		redisHost = "redis://localhost:" + strconv.Itoa(common.RedisPort)
-		if port != nil {
-			envVars = append(envVars, corev1.EnvVar{
-				Name: "REDIS_PORT", Value: strconv.Itoa(*port),
-			})
-		}
+	if ptr.Deref(params.EnabledPassword, false) {
+		envVars = append(envVars, secretEnvVar("REDIS_PASSWORD", *params.SecretName, *params.SecretKey),
+			secretEnvVar("REDISCLI_AUTH", *params.SecretName, *params.SecretKey))
 	}
-
-	if tlsConfig != nil {
-		envVars = append(envVars, GenerateTLSEnvironmentVariables(tlsConfig)...)
-	}
-
-	if aclConfig != nil {
-		envVars = append(envVars, corev1.EnvVar{
-			Name:  "ACL_MODE",
-			Value: "true",
-		})
-		aclFilePath := "/etc/redis/user.acl"
-		if aclConfig.PersistentVolumeClaim != nil {
-			aclFilePath = "/data/redis/user.acl"
-		}
-		envVars = append(envVars, corev1.EnvVar{
-			Name:  "ACL_FILE_PATH",
-			Value: aclFilePath,
-		})
-	}
-
-	envVars = append(envVars, corev1.EnvVar{
-		Name:  "REDIS_ADDR",
-		Value: redisHost,
-	})
-
-	if enabledPassword != nil && *enabledPassword {
-		envVars = append(envVars, corev1.EnvVar{
-			Name: "REDIS_PASSWORD",
-			ValueFrom: &corev1.EnvVarSource{
-				SecretKeyRef: &corev1.SecretKeySelector{
-					LocalObjectReference: corev1.LocalObjectReference{
-						Name: *secretName,
-					},
-					Key: *secretKey,
-				},
-			},
-		}, corev1.EnvVar{
-			Name: "REDISCLI_AUTH",
-			ValueFrom: &corev1.EnvVarSource{
-				SecretKeyRef: &corev1.SecretKeySelector{
-					LocalObjectReference: corev1.LocalObjectReference{
-						Name: *secretName,
-					},
-					Key: *secretKey,
-				},
-			},
-		})
-	}
-	if persistenceEnabled != nil && *persistenceEnabled {
+	if ptr.Deref(params.PersistenceEnabled, false) {
 		envVars = append(envVars, corev1.EnvVar{Name: "PERSISTENCE_ENABLED", Value: "true"})
 	}
-
-	if envVar != nil {
-		envVars = append(envVars, *envVar...)
-	}
-
+	envVars = append(envVars, extra...)
 	sort.SliceStable(envVars, func(i, j int) bool {
 		return envVars[i].Name < envVars[j].Name
 	})
 	return envVars
+}
+
+func redisConnectionEnv(role string, port *int) []corev1.EnvVar {
+	defaultPort, portName := common.RedisPort, "REDIS_PORT"
+	if role == "sentinel" {
+		defaultPort, portName = common.SentinelPort, "SENTINEL_PORT"
+	}
+	env := []corev1.EnvVar{{Name: "REDIS_ADDR", Value: "redis://localhost:" + strconv.Itoa(defaultPort)}}
+	if port != nil {
+		env = append(env, corev1.EnvVar{Name: portName, Value: strconv.Itoa(*port)})
+	}
+	return env
+}
+
+func maxMemoryEnv(resources *corev1.ResourceRequirements, percent *int) *corev1.EnvVar {
+	if resources == nil || ptr.Deref(percent, 0) <= 0 {
+		return nil
+	}
+	limit := resources.Limits.Memory().Value()
+	if limit <= 0 {
+		return nil
+	}
+	maxMemory := int(float64(limit) * float64(*percent) / 100)
+	return &corev1.EnvVar{Name: consts.ENV_KEY_REDIS_MAX_MEMORY, Value: strconv.FormatInt(int64(maxMemory), 10)}
+}
+
+func secretEnvVar(env, name, key string) corev1.EnvVar {
+	return corev1.EnvVar{
+		Name: env,
+		ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+			LocalObjectReference: corev1.LocalObjectReference{Name: name},
+			Key:                  key,
+		}},
+	}
 }
 
 // createStatefulSet is a method to create statefulset in Kubernetes
