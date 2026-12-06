@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
+	"time"
 
 	commonapi "github.com/OT-CONTAINER-KIT/redis-operator/api/common/v1beta2"
 	rcvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/rediscluster/v1beta2"
@@ -290,7 +291,46 @@ func TestBootstrapPropagatesCreationError(t *testing.T) {
 			KubernetesConfig: commonapi.KubernetesConfig{ExistingPasswordSecret: &commonapi.ExistingPasswordSecret{Name: ptr.To("redis-auth"), Key: ptr.To("password")}},
 		},
 	}
-	r := &Reconciler{Checker: &fakeChecker{}, K8sClient: k8sfake.NewSimpleClientset()}
+	r := &Reconciler{
+		Checker: &fakeChecker{}, K8sClient: k8sfake.NewSimpleClientset(),
+		probeTopology: func(context.Context, kubernetes.Interface, *rcvb2.RedisCluster) (bool, error) {
+			return false, nil
+		},
+	}
 	_, err := r.reconcileLeaderMembership(t.Context(), cr, 1, 3)
 	require.ErrorContains(t, err, "error checking pod authentication config")
+}
+
+func TestLeaderMembershipProbesBeforeBootstrap(t *testing.T) {
+	cr := &rcvb2.RedisCluster{Spec: rcvb2.RedisClusterSpec{ClusterSize: ptr.To(int32(3))}}
+	for _, tt := range []struct {
+		name       string
+		remembered bool
+		err        error
+	}{
+		{"isolated leader zero, another pod remembers", true, nil},
+		{"leader unreadable, other leaders fresh", false, errors.New("leader probe failed")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var repaired, probed bool
+			r := &Reconciler{
+				Checker: &fakeChecker{slotsAssigned: 0},
+				probeTopology: func(context.Context, kubernetes.Interface, *rcvb2.RedisCluster) (bool, error) {
+					probed = true
+					return tt.remembered, tt.err
+				},
+				repairNodes: func(context.Context, kubernetes.Interface, *rcvb2.RedisCluster) error {
+					repaired = true
+					return nil
+				},
+			}
+			result, err := r.reconcileLeaderMembership(t.Context(), cr, 1, 3)
+			require.True(t, probed)
+			require.Equal(t, tt.remembered, repaired)
+			require.ErrorIs(t, err, tt.err)
+			if tt.remembered {
+				require.Equal(t, 15*time.Second, result.RequeueAfter)
+			}
+		})
+	}
 }

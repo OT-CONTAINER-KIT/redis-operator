@@ -53,6 +53,8 @@ type Reconciler struct {
 	// setDynamicConfig applies spec.redisConfig.dynamicConfig to the cluster's
 	// pods. Nil means k8sutils.SetRedisClusterDynamicConfig; tests override it.
 	setDynamicConfig func(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster) error
+	probeTopology    func(context.Context, kubernetes.Interface, *rcvb2.RedisCluster) (bool, error)
+	repairNodes      func(context.Context, kubernetes.Interface, *rcvb2.RedisCluster) error
 }
 
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {

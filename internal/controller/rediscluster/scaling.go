@@ -127,7 +127,7 @@ func (r *Reconciler) reconcileMembership(ctx context.Context, instance *rcvb2.Re
 	}
 	nc, err := k8sutils.CheckRedisNodeCount(ctx, r.K8sClient, instance, "")
 	if err != nil {
-		return intctrlutil.RequeueE(ctx, err, "failed to count Redis cluster nodes")
+		return r.retryMembershipRead(ctx, instance, err)
 	}
 	totalReplicas := leaderReplicas + instance.Spec.GetReplicaCounts("follower")
 	if nc == totalReplicas {
@@ -137,7 +137,7 @@ func (r *Reconciler) reconcileMembership(ctx context.Context, instance *rcvb2.Re
 	log.FromContext(ctx).Info("Reconciling Redis cluster membership", "Current.Count", nc, "Desired.Count", totalReplicas)
 	leaderCount, err := k8sutils.CheckRedisNodeCount(ctx, r.K8sClient, instance, "leader")
 	if err != nil {
-		return intctrlutil.RequeueE(ctx, err, "failed to count Redis cluster leaders")
+		return r.retryMembershipRead(ctx, instance, err)
 	}
 	var result ctrl.Result
 	if leaderCount != leaderReplicas {
@@ -162,7 +162,7 @@ func (r *Reconciler) reconcileLeaderMembership(ctx context.Context, instance *rc
 		return intctrlutil.RequeueE(ctx, err, "failed to determine whether an existing cluster is being scaled up")
 	}
 	if !scaleUp {
-		return r.bootstrapCluster(ctx, instance)
+		return r.recoverOrBootstrap(ctx, instance)
 	}
 	logger.Info("Scaling up existing cluster", "Current.Leaders", leaderCount, "Desired.Leaders", leaderReplicas)
 	if err := k8sutils.FixRedisCluster(ctx, r.K8sClient, instance); err != nil {
@@ -173,6 +173,34 @@ func (r *Reconciler) reconcileLeaderMembership(ctx context.Context, instance *rc
 	}
 	monitoring.RedisClusterAddingNodeAttempt.WithLabelValues(instance.Namespace, instance.Name).Inc()
 	return intctrlutil.RequeueAfter(ctx, 10*time.Second, "added node, waiting for cluster convergence before rebalancing")
+}
+
+func (r *Reconciler) retryMembershipRead(ctx context.Context, instance *rcvb2.RedisCluster, readErr error) (ctrl.Result, error) {
+	if instance.Spec.GetReplicaCounts("leader") > 1 {
+		if err := r.repairDisconnectedNodes(ctx, instance); err != nil {
+			log.FromContext(ctx).Error(err, "Failed to repair from other pods after membership read failed")
+		}
+	}
+	return intctrlutil.RequeueE(ctx, readErr, "failed to read Redis cluster membership")
+}
+
+func (r *Reconciler) recoverOrBootstrap(ctx context.Context, instance *rcvb2.RedisCluster) (ctrl.Result, error) {
+	probe := r.probeTopology
+	if probe == nil {
+		probe = k8sutils.ProbeExistingClusterTopology
+	}
+	remembered, err := probe(ctx, r.K8sClient, instance)
+	if err != nil {
+		return intctrlutil.RequeueE(ctx, err, "could not confirm leaders are fresh before bootstrap")
+	}
+	if !remembered {
+		return r.bootstrapCluster(ctx, instance)
+	}
+	log.FromContext(ctx).Info("Found existing Redis cluster topology, repairing disconnected nodes")
+	if err := r.repairDisconnectedNodes(ctx, instance); err != nil {
+		log.FromContext(ctx).Error(err, "Failed to repair disconnected nodes")
+	}
+	return intctrlutil.RequeueAfter(ctx, 15*time.Second, "waiting for Redis cluster membership to converge")
 }
 
 func (r *Reconciler) reconcileFollowerMembership(ctx context.Context, instance *rcvb2.RedisCluster, leaderCount int32) (ctrl.Result, error) {

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	rcvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/rediscluster/v1beta2"
+	redisservice "github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
 	redis "github.com/redis/go-redis/v9"
 	"k8s.io/client-go/kubernetes"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -22,7 +23,7 @@ func ClusterHasEmptyMasters(ctx context.Context, client kubernetes.Interface, cr
 	redisClient := configureRedisClient(ctx, client, cr, seedPod)
 	defer redisClient.Close()
 
-	nodes, err := clusterNodes(ctx, redisClient)
+	nodes, err := redisservice.ClusterNodes(ctx, redisClient)
 	if err != nil {
 		return false, err
 	}
@@ -128,7 +129,7 @@ func ClusterStableNoOpenSlots(ctx context.Context, client kubernetes.Interface, 
 		return false, err
 	}
 
-	nodes, err := clusterNodes(ctx, redisClient)
+	nodes, err := redisservice.ClusterNodes(ctx, redisClient)
 	if err != nil {
 		return false, err
 	}
@@ -137,13 +138,11 @@ func ClusterStableNoOpenSlots(ctx context.Context, client kubernetes.Interface, 
 }
 
 func clusterStableNoOpenSlots(clusterInfo string, nodes []clusterNodesResponse) bool {
-	// 1) cluster_state gate
-	kv := parseClusterInfo(clusterInfo)
+	kv := redisservice.ParseClusterInfo(clusterInfo)
 	if kv["cluster_state"] != "ok" {
 		return false
 	}
 
-	// 2) migration-task gate (Redis 7 exposes these fields in your output)
 	if v, ok := kv["cluster_slot_migration_active_tasks"]; ok {
 		n, convErr := strconv.Atoi(strings.TrimSpace(v))
 		if convErr == nil && n > 0 {
@@ -151,39 +150,20 @@ func clusterStableNoOpenSlots(clusterInfo string, nodes []clusterNodesResponse) 
 		}
 	}
 
-	// 3) open slot + node health gate from CLUSTER NODES
 	for _, fields := range nodes {
 		if len(fields) < 8 {
-			// malformed line -> treat as not stable (conservative)
 			return false
 		}
 
 		flags := fields[2]
 		linkState := fields[7]
 
-		// If nodes are not fully established, don't rebalance.
 		if hasAnyFlag(flags, "handshake", "fail", "noaddr") || linkState != "connected" {
 			return false
 		}
 	}
 
 	return !clusterHasOpenSlots(nodes)
-}
-
-func parseClusterInfo(info string) map[string]string {
-	out := make(map[string]string)
-	for _, line := range strings.Split(info, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		parts := strings.SplitN(line, ":", 2)
-		if len(parts) != 2 {
-			continue
-		}
-		out[parts[0]] = strings.TrimSpace(parts[1])
-	}
-	return out
 }
 
 func clusterHasOpenSlots(nodes []clusterNodesResponse) bool {
@@ -211,7 +191,7 @@ func waitForClusterNoOpenSlots(ctx context.Context, client kubernetes.Interface,
 			continue
 		}
 
-		nodes, err := clusterNodes(ctx, redisClient)
+		nodes, err := redisservice.ClusterNodes(ctx, redisClient)
 		if err != nil {
 			time.Sleep(2 * time.Second)
 			continue
@@ -439,7 +419,7 @@ func waitForNodePresence(ctx context.Context, client kubernetes.Interface, cr *r
 
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		nodes, err := clusterNodes(ctx, redisClient)
+		nodes, err := redisservice.ClusterNodes(ctx, redisClient)
 		if err == nil && checkRedisNodePresence(ctx, nodes, nodeIP) {
 			return nil
 		}

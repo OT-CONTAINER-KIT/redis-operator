@@ -18,14 +18,12 @@ package rediscluster
 
 import (
 	"context"
-	"fmt"
 	"time"
 
 	rcvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/rediscluster/v1beta2"
 	intctrlutil "github.com/OT-CONTAINER-KIT/redis-operator/internal/controllerutil"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/k8sutils"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/monitoring"
-	retry "github.com/avast/retry-go"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -39,10 +37,7 @@ func (r *Reconciler) reconcileHealth(ctx context.Context, instance *rcvb2.RedisC
 		logger.Error(err, "failed to determine unhealthy node count in cluster")
 	}
 	if int(totalReplicas) > 1 && unhealthyNodeCount > 0 {
-		result, err := r.repairUnhealthyNodes(ctx, instance, totalReplicas)
-		if err != nil || !result.IsZero() {
-			return result, err
-		}
+		return r.repairUnhealthyNodes(ctx, instance)
 	}
 	if followerReplicas > 0 {
 		repaired, err := k8sutils.RepairStaleReplication(ctx, r.K8sClient, instance)
@@ -70,7 +65,7 @@ func (r *Reconciler) reconcileEmptyMasters(ctx context.Context, instance *rcvb2.
 	return intctrlutil.Reconciled()
 }
 
-func (r *Reconciler) repairUnhealthyNodes(ctx context.Context, instance *rcvb2.RedisCluster, totalReplicas int32) (ctrl.Result, error) {
+func (r *Reconciler) repairUnhealthyNodes(ctx context.Context, instance *rcvb2.RedisCluster) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
 	result, err := r.updateStatus(ctx, instance, rcvb2.RedisClusterStatus{
 		State:                 rcvb2.RedisClusterFailed,
@@ -82,33 +77,18 @@ func (r *Reconciler) repairUnhealthyNodes(ctx context.Context, instance *rcvb2.R
 		return result, err
 	}
 	logger.Info("Cluster has unhealthy nodes; attempting to repair disconnected nodes")
-	if err = k8sutils.RepairDisconnectedNodes(ctx, r.K8sClient, instance); err != nil {
-		logger.Error(err, "failed to repair disconnected nodes")
+	if err := r.repairDisconnectedNodes(ctx, instance); err != nil {
+		return intctrlutil.RequeueE(ctx, err, "failed to repair disconnected nodes")
 	}
+	return intctrlutil.RequeueAfter(ctx, 15*time.Second, "waiting for repaired peers to reconnect")
+}
 
-	err = retry.Do(func() error {
-		nc, nErr := k8sutils.UnhealthyNodesInCluster(ctx, r.K8sClient, instance)
-		if nErr != nil {
-			return nErr
-		}
-		if nc == 0 {
-			return nil
-		}
-		return fmt.Errorf("%d unhealthy nodes", nc)
-	}, retry.Attempts(3), retry.Delay(time.Second*5))
-
-	if err == nil {
-		logger.Info("Repair successful, no unhealthy nodes left")
-		return intctrlutil.RequeueAfter(ctx, time.Second*30, "no unhealthy nodes found after repair")
+func (r *Reconciler) repairDisconnectedNodes(ctx context.Context, instance *rcvb2.RedisCluster) error {
+	repair := r.repairNodes
+	if repair == nil {
+		repair = k8sutils.RepairDisconnectedNodes
 	}
-	unhealthyNodeCount, err := k8sutils.UnhealthyNodesInCluster(ctx, r.K8sClient, instance)
-	if err != nil {
-		return intctrlutil.RequeueE(ctx, err, "failed to determine unhealthy node count in cluster")
-	}
-	if unhealthyNodeCount >= int(totalReplicas)-1 {
-		return intctrlutil.RequeueE(ctx, fmt.Errorf("cluster broken: %d/%d nodes unhealthy, manual intervention required", unhealthyNodeCount, totalReplicas), "")
-	}
-	return intctrlutil.Reconciled()
+	return repair(ctx, r.K8sClient, instance)
 }
 
 func (r *Reconciler) reconcileReadyStatus(ctx context.Context, instance *rcvb2.RedisCluster) (ctrl.Result, error) {

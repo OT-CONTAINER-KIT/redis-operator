@@ -11,6 +11,7 @@ import (
 
 	common "github.com/OT-CONTAINER-KIT/redis-operator/api/common/v1beta2"
 	rcvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/rediscluster/v1beta2"
+	redisservice "github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
 	mock_utils "github.com/OT-CONTAINER-KIT/redis-operator/mocks/utils"
 	"github.com/go-redis/redismock/v9"
 	redis "github.com/redis/go-redis/v9"
@@ -31,12 +32,7 @@ func TestCheckRedisNodePresence(t *testing.T) {
 	csvOutput := csv.NewReader(strings.NewReader(output))
 	csvOutput.Comma = ' '
 	csvOutput.FieldsPerRecord = -1
-	rawNodes, _ := csvOutput.ReadAll()
-
-	nodes := make([]clusterNodesResponse, 0, len(rawNodes))
-	for _, node := range rawNodes {
-		nodes = append(nodes, node)
-	}
+	nodes, _ := csvOutput.ReadAll()
 
 	tests := []struct {
 		nodes []clusterNodesResponse
@@ -60,142 +56,44 @@ func TestCheckRedisNodePresence(t *testing.T) {
 }
 
 func TestRepairDisconnectedNodes(t *testing.T) {
-	ctx := context.Background()
-	redisClient, mock := redismock.NewClientMock()
-	mock.ExpectClusterNodes().SetVal(`
-07c37dfeb235213a872192d90877d0cd55635b91 127.0.0.1:30004@31004,redis-cluster-follower-0 slave e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 0 1426238317239 4 connected
-67ed2db8d677e59ec4a4cefb06858cf2a1a89fa1 127.0.0.1:30002@31002,redis-cluster-leader-0 master - 0 1426238316232 2 disconnected 5461-10922
-824fe116063bc5fcf9f4ffd895bc17aee7731ac3 127.0.0.1:30006@31006,redis-cluster-follower-1 slave 292f8b365bb7edb5e285caf0b7e6ddc7265d2f4f 0 1426238317741 6 disconnected
-e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 127.0.0.1:30001@31001,redis-cluster-leader-1 myself,master - 0 0 1 connected 0-5460
-`)
-
-	namespace := "default"
-	leaderPodIP := "10.0.0.1"
-	followerPodIP := "10.0.0.2"
-	k8sClient := k8sClientFake.NewSimpleClientset(
-		&corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "redis-cluster-leader-0",
-				Namespace: namespace,
-			},
-			Status: corev1.PodStatus{
-				PodIP: leaderPodIP,
-			},
-		},
-		&corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "redis-cluster-follower-1",
-				Namespace: namespace,
-			},
-			Status: corev1.PodStatus{
-				PodIP: followerPodIP,
-			},
-		},
-	)
-	mock.ExpectClusterMeet(leaderPodIP, "6379").SetVal("OK")
-	mock.ExpectClusterMeet(followerPodIP, "6379").SetVal("OK")
-
-	followerClient, followerMock := redismock.NewClientMock()
-	followerMock.ExpectClusterReplicate("292f8b365bb7edb5e285caf0b7e6ddc7265d2f4f").SetVal("OK")
-
-	port := 6379
-	err := repairDisconnectedNodes(ctx, k8sClient, &rcvb2.RedisCluster{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace: namespace,
-		},
-		Spec: rcvb2.RedisClusterSpec{
-			Port: &port,
-		},
-	}, redisClient, func(podName string) *redis.Client {
-		assert.Equal(t, "redis-cluster-follower-1", podName)
-		return followerClient
-	})
-	assert.NoError(t, err)
-	assert.NoError(t, mock.ExpectationsWereMet(), "expected CLUSTER MEET for both failed nodes")
-	assert.NoError(t, followerMock.ExpectationsWereMet(), "expected CLUSTER REPLICATE on the failed follower")
+	c := newRestartCluster(t, 2, 1)
+	source, leader, follower := c.nodes[0], c.nodes[1], c.nodes[2]
+	source.view(source.self(), leader.namedPeer(), follower.namedPeer())
+	leader.expectID()
+	follower.expectID()
+	source.meet(leader)
+	source.meet(follower)
+	follower.expectReplicate()
+	_, err := c.repair.repairFrom(t.Context(), source.name)
+	require.NoError(t, err)
+	require.NoError(t, c.repair.peerErr)
 }
 
 func TestRepairDisconnectedNodesSkipsNodeWithEmptyIP(t *testing.T) {
-	ctx := context.Background()
-	redisClient, mock := redismock.NewClientMock()
-	mock.ExpectClusterNodes().SetVal(`
-67ed2db8d677e59ec4a4cefb06858cf2a1a89fa1 127.0.0.1:30002@31002,redis-cluster-leader-0 master - 0 1426238316232 2 disconnected 5461-10922
-e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 127.0.0.1:30001@31001,redis-cluster-leader-1 myself,master - 0 0 1 connected 0-5460
-`)
-
-	// no pod registered for redis-cluster-leader-0, so IP resolution returns ""
-	k8sClient := k8sClientFake.NewSimpleClientset()
-	port := 6379
-	err := repairDisconnectedNodes(ctx, k8sClient, &rcvb2.RedisCluster{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace: "default",
-		},
-		Spec: rcvb2.RedisClusterSpec{
-			Port: &port,
-		},
-	}, redisClient, func(podName string) *redis.Client {
-		t.Errorf("unexpected follower client requested for pod %s", podName)
-		return nil
-	})
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to get IP for pod redis-cluster-leader-0")
-	assert.NoError(t, mock.ExpectationsWereMet(), "no CLUSTER MEET should be issued for a node without an IP")
+	c := newRestartCluster(t, 2, 0)
+	source, peer := c.nodes[0], c.nodes[1]
+	require.NoError(t, c.repair.pods.client.CoreV1().Pods("default").Delete(t.Context(), peer.name, metav1.DeleteOptions{}))
+	source.view(source.self(), peer.namedPeer())
+	_, err := c.repair.repairFrom(t.Context(), source.name)
+	require.NoError(t, err)
+	require.ErrorContains(t, c.repair.peerErr, "failed to get IP for pod "+peer.name)
+	require.Zero(t, c.repair.attempted)
 }
 
 func TestRepairDisconnectedNodesAttemptedOnAllFailedMasters(t *testing.T) {
-	ctx := context.Background()
-	redisClient, mock := redismock.NewClientMock()
-	mock.ExpectClusterNodes().SetVal(`
-f50a249495a726e91027bcd146195b00d570e953 :6379@16379,redis-cluster-leader-4 master,fail? - 1751370819096 1751370819096 5 disconnected 6554-8191
-739d121f388594dfaa29d6a444e81dcd86aa80a3 10.244.0.20:6379@16379,redis-cluster-leader-0 myself,master - 0 1751370819096 4 connected 4915-6553
-d1da1fad9357fb6d732ae982506349c64dd96dc0 :6379@16379,redis-cluster-leader-8 master,fail? - 1751370819096 1751370819096 9 disconnected 13107-14745
-16aa3a2ce08e89d381acc12b6efd57566f447e0d :6379@16379,redis-cluster-leader-1 master,fail? - 1751370819096 1751370819096 2 disconnected 1638-3276
-cd7d74ed6d1ac05ef0b461c1b5507f5803c61e64 :6379@16379,redis-cluster-leader-6 master,fail? - 1751370819096 1751370819096 7 disconnected 9830-11468
-241e5586f3b098f23a299d338d5489af1c339634 :6379@16379,redis-cluster-leader-2 master,fail - 1751370819096 1751370819096 3 disconnected 3277-4914
-95dfc2570766aec1fd0e18901554c39289f27428 :6379@16379,redis-cluster-leader-7 master,fail? - 1751370819096 1751370819096 8 disconnected 11469-13106
-91eaa5364d0d02056802de51cceaa91dfa3ef41a :6379@16379,redis-cluster-leader-5 master,fail? - 1751370819096 1751370819096 6 disconnected 8192-9829
-c79b711cacfbcc1dbf7df8a1f88863f59552ed35 :6379@16379,redis-cluster-leader-3 master,fail? - 1751370819096 1751370819096 1 disconnected 0-1637
-bffda5dec210cd73576a3993156dc134b5c63a4f :6379@16379,redis-cluster-leader-9 master,fail? - 1751370819096 1751370819096 10 disconnected 14746-16383
-`)
-
-	namespace := "default"
-	newPodIP := "0.0.0.0"
-	k8sObjects := []runtime.Object{}
-	// skip 0 so it fails to be retried and the rest are still tried
-	expectedErr := fmt.Errorf("CLUSTER MEET command failed")
-	for i := 1; i < 10; i++ {
-		// pick leader-3 to have its command fail. We should still expect the others to be called
-		if i == 3 {
-			mock.ExpectClusterMeet(newPodIP, "6379").SetErr(expectedErr)
-		} else {
-			mock.ExpectClusterMeet(newPodIP, "6379").SetVal("OK")
-		}
-		k8sObjects = append(k8sObjects, &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "redis-cluster-leader-" + strconv.Itoa(i),
-				Namespace: namespace,
-			},
-			Status: corev1.PodStatus{
-				PodIP: newPodIP,
-			},
-		})
-	}
-	k8sClient := k8sClientFake.NewSimpleClientset(k8sObjects...)
-
-	port := 6379
-	err := repairDisconnectedNodes(ctx, k8sClient, &rcvb2.RedisCluster{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace: namespace,
-		},
-		Spec: rcvb2.RedisClusterSpec{
-			Port: &port,
-		},
-	}, redisClient, func(podName string) *redis.Client {
-		t.Errorf("unexpected follower client requested for pod %s", podName)
-		return nil
-	})
-	assert.Error(t, err)
-	assert.Equal(t, expectedErr, err, "Expected error to match the one set in the mock")
+	c := newRestartCluster(t, 3, 0)
+	source, first, second := c.nodes[0], c.nodes[1], c.nodes[2]
+	source.view(source.self(), first.namedPeer(), second.namedPeer())
+	first.expectID()
+	second.expectID()
+	meetErr := errors.New("CLUSTER MEET failed")
+	source.mock.ExpectClusterMeet(first.ip, "6379").SetErr(meetErr)
+	source.meet(second)
+	_, err := c.repair.repairFrom(t.Context(), source.name)
+	require.NoError(t, err)
+	require.ErrorIs(t, c.repair.peerErr, meetErr)
+	require.Equal(t, 2, c.repair.attempted)
+	require.Equal(t, 1, c.repair.accepted)
 }
 
 func TestReplicationLinkUp(t *testing.T) {
@@ -248,9 +146,7 @@ e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 127.0.0.1:30001@31001,redis-cluster-lea
 	)
 	followerMock.ExpectClusterReplicate("e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca").SetVal("OK")
 
-	namer := newClusterNodePodNamer(k8sClientFake.NewSimpleClientset(), &rcvb2.RedisCluster{
-		ObjectMeta: metav1.ObjectMeta{Name: "redis-cluster", Namespace: "default"},
-	})
+	namer := newClusterNodePodNamer(k8sClientFake.NewSimpleClientset(), redisCommandTestCluster("redis-cluster", 1, nil))
 	repaired, lastError := repairStaleReplication(ctx, redisClient, func(_ string) *redis.Client {
 		return followerClient
 	}, namer.resolvePod)
@@ -273,9 +169,7 @@ e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 127.0.0.1:30001@31001,redis-cluster-lea
 		"# Replication\r\nrole:slave\r\nmaster_host:10.0.0.1\r\nmaster_port:6379\r\nmaster_link_status:up\r\nmaster_last_io_seconds_ago:0\r\n",
 	)
 
-	namer := newClusterNodePodNamer(k8sClientFake.NewSimpleClientset(), &rcvb2.RedisCluster{
-		ObjectMeta: metav1.ObjectMeta{Name: "redis-cluster", Namespace: "default"},
-	})
+	namer := newClusterNodePodNamer(k8sClientFake.NewSimpleClientset(), redisCommandTestCluster("redis-cluster", 1, nil))
 	repaired, lastError := repairStaleReplication(ctx, redisClient, func(_ string) *redis.Client {
 		return followerClient
 	}, namer.resolvePod)
@@ -332,7 +226,7 @@ e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 127.0.0.1:30001@31001,redis-cluster-lea
 		"# Replication\r\nrole:slave\r\nmaster_host:10.130.24.167\r\nmaster_port:6379\r\nmaster_link_status:down\r\nmaster_last_io_seconds_ago:-1\r\nmaster_sync_in_progress:1\r\n",
 	)
 
-	namer := newClusterNodePodNamer(k8sClientFake.NewSimpleClientset(), &rcvb2.RedisCluster{})
+	namer := newClusterNodePodNamer(k8sClientFake.NewSimpleClientset(), redisCommandTestCluster("redis-cluster", 1, nil))
 	repaired, lastError := repairStaleReplication(ctx, redisClient, func(_ string) *redis.Client {
 		return followerClient
 	}, namer.resolvePod)
@@ -783,8 +677,6 @@ func Test_checkRedisServerRole(t *testing.T) {
 }
 
 func TestClusterNodes(t *testing.T) {
-	// Discard logs
-
 	tests := []struct {
 		name               string
 		expectError        error
@@ -824,7 +716,7 @@ e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 127.0.0.1:30001@31001,hostname1 myself,
 			} else {
 				mock.ExpectClusterNodes().SetVal(tc.clusterNodesOutput)
 			}
-			result, err := clusterNodes(context.TODO(), db)
+			result, err := redisservice.ClusterNodes(context.TODO(), db)
 
 			if tc.expectError != nil {
 				assert.Nil(t, result)
@@ -834,7 +726,6 @@ e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 127.0.0.1:30001@31001,hostname1 myself,
 				assert.ElementsMatch(t, tc.expectedResult, result)
 			}
 
-			// Ensure all expectations are met
 			if err := mock.ExpectationsWereMet(); err != nil {
 				t.Errorf("there were unfulfilled expectations: %s", err)
 			}
@@ -999,11 +890,6 @@ func TestClusterNodePodNamer(t *testing.T) {
 	assert.False(t, byAddress)
 	assert.Empty(t, client.Actions())
 
-	_, _, err = namer.resolvePod(t.Context(), clusterNodesResponse{"f54b90db", ":0@0", "master,noaddr"})
-	require.ErrorContains(t, err, "announces no address")
-	assert.ErrorContains(t, err, "f54b90db")
-	assert.Empty(t, client.Actions())
-
 	for _, tt := range []struct{ address, podName string }{
 		{"192.0.2.16:30445@30199", "redis-cluster-follower-0"},
 		{"192.0.2.99:30366@30781", "redis-cluster-leader-0"},
@@ -1015,10 +901,13 @@ func TestClusterNodePodNamer(t *testing.T) {
 	}
 	_, _, err = namer.resolvePod(t.Context(), node("192.0.2.16:31999@32999"))
 	require.ErrorContains(t, err, `announces address "192.0.2.16:31999@32999"`)
-	require.Len(t, client.Actions(), 2)
-	for _, action := range client.Actions() {
-		assert.True(t, action.Matches("get", "services"))
-	}
+	_, _, err = namer.resolvePod(t.Context(), clusterNodesResponse{"f54b90db", ":0@0", "master,noaddr"})
+	require.ErrorContains(t, err, "f54b90db")
+	require.Len(t, client.Actions(), 4)
+	assert.True(t, client.Actions()[0].Matches("get", "services"))
+	assert.True(t, client.Actions()[1].Matches("get", "services"))
+	assert.True(t, client.Actions()[2].Matches("get", "pods"))
+	assert.True(t, client.Actions()[3].Matches("get", "pods"))
 }
 
 func TestClusterNodePodNamerByPodIP(t *testing.T) {
@@ -1062,6 +951,7 @@ e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 192.0.2.16:30366@30781 myself,master - 
 	followerMock.ExpectInfo("replication").SetVal(
 		"# Replication\r\nrole:slave\r\nmaster_host:10.130.24.167\r\nmaster_port:6379\r\nmaster_link_status:down\r\n",
 	)
+	followerMock.ExpectDo("cluster", "myid").SetVal("07c37dfeb235213a872192d90877d0cd55635b91")
 	followerMock.ExpectClusterReplicate("e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca").SetVal("OK")
 
 	client := k8sClientFake.NewSimpleClientset(
@@ -1083,57 +973,39 @@ e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 192.0.2.16:30366@30781 myself,master - 
 }
 
 func TestRepairRejectsReassignedPodIP(t *testing.T) {
-	for _, linkState := range []string{"disconnected", "connected"} {
-		t.Run(linkState, func(t *testing.T) {
-			const oldIP = "10.0.0.2"
-			cr := redisCommandTestCluster("redis-cluster", 2, nil)
-			client := k8sClientFake.NewSimpleClientset(
-				newReadyRedisPod("redis-cluster-follower-0", "10.0.0.3"),
-				newReadyRedisPod("redis-cluster-follower-1", oldIP),
-			)
-			leader, leaderMock := redismock.NewClientMock()
-			leaderMock.ExpectClusterNodes().SetVal("follower-a " + oldIP + ":6379@16379 slave master-a 0 0 1 " + linkState)
-			leaderMock.ExpectClusterMeet(oldIP, "6379").SetVal("OK")
-			followerB, followerMock := redismock.NewClientMock()
-			followerMock.ExpectDo("cluster", "myid").SetVal("follower-b")
-			followerMock.ExpectClusterReplicate("master-a").SetVal("OK")
-			makeClient := func(podName string) *redis.Client {
-				require.Equal(t, "redis-cluster-follower-1", podName)
-				return followerB
-			}
-
+	for _, state := range []string{"disconnected", "connected"} {
+		t.Run(state, func(t *testing.T) {
+			c := newRestartCluster(t, 1, 2)
+			leader, follower := c.nodes[0], c.nodes[2]
+			leader.view(leader.self(), "old-id "+follower.ip+":6379@16379 slave "+leader.id+" 0 0 1 "+state)
+			follower.expectID()
 			var err error
-			if linkState == "disconnected" {
-				err = repairDisconnectedNodes(t.Context(), client, cr, leader, makeClient)
+			if state == "disconnected" {
+				_, readErr := c.repair.repairFrom(t.Context(), leader.name)
+				require.NoError(t, readErr)
+				require.Zero(t, c.repair.attempted)
+				err = c.repair.peerErr
 			} else {
-				namer := newClusterNodePodNamer(client, cr)
 				var repaired int
-				repaired, err = repairStaleReplication(t.Context(), leader, makeClient, namer.resolvePod)
+				repaired, err = repairStaleReplication(t.Context(), leader.db, func(name string) *redis.Client {
+					require.Equal(t, follower.name, name)
+					return follower.db
+				}, c.repair.pods.resolvePod)
 				require.Zero(t, repaired)
 			}
-			require.EqualError(t, err, `CLUSTER MYID returned "follower-b", expected "follower-a"`)
-			assert.ErrorContains(t, leaderMock.ExpectationsWereMet(), "[cluster meet "+oldIP+" 6379]")
-			assert.ErrorContains(t, followerMock.ExpectationsWereMet(), "[cluster replicate master-a]")
+			require.ErrorContains(t, err, "expected \"old-id\"")
 		})
 	}
 }
 
 func TestRepairDisconnectedNodesMatchingID(t *testing.T) {
-	cr := redisCommandTestCluster("redis-cluster", 1, nil)
-	pod := newReadyRedisPod("redis-cluster-follower-0", "10.0.0.2")
-	client := k8sClientFake.NewSimpleClientset(pod)
-	leader, leaderMock := redismock.NewClientMock()
-	leaderMock.ExpectClusterNodes().SetVal("follower-a 10.0.0.2:6379@16379 slave master-a 0 0 1 disconnected")
-	leaderMock.ExpectClusterMeet(pod.Status.PodIP, "6379").SetVal("OK")
-	follower, followerMock := redismock.NewClientMock()
-	followerMock.ExpectDo("cluster", "myid").SetVal("follower-a\r\n")
-	followerMock.ExpectClusterReplicate("master-a").SetVal("OK")
-
-	err := repairDisconnectedNodes(t.Context(), client, cr, leader, func(podName string) *redis.Client {
-		require.Equal(t, pod.Name, podName)
-		return follower
-	})
+	c := newRestartCluster(t, 1, 1)
+	leader, follower := c.nodes[0], c.nodes[1]
+	leader.view(leader.self(), follower.entry(follower.ip, "disconnected"))
+	follower.mock.ExpectDo("cluster", "myid").SetVal(follower.id + "\r\n")
+	leader.meet(follower)
+	follower.expectReplicate()
+	_, err := c.repair.repairFrom(t.Context(), leader.name)
 	require.NoError(t, err)
-	require.NoError(t, leaderMock.ExpectationsWereMet())
-	require.NoError(t, followerMock.ExpectationsWereMet())
+	require.NoError(t, c.repair.peerErr)
 }
