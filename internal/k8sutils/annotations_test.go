@@ -85,30 +85,90 @@ func updatesDuring(t *testing.T, cl *fake.Clientset, reconcile func() error) []s
 	return updated
 }
 
+type liveAnnotationReconcileFunc func(t *testing.T, cl kubernetes.Interface, annotations map[string]string, size int32) error
+
+func liveAnnotationObjectMeta(annotations map[string]string) metav1.ObjectMeta {
+	return metav1.ObjectMeta{
+		Name:        "test",
+		Namespace:   "test-ns",
+		Labels:      map[string]string{"app": "test"},
+		Annotations: maps.Clone(annotations),
+	}
+}
+
+func setupLiveAnnotationTest(t *testing.T, reconcile liveAnnotationReconcileFunc, annotations map[string]string) *fake.Clientset {
+	t.Helper()
+	cl := fake.NewSimpleClientset()
+	fn := func() error { return reconcile(t, cl, annotations, 3) }
+	require.NoError(t, fn())
+	require.Empty(t, updatesDuring(t, cl, fn))
+	return cl
+}
+
+func requireLiveAnnotationSettles(t *testing.T, cl *fake.Clientset, reconcile liveAnnotationReconcileFunc, annotations map[string]string, size int32) {
+	t.Helper()
+	fn := func() error { return reconcile(t, cl, annotations, size) }
+	require.Equal(t, []string{"test"}, updatesDuring(t, cl, fn))
+	assert.Empty(t, updatesDuring(t, cl, fn), "a second identical reconcile must not write")
+}
+
+func runLiveAnnotationSettleCases(t *testing.T, resource schema.GroupVersionResource, reconcile liveAnnotationReconcileFunc) {
+	t.Helper()
+	base := map[string]string{"operator": "v1"}
+	t.Run("annotation removed from the desired object", func(t *testing.T) {
+		cl := setupLiveAnnotationTest(t, reconcile, map[string]string{"operator": "v1", "removed": "live"})
+		requireLiveAnnotationSettles(t, cl, reconcile, base, 3)
+		live := getLive(t, cl, resource, "test")
+		assert.Equal(t, "live", live.GetAnnotations()["removed"])
+		assert.Equal(t, base, lastAppliedAnnotations(t, live))
+	})
+	t.Run("third-party annotation followed by a spec change", func(t *testing.T) {
+		cl := setupLiveAnnotationTest(t, reconcile, base)
+		annotateLive(t, cl, resource, "test", "third-party", false)
+		requireLiveAnnotationSettles(t, cl, reconcile, base, 5)
+		live := getLive(t, cl, resource, "test")
+		assert.Equal(t, "live", live.GetAnnotations()["third-party"])
+		assert.Equal(t, base, lastAppliedAnnotations(t, live))
+	})
+	t.Run("third-party annotation already recorded as last-applied", func(t *testing.T) {
+		cl := setupLiveAnnotationTest(t, reconcile, base)
+		annotateLive(t, cl, resource, "test", "third-party", true)
+		requireLiveAnnotationSettles(t, cl, reconcile, base, 3)
+		live := getLive(t, cl, resource, "test")
+		assert.Equal(t, "live", live.GetAnnotations()["third-party"])
+		assert.Equal(t, base, lastAppliedAnnotations(t, live))
+	})
+	t.Run("no desired annotations", func(t *testing.T) {
+		cl := setupLiveAnnotationTest(t, reconcile, nil)
+		annotateLive(t, cl, resource, "test", "third-party", false)
+		requireLiveAnnotationSettles(t, cl, reconcile, nil, 5)
+		live := getLive(t, cl, resource, "test")
+		assert.Equal(t, "live", live.GetAnnotations()["third-party"])
+		assert.Empty(t, lastAppliedAnnotations(t, live))
+	})
+	t.Run("changed annotation value is still applied", func(t *testing.T) {
+		cl := setupLiveAnnotationTest(t, reconcile, base)
+		changed := map[string]string{"operator": "v2"}
+		requireLiveAnnotationSettles(t, cl, reconcile, changed, 3)
+		live := getLive(t, cl, resource, "test")
+		assert.Equal(t, "v2", live.GetAnnotations()["operator"])
+		assert.Equal(t, changed, lastAppliedAnnotations(t, live))
+	})
+}
+
 func TestReconcileSettlesWithLiveAnnotations(t *testing.T) {
 	ownerDef := metav1.OwnerReference{APIVersion: "v1", Kind: "Owner", Name: "owner", UID: "12345"}
-	newMeta := func(annotations map[string]string) metav1.ObjectMeta {
-		return metav1.ObjectMeta{
-			Name:        "test",
-			Namespace:   "test-ns",
-			Labels:      map[string]string{"app": "test"},
-			Annotations: maps.Clone(annotations),
-		}
-	}
-
 	tests := []struct {
-		name     string
-		resource schema.GroupVersionResource
-		// reconcile builds the desired object from scratch, as each real
-		// reconcile does. size ends up in the spec.
-		reconcile func(t *testing.T, cl kubernetes.Interface, annotations map[string]string, size int32) error
+		name      string
+		resource  schema.GroupVersionResource
+		reconcile liveAnnotationReconcileFunc
 	}{
 		{
 			name:     "StatefulSet",
 			resource: statefulSetResource,
 			reconcile: func(t *testing.T, cl kubernetes.Interface, annotations map[string]string, size int32) error {
 				t.Helper()
-				return CreateOrUpdateStateFul(t.Context(), cl, "test-ns", newMeta(annotations),
+				return CreateOrUpdateStateFul(t.Context(), cl, "test-ns", liveAnnotationObjectMeta(annotations),
 					statefulSetParameters{Replicas: ptr.To(size)}, ownerDef,
 					initContainerParameters{Image: "redis-init:latest"}, containerParameters{Image: "redis:latest"}, nil)
 			},
@@ -118,7 +178,7 @@ func TestReconcileSettlesWithLiveAnnotations(t *testing.T) {
 			resource: serviceResource,
 			reconcile: func(t *testing.T, cl kubernetes.Interface, annotations map[string]string, size int32) error {
 				t.Helper()
-				return CreateOrUpdateService(t.Context(), "test-ns", newMeta(annotations), ownerDef,
+				return CreateOrUpdateService(t.Context(), "test-ns", liveAnnotationObjectMeta(annotations), ownerDef,
 					disableMetrics, false, "ClusterIP", int(size), cl)
 			},
 		},
@@ -129,7 +189,7 @@ func TestReconcileSettlesWithLiveAnnotations(t *testing.T) {
 				t.Helper()
 				pdb := &policyv1.PodDisruptionBudget{
 					TypeMeta:   generateMetaInformation("PodDisruptionBudget", "policy/v1"),
-					ObjectMeta: newMeta(annotations),
+					ObjectMeta: liveAnnotationObjectMeta(annotations),
 					Spec: policyv1.PodDisruptionBudgetSpec{
 						Selector:     LabelSelectors(map[string]string{"app": "test"}),
 						MinAvailable: ptr.To(intstr.FromInt32(size)),
@@ -143,79 +203,7 @@ func TestReconcileSettlesWithLiveAnnotations(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			base := map[string]string{"operator": "v1"}
-
-			// setup creates the object and checks that repeating the same
-			// reconcile is a no-op before the test changes anything.
-			setup := func(t *testing.T, annotations map[string]string) *fake.Clientset {
-				t.Helper()
-				cl := fake.NewSimpleClientset()
-				reconcile := func() error { return tt.reconcile(t, cl, annotations, 3) }
-				require.NoError(t, reconcile())
-				require.Empty(t, updatesDuring(t, cl, reconcile))
-				return cl
-			}
-			// requireSettles expects one update, then none for the same desired state.
-			requireSettles := func(t *testing.T, cl *fake.Clientset, annotations map[string]string, size int32) {
-				t.Helper()
-				reconcile := func() error { return tt.reconcile(t, cl, annotations, size) }
-				require.Equal(t, []string{"test"}, updatesDuring(t, cl, reconcile))
-				assert.Empty(t, updatesDuring(t, cl, reconcile), "a second identical reconcile must not write")
-			}
-
-			t.Run("annotation removed from the desired object", func(t *testing.T) {
-				cl := setup(t, map[string]string{"operator": "v1", "removed": "live"})
-
-				requireSettles(t, cl, base, 3)
-
-				live := getLive(t, cl, tt.resource, "test")
-				assert.Equal(t, "live", live.GetAnnotations()["removed"])
-				assert.Equal(t, base, lastAppliedAnnotations(t, live))
-			})
-
-			t.Run("third-party annotation followed by a spec change", func(t *testing.T) {
-				cl := setup(t, base)
-				annotateLive(t, cl, tt.resource, "test", "third-party", false)
-
-				requireSettles(t, cl, base, 5)
-
-				live := getLive(t, cl, tt.resource, "test")
-				assert.Equal(t, "live", live.GetAnnotations()["third-party"])
-				assert.Equal(t, base, lastAppliedAnnotations(t, live))
-			})
-
-			t.Run("third-party annotation already recorded as last-applied", func(t *testing.T) {
-				cl := setup(t, base)
-				annotateLive(t, cl, tt.resource, "test", "third-party", true)
-
-				requireSettles(t, cl, base, 3)
-
-				live := getLive(t, cl, tt.resource, "test")
-				assert.Equal(t, "live", live.GetAnnotations()["third-party"])
-				assert.Equal(t, base, lastAppliedAnnotations(t, live))
-			})
-
-			t.Run("no desired annotations", func(t *testing.T) {
-				cl := setup(t, nil)
-				annotateLive(t, cl, tt.resource, "test", "third-party", false)
-
-				requireSettles(t, cl, nil, 5)
-
-				live := getLive(t, cl, tt.resource, "test")
-				assert.Equal(t, "live", live.GetAnnotations()["third-party"])
-				assert.Empty(t, lastAppliedAnnotations(t, live))
-			})
-
-			t.Run("changed annotation value is still applied", func(t *testing.T) {
-				cl := setup(t, base)
-				changed := map[string]string{"operator": "v2"}
-
-				requireSettles(t, cl, changed, 3)
-
-				live := getLive(t, cl, tt.resource, "test")
-				assert.Equal(t, "v2", live.GetAnnotations()["operator"])
-				assert.Equal(t, changed, lastAppliedAnnotations(t, live))
-			})
+			runLiveAnnotationSettleCases(t, tt.resource, tt.reconcile)
 		})
 	}
 }
