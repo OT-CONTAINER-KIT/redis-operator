@@ -2,11 +2,11 @@ package k8sutils
 
 import (
 	"context"
+	"slices"
 
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
 	rsvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redissentinel/v1beta2"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common"
-	"github.com/OT-CONTAINER-KIT/redis-operator/internal/util"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/util/maps"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/kubernetes"
@@ -19,14 +19,7 @@ import (
 func CreateReplicationService(ctx context.Context, cr *rrvb2.RedisReplication, cl kubernetes.Interface) error {
 	labels := getRedisLabels(cr.Name, replication, "replication", cr.Labels)
 
-	epp := disableMetrics
-	if cr.Spec.RedisExporter != nil {
-		epp = func() (port int, enable bool) {
-			defaultP := ptr.To(common.RedisExporterPort)
-			return *util.Coalesce(cr.Spec.RedisExporter.Port, defaultP), cr.Spec.RedisExporter.Enabled
-		}
-	}
-
+	epp := metricsPortProvider(cr.Spec.RedisExporter)
 	annotations := generateServiceAnots(cr.ObjectMeta, nil, epp)
 	objectMetaInfo := generateObjectMetaInformation(cr.Name, cr.Namespace, labels, annotations)
 	headlessObjectMetaInfo := generateObjectMetaInformation(
@@ -65,13 +58,11 @@ func CreateReplicationService(ctx context.Context, cr *rrvb2.RedisReplication, c
 		log.FromContext(ctx).Error(err, "Cannot create replica service for Redis")
 		return err
 	}
-	if cr.Spec.RedisExporter != nil && cr.Spec.RedisExporter.Enabled {
-		exporterPort := *util.Coalesce(cr.Spec.RedisExporter.Port, ptr.To(common.RedisExporterPort))
-		selectorLabels := getRedisStableLabels(cr.Name, string(replication), "replication")
-		if err := CreateOrUpdateMetricsService(ctx, cr.Namespace, cr.Name+"-metrics", selectorLabels, redisReplicationAsOwner(cr), exporterPort, cl); err != nil {
-			log.FromContext(ctx).Error(err, "Cannot create metrics service for Redis Replication")
-			return err
-		}
+	exporterPort, exporterEnabled := epp()
+	selectorLabels := getRedisStableLabels(cr.Name, string(replication), "replication")
+	if err := ReconcileMetricsService(ctx, cr.Namespace, cr.Name+"-metrics", selectorLabels, redisReplicationAsOwner(cr), exporterPort, exporterEnabled, cl); err != nil {
+		log.FromContext(ctx).Error(err, "Cannot reconcile metrics service for Redis Replication")
+		return err
 	}
 
 	return nil
@@ -151,7 +142,6 @@ func generateRedisReplicationParams(cr *rrvb2.RedisReplication) statefulSetParam
 	return res
 }
 
-// generateRedisReplicationContainerParams generates Redis container information
 func generateRedisReplicationContainerParams(ctx context.Context, cr *rrvb2.RedisReplication, ctrlClient client.Client) containerParameters {
 	trueProperty := true
 	falseProperty := false
@@ -163,12 +153,13 @@ func generateRedisReplicationContainerParams(ctx context.Context, cr *rrvb2.Redi
 		SecurityContext: cr.Spec.SecurityContext,
 		Port:            ptr.To(common.RedisPort),
 		HostPort:        cr.Spec.HostPort,
+		ReadinessProbe:  cr.Spec.ReadinessProbe,
+		LivenessProbe:   cr.Spec.LivenessProbe,
+		TLSConfig:       cr.Spec.TLS,
+		ACLConfig:       cr.Spec.ACL,
 	}
 	if cr.Spec.RedisConfig != nil {
 		containerProp.MaxMemoryPercentOfLimit = cr.Spec.RedisConfig.MaxMemoryPercentOfLimit
-	}
-	if cr.Spec.EnvVars != nil {
-		containerProp.EnvVars = cr.Spec.EnvVars
 	}
 	if cr.Spec.Storage != nil {
 		containerProp.AdditionalVolume = cr.Spec.Storage.VolumeMount.Volume
@@ -182,37 +173,16 @@ func generateRedisReplicationContainerParams(ctx context.Context, cr *rrvb2.Redi
 	} else {
 		containerProp.EnabledPassword = &falseProperty
 	}
-	if cr.Spec.RedisExporter != nil {
-		containerProp.RedisExporterImage = cr.Spec.RedisExporter.Image
-		containerProp.RedisExporterImagePullPolicy = cr.Spec.RedisExporter.ImagePullPolicy
-		containerProp.RedisExporterSecurityContext = cr.Spec.RedisExporter.SecurityContext
-
-		if cr.Spec.RedisExporter.Resources != nil {
-			containerProp.RedisExporterResources = cr.Spec.RedisExporter.Resources
-		}
-		if cr.Spec.RedisExporter.EnvVars != nil {
-			containerProp.RedisExporterEnv = cr.Spec.RedisExporter.EnvVars
-		}
-	}
-	if cr.Spec.ReadinessProbe != nil {
-		containerProp.ReadinessProbe = cr.Spec.ReadinessProbe
-	}
-	if cr.Spec.LivenessProbe != nil {
-		containerProp.LivenessProbe = cr.Spec.LivenessProbe
+	if exporter := cr.Spec.RedisExporter; exporter != nil {
+		containerProp.RedisExporterImage = exporter.Image
+		containerProp.RedisExporterImagePullPolicy = exporter.ImagePullPolicy
+		containerProp.RedisExporterSecurityContext = exporter.SecurityContext
+		containerProp.RedisExporterResources = exporter.Resources
+		containerProp.RedisExporterEnv = exporter.EnvVars
 	}
 	if storageHasVolumeClaimTemplate(cr.Spec.Storage) {
 		containerProp.PersistenceEnabled = &trueProperty
 	}
-	if cr.Spec.TLS != nil {
-		containerProp.TLSConfig = cr.Spec.TLS
-	}
-	if cr.Spec.ACL != nil {
-		containerProp.ACLConfig = cr.Spec.ACL
-	}
-	// Only wire up the Sentinel failover preStop hook when an embedded Sentinel
-	// is actually managing this replication. The service name and master group
-	// are sourced from the CR so they match the deployed Sentinel topology, and
-	// the demotion wait is bounded by the grace period so it cannot run past it.
 	if cr.EnableSentinel() {
 		containerProp.SentinelService = cr.SentinelHLService()
 		containerProp.SentinelMasterName = cr.SentinelMasterName()
@@ -220,17 +190,18 @@ func generateRedisReplicationContainerParams(ctx context.Context, cr *rrvb2.Redi
 		containerProp.SentinelPasswordSecret = cr.Spec.Sentinel.ExistingPasswordSecret
 		containerProp.PreStopWaitSeconds = preStopWaitSeconds(cr.Spec.TerminationGracePeriodSeconds)
 	}
-	resolve, announce := sentinelHostnameSettings(ctx, ctrlClient, cr)
-	hostnameEnv := []corev1.EnvVar{
-		{Name: "RESOLVE_HOSTNAMES", Value: resolve},
-		{Name: "ANNOUNCE_HOSTNAMES", Value: announce},
-	}
-	if containerProp.EnvVars != nil {
-		hostnameEnv = append(append([]corev1.EnvVar{}, *containerProp.EnvVars...), hostnameEnv...)
-	}
-	containerProp.EnvVars = &hostnameEnv
-
+	containerProp.EnvVars = replicationContainerEnvVars(ctx, ctrlClient, cr)
 	return containerProp
+}
+
+func replicationContainerEnvVars(ctx context.Context, ctrlClient client.Client, cr *rrvb2.RedisReplication) *[]corev1.EnvVar {
+	resolve, announce := sentinelHostnameSettings(ctx, ctrlClient, cr)
+	env := slices.Clone(ptr.Deref(cr.Spec.EnvVars, nil))
+	env = append(env,
+		corev1.EnvVar{Name: "RESOLVE_HOSTNAMES", Value: resolve},
+		corev1.EnvVar{Name: "ANNOUNCE_HOSTNAMES", Value: announce},
+	)
+	return &env
 }
 
 func sentinelHostnameSettings(ctx context.Context, ctrlClient client.Client, cr *rrvb2.RedisReplication) (string, string) {

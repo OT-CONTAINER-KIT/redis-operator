@@ -63,9 +63,12 @@ func (r *Reconciler) reconcileFollower(ctx context.Context, instance *rcvb2.Redi
 		return intctrlutil.RequeueE(ctx, err, "")
 	}
 	if instance.Spec.GetReplicaCounts("follower") != 0 {
-		if err := k8sutils.CreateRedisFollowerService(ctx, instance, r.K8sClient); err != nil {
-			return intctrlutil.RequeueE(ctx, err, "")
-		}
+		err = k8sutils.CreateRedisFollowerService(ctx, instance, r.K8sClient)
+	} else {
+		err = k8sutils.ReconcileRedisFollowerMetricsService(ctx, instance, r.K8sClient)
+	}
+	if err != nil {
+		return intctrlutil.RequeueE(ctx, err, "")
 	}
 	if err := k8sutils.ReconcileRedisPodDisruptionBudget(ctx, instance, "follower", instance.Spec.RedisFollower.PodDisruptionBudget, r.K8sClient); err != nil {
 		return intctrlutil.RequeueE(ctx, err, "")
