@@ -7,7 +7,6 @@ import (
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
 	rsvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redissentinel/v1beta2"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common"
-	"github.com/OT-CONTAINER-KIT/redis-operator/internal/util"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
@@ -218,15 +217,7 @@ func (service RedisSentinelSTS) getSentinelCount(cr *rsvb2.RedisSentinel) int32 
 func (service RedisSentinelService) CreateRedisSentinelService(ctx context.Context, cr *rsvb2.RedisSentinel, cl kubernetes.Interface) error {
 	serviceName := cr.Name + "-" + service.RedisServiceRole
 	labels := getRedisLabels(serviceName, sentinel, service.RedisServiceRole, cr.Labels)
-	var epp exporterPortProvider
-	if cr.Spec.RedisExporter != nil {
-		epp = func() (port int, enable bool) {
-			defaultP := ptr.To(common.RedisExporterPort)
-			return *util.Coalesce(cr.Spec.RedisExporter.Port, defaultP), cr.Spec.RedisExporter.Enabled
-		}
-	} else {
-		epp = disableMetrics
-	}
+	epp := metricsPortProvider(cr.Spec.RedisExporter)
 	annotations := generateServiceAnots(cr.ObjectMeta, nil, epp)
 	objectMetaInfo := generateObjectMetaInformation(serviceName, cr.Namespace, labels, annotations)
 	headlessObjectMetaInfo := generateObjectMetaInformation(serviceName+"-headless", cr.Namespace, labels, generateServiceAnots(cr.ObjectMeta, cr.Spec.KubernetesConfig.GetHeadlessServiceAnnotations(), epp))
@@ -258,14 +249,11 @@ func (service RedisSentinelService) CreateRedisSentinelService(ctx context.Conte
 		log.FromContext(ctx).Error(err, "Cannot create additional service for Redis", "Setup.Type", service.RedisServiceRole)
 		return err
 	}
-	if cr.Spec.RedisExporter != nil && cr.Spec.RedisExporter.Enabled {
-		exporterPort := *util.Coalesce(cr.Spec.RedisExporter.Port, ptr.To(common.RedisExporterPort))
-		selectorLabels := getRedisStableLabels(serviceName, string(sentinel), service.RedisServiceRole)
-		err = CreateOrUpdateMetricsService(ctx, cr.Namespace, serviceName+"-metrics", selectorLabels, redisSentinelAsOwner(cr), exporterPort, cl)
-		if err != nil {
-			log.FromContext(ctx).Error(err, "Cannot create metrics service for Redis", "Setup.Type", service.RedisServiceRole)
-			return err
-		}
+	exporterPort, exporterEnabled := epp()
+	selectorLabels := getRedisStableLabels(serviceName, string(sentinel), service.RedisServiceRole)
+	if err = ReconcileMetricsService(ctx, cr.Namespace, serviceName+"-metrics", selectorLabels, redisSentinelAsOwner(cr), exporterPort, exporterEnabled, cl); err != nil {
+		log.FromContext(ctx).Error(err, "Cannot reconcile metrics service for Redis", "Setup.Type", service.RedisServiceRole)
+		return err
 	}
 	return nil
 }
@@ -320,90 +308,51 @@ func getSentinelEnvVariable(cr *rsvb2.RedisSentinel) *[]corev1.EnvVar {
 }
 
 func getRedisReplicationMasterPod(ctx context.Context, client kubernetes.Interface, cr *rsvb2.RedisSentinel, ctrlClient client.Client) RedisDetails {
-	replicationName := cr.Spec.RedisSentinelConfig.RedisReplicationName
-	replicationNamespace := cr.Namespace
+	return findReplicationMasterPod(ctx, client, cr, ctrlClient, GetRedisNodesByRole, GetRedisReplicationRealMaster)
+}
 
+func findReplicationMasterPod(ctx context.Context, k8sClient kubernetes.Interface, cr *rsvb2.RedisSentinel, ctrlClient client.Client,
+	nodesByRole func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, string) ([]string, error),
+	masterWithReplicas func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string,
+) RedisDetails {
+	key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Spec.RedisSentinelConfig.RedisReplicationName}
 	var replicationInstance rrvb2.RedisReplication
-	var realMasterPod string
-
-	emptyRedisInfo := RedisDetails{
-		PodName:   "",
-		Namespace: "",
+	if err := ctrlClient.Get(ctx, key, &replicationInstance); err != nil {
+		log.FromContext(ctx).Error(err, "Failed to get RedisReplication", "redisReplication", key)
+		return RedisDetails{}
 	}
 
-	// Get RedisReplication using controller-runtime client
-	err := ctrlClient.Get(ctx, types.NamespacedName{
-		Namespace: replicationNamespace,
-		Name:      replicationName,
-	}, &replicationInstance)
-
+	masterPods, err := nodesByRole(ctx, k8sClient, &replicationInstance, "master")
 	if err != nil {
-		log.FromContext(ctx).Error(err, "Failed to get RedisReplication", "replication name", replicationName, "namespace", replicationNamespace)
-		return emptyRedisInfo
-	} else {
-		log.FromContext(ctx).V(1).Info("Successfully got RedisReplication", "replication name", replicationName, "namespace", replicationNamespace)
-	}
-
-	masterPods, err := GetRedisNodesByRole(ctx, client, &replicationInstance, "master")
-	if err != nil {
-		log.FromContext(ctx).Error(err, "Failed to get RedisReplication master pods", "replication name", replicationName, "namespace", replicationNamespace)
-		return emptyRedisInfo
+		log.FromContext(ctx).Error(err, "Failed to get RedisReplication master pods", "redisReplication", key)
+		return RedisDetails{}
 	}
 	if len(masterPods) == 0 {
 		log.FromContext(ctx).Error(errors.New("no master pods found"), "")
-		return emptyRedisInfo
+		return RedisDetails{}
 	}
-
-	replicasNum := *cr.Spec.Size
-
-	if replicasNum == 1 {
-		realMasterPod = masterPods[0]
-	} else {
-		for _, podName := range masterPods {
-			redisClient := configureRedisReplicationClient(ctx, client, &replicationInstance, podName)
-			defer redisClient.Close()
-
-			if checkAttachedSlave(ctx, redisClient, podName) > 0 {
-				realMasterPod = podName
-				break
-			}
+	replicasNum := replicationInstance.Spec.GetReplicationCounts("replication")
+	master := masterPods[0]
+	if replicasNum != 1 {
+		master = masterWithReplicas(ctx, k8sClient, &replicationInstance, masterPods)
+		if master == "" {
+			master = fallbackReplicationMaster(ctx, k8sClient, &replicationInstance, masterPods)
 		}
 	}
+	return RedisDetails{PodName: master, Namespace: cr.Namespace}
+}
 
-	if realMasterPod == "" {
-		// Cascading fallback when no pod has connected_slaves > 0
-		// Fallback 1: use last-known master from RedisReplication Status.MasterNode
-		if replicationInstance.Status.MasterNode != "" && IsPodRunning(ctx, client, replicationNamespace, replicationInstance.Status.MasterNode) {
-			log.FromContext(ctx).Info("No master with attached slaves found, falling back to RedisReplication Status.MasterNode",
-				"statusMasterNode", replicationInstance.Status.MasterNode)
-			realMasterPod = replicationInstance.Status.MasterNode
-		}
-		// Fallback 2: use master based on Redis offset (best-effort)
-		if realMasterPod == "" {
-			bestMaster := GetRedisReplicationBestMaster(ctx, client, &replicationInstance, masterPods)
-			if bestMaster != "" {
-				log.FromContext(ctx).Info("No valid Status.MasterNode, falling back to best master based on Redis offset",
-					"bestMaster", bestMaster)
-				realMasterPod = bestMaster
-			}
-		}
-		// Fallback 3: use first master pod as last resort
-		if realMasterPod == "" && len(masterPods) > 0 {
-			log.FromContext(ctx).Info("No valid Status.MasterNode, falling back to first master pod",
-				"masterPod", masterPods[0])
-			realMasterPod = masterPods[0]
-		}
+func fallbackReplicationMaster(ctx context.Context, k8sClient kubernetes.Interface, rr *rrvb2.RedisReplication, masterPods []string) string {
+	if master := rr.Status.MasterNode; master != "" && IsPodRunning(ctx, k8sClient, rr.Namespace, master) {
+		log.FromContext(ctx).Info("No master with attached slaves found, falling back to RedisReplication Status.MasterNode", "statusMasterNode", master)
+		return master
 	}
-
-	if realMasterPod == "" {
-		log.FromContext(ctx).Error(errors.New("no real master pod found after all fallbacks"), "")
-		return emptyRedisInfo
+	if master := GetRedisReplicationBestMaster(ctx, k8sClient, rr, masterPods); master != "" {
+		log.FromContext(ctx).Info("No valid Status.MasterNode, falling back to best master based on Redis offset", "bestMaster", master)
+		return master
 	}
-
-	return RedisDetails{
-		PodName:   realMasterPod,
-		Namespace: replicationNamespace,
-	}
+	log.FromContext(ctx).Info("No valid Status.MasterNode, falling back to first master pod", "masterPod", masterPods[0])
+	return masterPods[0]
 }
 
 func getRedisReplicationMasterIP(ctx context.Context, client kubernetes.Interface, cr *rsvb2.RedisSentinel, ctrlClient client.Client) string {

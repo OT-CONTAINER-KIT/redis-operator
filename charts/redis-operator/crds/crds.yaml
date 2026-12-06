@@ -2259,6 +2259,8 @@ spec:
                     description: |-
                       MaxMemoryPercentOfLimit is the percentage of the Redis container memory limit to be used as maxmemory.
                       When set with a memory limit, the operator also exports the computed value via the REDIS_MAX_MEMORY environment variable.
+                      This feature requires the GenerateConfigInInitContainer feature gate to be enabled on the operator;
+                      without it the REDIS_MAX_MEMORY value is exported but never applied to the Redis configuration.
                     maximum: 100
                     minimum: 1
                     type: integer
@@ -6528,6 +6530,8 @@ spec:
                     description: |-
                       MaxMemoryPercentOfLimit is the percentage of the Redis container memory limit to be used as maxmemory.
                       When set with a memory limit, the operator also exports the computed value via the REDIS_MAX_MEMORY environment variable.
+                      This feature requires the GenerateConfigInInitContainer feature gate to be enabled on the operator;
+                      without it the REDIS_MAX_MEMORY value is exported but never applied to the Redis configuration.
                     maximum: 100
                     minimum: 1
                     type: integer
@@ -8116,6 +8120,8 @@ spec:
                         description: |-
                           MaxMemoryPercentOfLimit is the percentage of the Redis container memory limit to be used as maxmemory.
                           When set with a memory limit, the operator also exports the computed value via the REDIS_MAX_MEMORY environment variable.
+                          This feature requires the GenerateConfigInInitContainer feature gate to be enabled on the operator;
+                          without it the REDIS_MAX_MEMORY value is exported but never applied to the Redis configuration.
                         maximum: 100
                         minimum: 1
                         type: integer
@@ -9796,6 +9802,8 @@ spec:
                         description: |-
                           MaxMemoryPercentOfLimit is the percentage of the Redis container memory limit to be used as maxmemory.
                           When set with a memory limit, the operator also exports the computed value via the REDIS_MAX_MEMORY environment variable.
+                          This feature requires the GenerateConfigInInitContainer feature gate to be enabled on the operator;
+                          without it the REDIS_MAX_MEMORY value is exported but never applied to the Redis configuration.
                         maximum: 100
                         minimum: 1
                         type: integer
@@ -15583,6 +15591,8 @@ spec:
                     description: |-
                       MaxMemoryPercentOfLimit is the percentage of the Redis container memory limit to be used as maxmemory.
                       When set with a memory limit, the operator also exports the computed value via the REDIS_MAX_MEMORY environment variable.
+                      This feature requires the GenerateConfigInInitContainer feature gate to be enabled on the operator;
+                      without it the REDIS_MAX_MEMORY value is exported but never applied to the Redis configuration.
                     maximum: 100
                     minimum: 1
                     type: integer
@@ -17046,6 +17056,20 @@ spec:
                   parallelSyncs:
                     default: "1"
                     type: string
+                  pdb:
+                    description: |-
+                      PodDisruptionBudget configures a PodDisruptionBudget for the Sentinel pods.
+                      The top-level spec.pdb covers only the Redis pods.
+                    properties:
+                      enabled:
+                        type: boolean
+                      maxUnavailable:
+                        format: int32
+                        type: integer
+                      minAvailable:
+                        format: int32
+                        type: integer
+                    type: object
                   persistentVolumeClaimRetentionPolicy:
                     description: |-
                       StatefulSetPersistentVolumeClaimRetentionPolicy describes the policy used for PVCs

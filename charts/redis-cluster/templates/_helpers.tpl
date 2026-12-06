@@ -30,11 +30,17 @@ affinity:
 tolerations:
   {{- toYaml .tolerations | nindent 2 }}
 {{- end }}
-{{- if .pdb.enabled  }}
+{{- if .pdb.enabled }}
 pdb:
   enabled: {{ .pdb.enabled }}
-  maxUnavailable: {{ .pdb.maxUnavailable }}
-  minAvailable: {{ .pdb.minAvailable }}
+{{- if and (not (hasKey .pdb "maxUnavailable")) (kindIs "invalid" .pdb.minAvailable) }}
+  maxUnavailable: 1
+{{- end }}
+{{- range $key, $value := pick .pdb "minAvailable" "maxUnavailable" }}
+{{- if not (kindIs "invalid" $value) }}
+  {{ $key }}: {{ $value }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- if .nodeSelector }}
 nodeSelector:
@@ -86,6 +92,16 @@ args:
 {{- end }}
 {{- end }}
 {{- end }}
+{{- end -}}
+
+{{/* Resolve leader/follower replica count, falling back to clusterSize only when replicas is unset (nil), so an explicit 0 is preserved */}}
+{{/* Usage: include "redis.replicas" (dict "replicas" .Values.redisCluster.leader.replicas "clusterSize" .Values.redisCluster.clusterSize) */}}
+{{- define "redis.replicas" -}}
+{{- if kindIs "invalid" .replicas -}}
+{{- .clusterSize -}}
+{{- else -}}
+{{- .replicas -}}
+{{- end -}}
 {{- end -}}
 
 {{/* Validate service type and return the value */}}

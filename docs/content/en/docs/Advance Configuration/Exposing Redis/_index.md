@@ -7,43 +7,70 @@ description: >
   Instructions for exposing redis outside Kubernetes cluster
 ---
 
-By default, the nature of Redis standalone/cluster setup is private and limited to the Kubernetes cluster only. But we do have a provision to expose it using the Kubernetes "Service" object. If we can expose the service by doing some configuration inside the helm values for redis standalone and cluster setup. This will create another service in parallel to the internal redis service to expose redis.
+Redis Services use `ClusterIP` by default. To connect from outside Kubernetes, you can expose an additional Service as a `NodePort` or a `LoadBalancer`.
 
-The service can be exposed with these service types:
-
-- **NodePort:** Exposes the Service on each Node's IP at a static port (the NodePort). A ClusterIP Service, to which the NodePort Service routes, is automatically created. You'll be able to contact the NodePort Service, from outside the cluster, by requesting <NodeIP>:<NodePort>.
-- **LoadBalancer:** Exposes the Service externally using a cloud provider's load balancer. NodePort and ClusterIP Services, to which the external load balancer routes, are automatically created.
+The examples below expose standalone Redis through a private AWS load balancer. Before using either example, create a Secret named `redis-auth` with a `password` key in the `ot-operators` namespace, or substitute your existing Redis password Secret. For an existing instance, verify password authentication is active before exposing its Service. Restrict access to trusted client networks. On another cloud, replace the AWS annotation with your provider's private load balancer settings before applying the example.
 
 ## Exposing Service
 
-Customize or create the values file with the following content. The externalService configuration is a common method of exposing service for redis standalone and cluster setup:
+### Helm values
+
+Save the following values in `custom-values.yaml` for the `redis` chart.
 
 ```yaml
+redisStandalone:
+  redisSecret:
+    secretName: redis-auth
+    secretKey: password
 externalService:
   enabled: true
   annotations:
-    service.beta.kubernetes.io/aws-load-balancer-internal: 0.0.0.0/0
+    service.beta.kubernetes.io/aws-load-balancer-scheme: internal
   serviceType: LoadBalancer
   port: 6379
 ```
 
-Once the values file is customized or created we can apply or upgrade the redis setup. We need to pass the created file as an argument to the `helm` command.
-
 ```shell
-# redis standalone
-$ helm upgrade redis ot-helm/redis -f custom-values.yaml \
-    --install --namespace ot-operators
-
-# redis cluster
-$ helm upgrade redis-cluster ot-helm/redis-cluster -f custom-values.yaml \
-  --set redisCluster.clusterSize=3 --install --namespace ot-operators
+helm upgrade --install redis ot-helm/redis -n ot-operators --reuse-values -f custom-values.yaml
+kubectl get service redis-external-service -n ot-operators
 ```
 
-Once helm command is completed successfully, we can verify the external service by kubectl command. As we can see in the output, there is an IP in the "EXTERNAL-IP" coloumn.
+For the `redis-cluster` chart, put the password reference under `redisCluster.redisSecret` and keep the same `externalService` values. Install or upgrade the cluster release with that values file.
 
 ```shell
-$ kubectl get svc -n ot-operators
-...
-NAME                            TYPE           CLUSTER-IP     EXTERNAL-IP      PORT(S)                         AGE
-redis-external-service          LoadBalancer   10.103.9.171   164.52.207.101   6379:32247/TCP,9121:30708/TCP   4d20h
+helm upgrade --install redis-cluster ot-helm/redis-cluster -n ot-operators --reuse-values -f custom-values.yaml
 ```
+
+### Redis custom resource
+
+With the operator installed, this manifest creates a standalone Redis instance and an additional Service. For an existing instance, edit the corresponding fields in its existing manifest and retain its other settings.
+
+```yaml
+apiVersion: redis.redis.opstreelabs.in/v1beta2
+kind: Redis
+metadata:
+  name: redis
+  namespace: ot-operators
+spec:
+  kubernetesConfig:
+    image: quay.io/opstree/redis:v7.0.15
+    redisSecret:
+      name: redis-auth
+      key: password
+    service:
+      serviceType: LoadBalancer
+      annotations:
+        service.beta.kubernetes.io/aws-load-balancer-scheme: internal
+      additional:
+        enabled: true
+```
+
+After applying the manifest, check the `EXTERNAL-IP` column for the assigned address or hostname.
+
+```shell
+kubectl get service redis-additional -n ot-operators
+```
+
+### Redis Cluster clients
+
+The operator creates separate leader and follower Services for a `RedisCluster`. A cluster client connects to an initial endpoint and follows `MOVED` redirects to the node that owns each key. Before exposing a cluster, verify that clients can resolve and reach every advertised node address. A shared load balancer alone does not provide that routing.

@@ -86,6 +86,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	return intctrlutil.Reconciled()
 }
 
+func configSourceKeys(instance *rvb2.Redis) []string {
+	secrets := common.ReferencedSecrets(instance.Spec.TLS, instance.Spec.ACL, instance.Spec.KubernetesConfig.ExistingPasswordSecret)
+	return common.ConfigSourceKeys(secrets, common.AdditionalConfigMap(instance.Spec.RedisConfig))
+}
+
 // SetupWithManager sets up the controller with the Manager.
 //
 // Unlike RedisCluster, RedisReplication, and RedisSentinel controllers, the Redis standalone
@@ -95,10 +100,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 // controller only creates a StatefulSet and a Service with no ongoing distributed state to poll,
 // so a timed requeue is unnecessary.
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager, opts controller.Options) error {
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&rvb2.Redis{}).
 		WithOptions(opts).
 		Owns(&corev1.Service{}).
-		Owns(&appsv1.StatefulSet{}).
-		Complete(r)
+		Owns(&appsv1.StatefulSet{})
+	if err := common.WatchConfigSources(mgr, b, &rvb2.Redis{}, &rvb2.RedisList{}, configSourceKeys); err != nil {
+		return err
+	}
+	return b.Complete(r)
 }
