@@ -3,6 +3,7 @@ package bootstrap
 import (
 	"fmt"
 	"log"
+	"net/netip"
 	"strings"
 
 	agentutil "github.com/OT-CONTAINER-KIT/redis-operator/internal/agent/util"
@@ -24,6 +25,17 @@ func announceHostname() (string, error) {
 	return name, nil
 }
 
+func hasValidMasterAddress(raw string) bool {
+	ip := strings.TrimSpace(raw)
+	if ip == "" {
+		return false
+	}
+	if addr, err := netip.ParseAddr(ip); err == nil && addr.Unmap().IsUnspecified() {
+		return false
+	}
+	return true
+}
+
 // defaultSentinelConfig from https://github.com/OT-CONTAINER-KIT/redis/blob/master/sentinel.conf
 const defaultSentinelConfig = `
 daemonize no
@@ -43,117 +55,108 @@ sentinel deny-scripts-reconfig yes
 # SENTINEL master-reboot-down-after-period mymaster 0
 `
 
+// GenerateConfig writes the Sentinel bootstrap configuration file from environment settings.
 func GenerateConfig() error {
 	confPath, _ := util.CoalesceEnv("SENTINEL_CONFIG_FILE", "/etc/redis/sentinel.conf")
 	cfg := agentutil.NewConfig(confPath, defaultSentinelConfig)
 
-	// set_sentinel_password
-	{
-		if val, ok := util.CoalesceEnv("REDIS_PASSWORD", ""); ok {
-			cfg.Append("masterauth", val)
-			cfg.Append("requirepass", val)
-			cfg.Append("protected-mode", "yes")
-		} else {
-			fmt.Println("Sentinel is running without password which is not recommended")
-			cfg.Append("protected-mode", "no")
-		}
-	}
+	appendSentinelPasswordConfig(cfg)
+	appendSentinelModeConfig(cfg)
 
-	// sentinel_mode_setup
-	{
-		masterGroupName, _ := util.CoalesceEnv("MASTER_GROUP_NAME", "mymaster")
-		ip, _ := util.CoalesceEnv("IP", "0.0.0.0")
-		port, _ := util.CoalesceEnv("PORT", "6379")
-		quorum, _ := util.CoalesceEnv("QUORUM", "2")
-		downAfterMilliseconds, _ := util.CoalesceEnv("DOWN_AFTER_MILLISECONDS", "30000")
-		parallelSyncs, _ := util.CoalesceEnv("PARALLEL_SYNCS", "1")
-		failoverTimeout, _ := util.CoalesceEnv("FAILOVER_TIMEOUT", "180000")
-		resolveHostnames, _ := util.CoalesceEnv("RESOLVE_HOSTNAMES", "no")
-		announceHostnames, _ := util.CoalesceEnv("ANNOUNCE_HOSTNAMES", "no")
+	sentinelPort, _ := util.CoalesceEnv("SENTINEL_PORT", "26379")
+	cfg.Append("port", sentinelPort)
 
-		cfg.Append("sentinel monitor", masterGroupName, ip, port, quorum)
-		cfg.Append("sentinel down-after-milliseconds", masterGroupName, downAfterMilliseconds)
-		cfg.Append("sentinel parallel-syncs", masterGroupName, parallelSyncs)
-		cfg.Append("sentinel failover-timeout", masterGroupName, failoverTimeout)
-		cfg.Append("sentinel resolve-hostnames", resolveHostnames)
-		cfg.Append("sentinel announce-hostnames", announceHostnames)
+	appendSentinelACLConfig(cfg)
+	appendSentinelTLSConfig(cfg)
 
-		// If master password is set
-		if masterPassword, ok := util.CoalesceEnv("MASTER_PASSWORD", ""); ok {
-			cfg.Append("sentinel auth-pass", masterGroupName, masterPassword)
-		}
-
-		// If sentinel ID is set
-		if sentinelID, ok := util.CoalesceEnv("SENTINEL_ID", ""); ok {
-			// Note: We should use SHA1 hash here, but since we don't have a direct SHA1 function,
-			// we're simply using the sentinelID as myid
-			// In a real application, SHA1 hash functionality should be implemented
-			cfg.Append("sentinel myid", sentinelID)
-		}
-
-		// If resolveHostnames is set to yes, then we need to announce the hostnames.
-		// Note the pre-existing `sentinel monitor` line above still renders the
-		// unset IP env as 0.0.0.0; the operator repairs it with SENTINEL MONITOR
-		// once it knows the master. See #1806.
-		if announceHostnames == "yes" && resolveHostnames == "yes" {
-			if fqdnName, err := announceHostname(); err != nil {
-				log.Printf("Warning: Failed to get FQDN for sentinel announce-ip: %v", err)
-			} else {
-				cfg.Append("sentinel announce-ip", fqdnName)
-			}
-		}
-	}
-
-	// port_setup
-	{
-		sentinelPort, _ := util.CoalesceEnv("SENTINEL_PORT", "26379")
-		cfg.Append("port", sentinelPort)
-	}
-
-	// acl_setup
-	{
-		aclMode, _ := util.CoalesceEnv("ACL_MODE", "")
-		aclFilePath, _ := util.CoalesceEnv("ACL_FILE_PATH", "/etc/redis/user.acl")
-		if aclMode == "true" {
-			fmt.Println("ACL_MODE is true, modifying ACL file path to", aclFilePath)
-			cfg.Append("aclfile", aclFilePath)
-		} else {
-			fmt.Println("ACL_MODE is not true, skipping ACL file modification")
-		}
-	}
-
-	// tls_setup
-	{
-		if tlsMode, ok := util.CoalesceEnv("TLS_MODE", ""); ok && tlsMode == "true" {
-			redisTLSCert, _ := util.CoalesceEnv("REDIS_TLS_CERT", "")
-			redisTLSCertKey, _ := util.CoalesceEnv("REDIS_TLS_CERT_KEY", "")
-			redisTLSCACert, _ := util.CoalesceEnv("REDIS_TLS_CA_CERT", "")
-
-			cfg.Append("port", "0")
-			cfg.Append("tls-port", "26379")
-			cfg.Append("tls-cert-file", redisTLSCert)
-			cfg.Append("tls-key-file", redisTLSCertKey)
-			if redisTLSCACert != "" {
-				cfg.Append("tls-ca-cert-file", redisTLSCACert)
-			}
-			cfg.Append("tls-auth-clients", "optional")
-			// Sentinel should use tls for replication connection.
-			cfg.Append("tls-replication", "yes")
-		} else {
-			fmt.Println("Running sentinel without TLS mode")
-		}
-	}
-
-	// If external config file exists, include it
 	externalConfigFile, _ := util.CoalesceEnv("EXTERNAL_CONFIG_FILE", "/etc/redis/external.conf.d/redis-sentinel-additional.conf")
 	expandExternal, _ := util.CoalesceEnv(consts.ENV_KEY_EXPAND_EXTERNAL_CONFIG, "false")
 	cfg.AppendExternalConfig(externalConfigFile, expandExternal == "true")
 
-	// Commit configuration
 	if err := cfg.Commit(); err != nil {
 		return err
 	}
 
 	fmt.Println("Starting sentinel service .....")
 	return nil
+}
+
+func appendSentinelPasswordConfig(cfg *agentutil.Config) {
+	if val, ok := util.CoalesceEnv("REDIS_PASSWORD", ""); ok {
+		cfg.Append("masterauth", val)
+		cfg.Append("requirepass", val)
+		cfg.Append("protected-mode", "yes")
+		return
+	}
+	fmt.Println("Sentinel is running without password which is not recommended")
+	cfg.Append("protected-mode", "no")
+}
+
+func appendSentinelModeConfig(cfg *agentutil.Config) {
+	masterGroupName, _ := util.CoalesceEnv("MASTER_GROUP_NAME", "mymaster")
+	rawIP, _ := util.CoalesceEnv("IP", "")
+	ip := strings.TrimSpace(rawIP)
+	port, _ := util.CoalesceEnv("PORT", "6379")
+	quorum, _ := util.CoalesceEnv("QUORUM", "2")
+	downAfterMilliseconds, _ := util.CoalesceEnv("DOWN_AFTER_MILLISECONDS", "30000")
+	parallelSyncs, _ := util.CoalesceEnv("PARALLEL_SYNCS", "1")
+	failoverTimeout, _ := util.CoalesceEnv("FAILOVER_TIMEOUT", "180000")
+	resolveHostnames, _ := util.CoalesceEnv("RESOLVE_HOSTNAMES", "no")
+	announceHostnames, _ := util.CoalesceEnv("ANNOUNCE_HOSTNAMES", "no")
+
+	if hasValidMasterAddress(ip) {
+		cfg.Append("sentinel monitor", masterGroupName, ip, port, quorum)
+		cfg.Append("sentinel down-after-milliseconds", masterGroupName, downAfterMilliseconds)
+		cfg.Append("sentinel parallel-syncs", masterGroupName, parallelSyncs)
+		cfg.Append("sentinel failover-timeout", masterGroupName, failoverTimeout)
+		if masterPassword, ok := util.CoalesceEnv("MASTER_PASSWORD", ""); ok {
+			cfg.Append("sentinel auth-pass", masterGroupName, masterPassword)
+		}
+	}
+
+	cfg.Append("sentinel resolve-hostnames", resolveHostnames)
+	cfg.Append("sentinel announce-hostnames", announceHostnames)
+
+	if sentinelID, ok := util.CoalesceEnv("SENTINEL_ID", ""); ok {
+		cfg.Append("sentinel myid", sentinelID)
+	}
+
+	if announceHostnames == "yes" && resolveHostnames == "yes" {
+		if fqdnName, err := announceHostname(); err != nil {
+			log.Printf("Warning: Failed to get FQDN for sentinel announce-ip: %v", err)
+		} else {
+			cfg.Append("sentinel announce-ip", fqdnName)
+		}
+	}
+}
+
+func appendSentinelACLConfig(cfg *agentutil.Config) {
+	aclMode, _ := util.CoalesceEnv("ACL_MODE", "")
+	aclFilePath, _ := util.CoalesceEnv("ACL_FILE_PATH", "/etc/redis/user.acl")
+	if aclMode == "true" {
+		fmt.Println("ACL_MODE is true, modifying ACL file path to", aclFilePath)
+		cfg.Append("aclfile", aclFilePath)
+		return
+	}
+	fmt.Println("ACL_MODE is not true, skipping ACL file modification")
+}
+
+func appendSentinelTLSConfig(cfg *agentutil.Config) {
+	if tlsMode, ok := util.CoalesceEnv("TLS_MODE", ""); !ok || tlsMode != "true" {
+		fmt.Println("Running sentinel without TLS mode")
+		return
+	}
+	redisTLSCert, _ := util.CoalesceEnv("REDIS_TLS_CERT", "")
+	redisTLSCertKey, _ := util.CoalesceEnv("REDIS_TLS_CERT_KEY", "")
+	redisTLSCACert, _ := util.CoalesceEnv("REDIS_TLS_CA_CERT", "")
+
+	cfg.Append("port", "0")
+	cfg.Append("tls-port", "26379")
+	cfg.Append("tls-cert-file", redisTLSCert)
+	cfg.Append("tls-key-file", redisTLSCertKey)
+	if redisTLSCACert != "" {
+		cfg.Append("tls-ca-cert-file", redisTLSCACert)
+	}
+	cfg.Append("tls-auth-clients", "optional")
+	cfg.Append("tls-replication", "yes")
 }
