@@ -24,6 +24,7 @@ import (
 	redis "github.com/redis/go-redis/v9"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -232,43 +233,63 @@ func repairDisconnectedNodes(ctx context.Context, client kubernetes.Interface, c
 	if err != nil {
 		return err
 	}
+	namer := newClusterNodePodNamer(client, cr)
 	var lastError error
 	for _, node := range nodes {
 		if !nodeFailedOrDisconnected(node) {
 			continue
 		}
-		host, err := getHostFromClusterNode(node)
+		podName, byAddress, err := namer.resolvePod(ctx, node)
 		if err != nil {
 			lastError = err
-			log.FromContext(ctx).V(1).Error(err, "Failed to get pod name from cluster node. Continuing with other nodes.", "Node", node)
+			log.FromContext(ctx).Error(err, "Failed to resolve disconnected cluster node", "Node", node)
 			continue
 		}
-		podName := strings.Split(host, ".")[0]
-		ip := getRedisServerIP(ctx, client, RedisDetails{
-			PodName:   podName,
-			Namespace: cr.Namespace,
-		})
+		ip := getRedisServerIP(ctx, client, RedisDetails{PodName: podName, Namespace: cr.Namespace})
 		if ip == "" {
 			lastError = fmt.Errorf("failed to get IP for pod %s", podName)
-			log.FromContext(ctx).V(1).Error(lastError, "Empty IP for pod, skipping.", "Pod", podName)
+			log.FromContext(ctx).Error(lastError, "Empty IP for disconnected pod", "Pod", podName)
 			continue
 		}
-		if err = redisClient.ClusterMeet(ctx, ip, strconv.Itoa(*cr.Spec.Port)).Err(); err != nil {
+		if err := reconnectClusterNode(ctx, redisClient, makeClient, node, podName, byAddress, ip, *cr.Spec.Port); err != nil {
 			lastError = err
-			log.FromContext(ctx).V(1).Error(err, "Failed to execute CLUSTER MEET on node. Continuing with other nodes.", "Node", node)
-			continue
-		}
-		if nodeIsOfType(node, "slave") {
-			masterNodeID := node[3]
-			followerClient := makeClient(podName)
-			if err = followerClient.ClusterReplicate(ctx, masterNodeID).Err(); err != nil {
-				lastError = err
-				log.FromContext(ctx).V(1).Error(err, "Failed to execute CLUSTER REPLICATE on follower.", "Follower", podName, "MasterNodeID", masterNodeID)
-			}
-			followerClient.Close()
+			log.FromContext(ctx).Error(err, "Failed to reconnect cluster node", "Pod", podName, "Node", node)
 		}
 	}
 	return lastError
+}
+
+func reconnectClusterNode(ctx context.Context, leader *redis.Client, makeClient func(string) *redis.Client, node clusterNodesResponse, podName string, byAddress bool, ip string, port int) error {
+	var target *redis.Client
+	if byAddress {
+		target = makeClient(podName)
+		defer target.Close()
+		if err := verifyClusterNodeID(ctx, target, node[0]); err != nil {
+			return err
+		}
+	}
+	if err := leader.ClusterMeet(ctx, ip, strconv.Itoa(port)).Err(); err != nil {
+		return err
+	}
+	if !nodeIsOfType(node, "slave") {
+		return nil
+	}
+	if target == nil {
+		target = makeClient(podName)
+		defer target.Close()
+	}
+	return target.ClusterReplicate(ctx, node[3]).Err()
+}
+
+func verifyClusterNodeID(ctx context.Context, client *redis.Client, expectedID string) error {
+	id, err := client.ClusterMyID(ctx).Result()
+	if err != nil {
+		return fmt.Errorf("CLUSTER MYID for node %s: %w", expectedID, err)
+	}
+	if id = strings.TrimSpace(id); id != expectedID {
+		return fmt.Errorf("CLUSTER MYID returned %q, expected %q", id, expectedID)
+	}
+	return nil
 }
 
 // RepairStaleReplication checks connected followers for broken replication
@@ -282,77 +303,69 @@ func repairDisconnectedNodes(ctx context.Context, client kubernetes.Interface, c
 // (the follower still reports as "connected" in CLUSTER NODES), so this
 // cannot be gated behind UnhealthyNodesInCluster. Detection requires
 // asking each follower directly: one CLUSTER NODES call on leader-0 plus
-// one INFO replication call per connected follower, per invocation.
+// one INFO replication call per connected follower. Address-based matches also
+// require a matching CLUSTER MYID before reading replication state.
 // Returns the number of followers that were repaired and any error.
 func RepairStaleReplication(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster) (int, error) {
 	redisClient := configureRedisClient(ctx, client, cr, cr.Name+"-leader-0")
 	defer redisClient.Close()
+	namer := newClusterNodePodNamer(client, cr)
 	return repairStaleReplication(ctx, redisClient, func(podName string) *redis.Client {
 		return configureRedisClient(ctx, client, cr, podName)
-	})
+	}, namer.resolvePod)
 }
 
-func repairStaleReplication(ctx context.Context, redisClient *redis.Client, makeClient func(podName string) *redis.Client) (int, error) {
-	logger := log.FromContext(ctx)
-
+func repairStaleReplication(ctx context.Context, redisClient *redis.Client, makeClient func(podName string) *redis.Client, resolvePod func(context.Context, clusterNodesResponse) (string, bool, error)) (int, error) {
 	nodes, err := clusterNodes(ctx, redisClient)
 	if err != nil {
 		return 0, err
 	}
-
-	repaired := 0
+	var repaired int
 	var lastError error
 	for _, node := range nodes {
-		if !nodeIsOfType(node, "slave") {
+		if !nodeIsOfType(node, "slave") || nodeFailedOrDisconnected(node) {
 			continue
 		}
-		if nodeFailedOrDisconnected(node) {
-			continue
-		}
-		host, err := getHostFromClusterNode(node)
+		podName, byAddress, err := resolvePod(ctx, node)
 		if err != nil {
 			lastError = err
 			continue
 		}
-		podName := strings.Split(host, ".")[0]
-		masterNodeID := node[3]
-
-		followerClient := makeClient(podName)
-		info, err := followerClient.Info(ctx, "replication").Result()
+		didRepair, err := repairStaleFollower(ctx, makeClient(podName), node, podName, byAddress)
 		if err != nil {
-			followerClient.Close()
 			lastError = err
-			logger.V(1).Error(err, "Failed to get replication info", "Follower", podName)
+			log.FromContext(ctx).Error(err, "Failed to repair follower replication", "Follower", podName, "MasterNodeID", node[3])
 			continue
 		}
-
-		if replicationLinkUp(info) {
-			followerClient.Close()
-			continue
-		}
-
-		// A follower in a full resync reports master_link_status:down until the
-		// RDB is transferred and loaded. Re-issuing CLUSTER REPLICATE here would
-		// abort that transfer, so a large dataset could never finish syncing.
-		if replicationSyncInProgress(info) {
-			logger.V(1).Info("Follower is performing a full resync, not re-issuing CLUSTER REPLICATE",
-				"Follower", podName, "MasterNodeID", masterNodeID)
-			followerClient.Close()
-			continue
-		}
-
-		logger.Info("Follower replication link is down, re-issuing CLUSTER REPLICATE",
-			"Follower", podName, "MasterNodeID", masterNodeID)
-		if err = followerClient.ClusterReplicate(ctx, masterNodeID).Err(); err != nil {
-			lastError = err
-			logger.Error(err, "Failed to re-establish replication",
-				"Follower", podName, "MasterNodeID", masterNodeID)
-		} else {
+		if didRepair {
 			repaired++
 		}
-		followerClient.Close()
 	}
 	return repaired, lastError
+}
+
+func repairStaleFollower(ctx context.Context, follower *redis.Client, node clusterNodesResponse, podName string, byAddress bool) (bool, error) {
+	defer follower.Close()
+	if byAddress {
+		if err := verifyClusterNodeID(ctx, follower, node[0]); err != nil {
+			return false, err
+		}
+	}
+	info, err := follower.Info(ctx, "replication").Result()
+	if err != nil {
+		return false, err
+	}
+	if replicationLinkUp(info) {
+		return false, nil
+	}
+	logger := log.FromContext(ctx).WithValues("Follower", podName, "MasterNodeID", node[3])
+	if replicationSyncInProgress(info) {
+		logger.V(1).Info("Follower is performing a full resync, not re-issuing CLUSTER REPLICATE")
+		return false, nil
+	}
+	logger.Info("Follower replication link is down, re-issuing CLUSTER REPLICATE")
+	err = follower.ClusterReplicate(ctx, node[3]).Err()
+	return err == nil, err
 }
 
 // replicationLinkUp returns true when the INFO Replication output
@@ -367,9 +380,6 @@ func replicationLinkUp(info string) bool {
 	return true
 }
 
-// replicationSyncInProgress returns true when the INFO Replication output
-// contains master_sync_in_progress:1, i.e. the follower is receiving the RDB
-// of a full resync from its master.
 func replicationSyncInProgress(info string) bool {
 	for _, line := range strings.Split(info, "\r\n") {
 		if strings.HasPrefix(line, "master_sync_in_progress:") {
@@ -379,13 +389,127 @@ func replicationSyncInProgress(info string) bool {
 	return false
 }
 
-func getHostFromClusterNode(node clusterNodesResponse) (string, error) {
-	addressAndHost := node[1]
-	s := strings.Split(addressAndHost, ",")
-	if len(s) != 2 {
-		return "", fmt.Errorf("failed to extract host from host and address string, unexpected number of elements: %d", len(s))
+type clusterNodeAddress struct {
+	ip       string
+	port     string
+	hostname string
+}
+
+func parseClusterNodeAddress(node clusterNodesResponse) (clusterNodeAddress, error) {
+	if len(node) < 2 {
+		return clusterNodeAddress{}, fmt.Errorf("cluster node entry has %d fields, want at least 2", len(node))
 	}
-	return strings.Split(addressAndHost, ",")[1], nil
+
+	var address clusterNodeAddress
+	field := node[1]
+	if ipPort, rest, found := strings.Cut(field, ","); found {
+		field = ipPort
+		address.hostname, _, _ = strings.Cut(rest, ",")
+	}
+	field, _, _ = strings.Cut(field, "@")
+
+	separator := strings.LastIndex(field, ":")
+	if separator < 0 {
+		return clusterNodeAddress{}, fmt.Errorf("cluster node address %q has no port", node[1])
+	}
+	address.ip, address.port = field[:separator], field[separator+1:]
+	return address, nil
+}
+
+type clusterNodePodNamer struct {
+	client     kubernetes.Interface
+	cr         *rcvb2.RedisCluster
+	byAddr     map[string]string
+	indexBuilt bool
+	indexErr   error
+}
+
+func newClusterNodePodNamer(client kubernetes.Interface, cr *rcvb2.RedisCluster) *clusterNodePodNamer {
+	return &clusterNodePodNamer{client: client, cr: cr}
+}
+
+func (n *clusterNodePodNamer) resolvePod(ctx context.Context, node clusterNodesResponse) (podName string, byAddress bool, err error) {
+	address, err := parseClusterNodeAddress(node)
+	if err != nil {
+		return "", false, err
+	}
+	if address.hostname != "" {
+		podName, _, _ = strings.Cut(address.hostname, ".")
+		return podName, false, nil
+	}
+
+	if address.ip == "" {
+		return "", false, fmt.Errorf("cluster node %s announces no address (%q)", node[0], node[1])
+	}
+
+	if !n.indexBuilt {
+		n.byAddr, n.indexErr = n.buildAddressIndex(ctx)
+		n.indexBuilt = true
+	}
+	if n.indexErr != nil {
+		return "", false, n.indexErr
+	}
+
+	key := address.ip
+	if n.cr.Spec.KubernetesConfig.GetServiceType() == "NodePort" {
+		key = address.port
+	}
+	podName, found := n.byAddr[key]
+	if !found {
+		return "", false, fmt.Errorf("no pod of redis cluster %s/%s announces address %q", n.cr.Namespace, n.cr.Name, node[1])
+	}
+	return podName, true, nil
+}
+
+func (n *clusterNodePodNamer) buildAddressIndex(ctx context.Context) (map[string]string, error) {
+	if n.cr.Spec.ClusterSize == nil {
+		return nil, fmt.Errorf("redis cluster %s/%s has no cluster size", n.cr.Namespace, n.cr.Name)
+	}
+	nodePort := n.cr.Spec.KubernetesConfig.GetServiceType() == "NodePort"
+
+	byAddr := map[string]string{}
+	for _, role := range []string{"leader", "follower"} {
+		replicas := n.cr.Spec.GetReplicaCounts(role)
+		for i := 0; i < int(replicas); i++ {
+			podName := n.cr.Name + "-" + role + "-" + strconv.Itoa(i)
+			address, err := n.announcedAddressOf(ctx, podName, nodePort)
+			if err != nil {
+				return nil, err
+			}
+			if address != "" {
+				byAddr[address] = podName
+			}
+		}
+	}
+	return byAddr, nil
+}
+
+func (n *clusterNodePodNamer) announcedAddressOf(ctx context.Context, podName string, nodePort bool) (string, error) {
+	if nodePort {
+		svc, err := getService(ctx, n.client, n.cr.Namespace, podName)
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				return "", nil
+			}
+			return "", err
+		}
+		clientPort, found := lo.Find(svc.Spec.Ports, func(port corev1.ServicePort) bool {
+			return port.Name == redisClientPortName
+		})
+		if !found || clientPort.NodePort == 0 {
+			return "", nil
+		}
+		return strconv.Itoa(int(clientPort.NodePort)), nil
+	}
+
+	pod, err := n.client.CoreV1().Pods(n.cr.Namespace).Get(ctx, podName, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	return pod.Status.PodIP, nil
 }
 
 // CreateMultipleLeaderRedisCommand will create command for single leader cluster creation
