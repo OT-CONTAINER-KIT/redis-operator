@@ -6,6 +6,8 @@ apiVersion: chainsaw.kyverno.io/v1alpha1
 kind: Test
 metadata:
   name: expand-external-config-redis-sentinel
+  labels:
+    e2e.redis.opstreelabs.in/scope: sentinel
 spec:
   timeouts:
     apply: 30s

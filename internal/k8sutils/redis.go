@@ -18,15 +18,18 @@ import (
 	common "github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/envs"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/features"
+	redisservice "github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/util"
 	retry "github.com/avast/retry-go"
 	redis "github.com/redis/go-redis/v9"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/remotecommand"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -116,10 +119,7 @@ func getEndpoint(ctx context.Context, client kubernetes.Interface, cr *rcvb2.Red
 	return host + ":" + strconv.Itoa(port)
 }
 
-// podExecFunc matches executeCommand's signature; it is injected into
-// executeSingleLeaderAddSlots so the command assembly and batching logic
-// can be unit tested without a live pod exec.
-type podExecFunc func(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster, cmd []string, podName string)
+type podExecFunc func(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster, cmd []string, podName string) (string, error)
 
 // checkRedisCLIAuthInEnv returns true if we can use the pod's REDISCLI_AUTH variable instead of sending redis-cli -a <password>.
 // It checks only variables specified via env[].valueFrom since this is what the operator sets; it does not look at envFrom.
@@ -158,77 +158,63 @@ func checkRedisCLIAuthInEnv(ctx context.Context, client kubernetes.Interface, cr
 }
 
 func getRedisClusterAuthArgs(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster, podName string) ([]string, error) {
-	if cr.Spec.KubernetesConfig.ExistingPasswordSecret != nil {
-		passwordInEnv, err := checkRedisCLIAuthInEnv(ctx, client, cr, podName, *cr.Spec.KubernetesConfig.ExistingPasswordSecret.Name, *cr.Spec.KubernetesConfig.ExistingPasswordSecret.Key)
-		if err != nil {
-			return []string{}, fmt.Errorf("error checking pod authentication config: %w", err)
-		}
-
-		if !passwordInEnv {
-			if features.Enabled(features.AvoidCommandLinePassword) {
-				return []string{}, errors.New("refusing to use command-line authentication because AvoidCommandLinePassword is set")
-			}
-
-			pass, err := getRedisPassword(ctx, client, cr.Namespace, *cr.Spec.KubernetesConfig.ExistingPasswordSecret.Name, *cr.Spec.KubernetesConfig.ExistingPasswordSecret.Key)
-			if err != nil {
-				return []string{}, fmt.Errorf("error getting Redis password: %w", err)
-			}
-
-			return []string{"-a", pass}, nil
-		}
+	secret := cr.Spec.KubernetesConfig.ExistingPasswordSecret
+	if secret == nil {
+		return []string{}, nil
 	}
-
-	return []string{}, nil
+	passwordInEnv, err := checkRedisCLIAuthInEnv(ctx, client, cr, podName, *secret.Name, *secret.Key)
+	if err != nil {
+		return []string{}, fmt.Errorf("error checking pod authentication config: %w", err)
+	}
+	if passwordInEnv {
+		return []string{}, nil
+	}
+	if features.Enabled(features.AvoidCommandLinePassword) {
+		return []string{}, errors.New("refusing to use command-line authentication because AvoidCommandLinePassword is set")
+	}
+	pass, err := getRedisPassword(ctx, client, cr.Namespace, *secret.Name, *secret.Key)
+	if err != nil {
+		return []string{}, fmt.Errorf("error getting Redis password: %w", err)
+	}
+	return []string{"-a", pass}, nil
 }
 
-// executeSingleLeaderAddSlots assigns all 16384 hash slots to the single
-// leader node. On Redis 7+ it uses CLUSTER ADDSLOTSRANGE 0 16383 (a single
-// compact command). On older versions it falls back to batched CLUSTER
-// ADDSLOTS calls to stay within the Kubernetes pod exec URL length limit.
-func executeSingleLeaderAddSlots(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster, execute podExecFunc) {
-	logger := log.FromContext(ctx)
-
+func executeSingleLeaderAddSlots(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster, execute podExecFunc) error {
 	podName := cr.Name + "-leader-0"
-
-	authArgs, err := getRedisClusterAuthArgs(ctx, client, cr, podName)
+	flags, err := getRedisClusterAuthArgs(ctx, client, cr, podName)
 	if err != nil {
-		// Bail out instead of assigning slots unauthenticated: doing so would
-		// either fail outright or, worse, corrupt the new cluster's topology.
-		logger.Error(err, "Failed to get password authentication arguments")
-		return
+		return err
 	}
-	var flags []string
-	flags = append(flags, authArgs...)
-	flags = append(flags, getRedisTLSArgs(cr.Spec.TLS, cr.Name+"-leader-0")...)
-
-	// Redis 7+ supports ADDSLOTSRANGE which takes a start-end pair instead
-	// of listing every slot number individually — avoids the URL length issue entirely.
-	if cr.Spec.ClusterVersion != nil && util.IsRedisVersionAtLeastV7(*cr.Spec.ClusterVersion) {
-		cmd := []string{"redis-cli"}
-		cmd = append(cmd, flags...)
-		cmd = append(cmd, "CLUSTER", "ADDSLOTSRANGE", "0", "16383")
-		logger.V(1).Info("Executing CLUSTER ADDSLOTSRANGE 0 16383")
-		execute(ctx, client, cr, cmd, podName)
-		return
+	flags = append(flags, getRedisTLSArgs(cr.Spec.TLS, podName)...)
+	if port := ptr.Deref(cr.Spec.Port, 6379); port != 6379 {
+		flags = append(flags, "-p", strconv.Itoa(port))
 	}
-
-	// Fallback for Redis <7: batch ADDSLOTS into chunks of 1000 to stay
-	// within the pod exec URL length limit. CLUSTER ADDSLOTS is idempotent
-	// for unassigned slots, so partial retries on the next reconcile are safe.
-	const totalSlots = 16384
-	const batchSize = 1000
-	for start := 0; start < totalSlots; start += batchSize {
-		end := min(start+batchSize, totalSlots)
-		cmd := []string{"redis-cli"}
-		cmd = append(cmd, flags...)
-		cmd = append(cmd, "CLUSTER", "ADDSLOTS")
-		for i := start; i < end; i++ {
-			cmd = append(cmd, strconv.Itoa(i))
+	prefix := append([]string{"redis-cli"}, flags...)
+	prefix = prefix[:len(prefix):len(prefix)]
+	assign := func(args ...string) error {
+		out, err := execute(ctx, client, cr, append(prefix, args...), podName)
+		if err != nil {
+			return err
 		}
-		logger.V(1).Info("Executing CLUSTER ADDSLOTS batch",
-			"SlotsRange", fmt.Sprintf("%d-%d", start, end-1))
-		execute(ctx, client, cr, cmd, podName)
+		if strings.TrimSpace(out) != "OK" {
+			return fmt.Errorf("slot assignment on %s failed: %s", podName, strings.TrimSpace(out))
+		}
+		return nil
 	}
+	if cr.Spec.ClusterVersion != nil && util.IsRedisVersionAtLeastV7(*cr.Spec.ClusterVersion) {
+		return assign("CLUSTER", "ADDSLOTSRANGE", "0", "16383")
+	}
+	const batchSize = 1000
+	for start := 0; start < 16384; start += batchSize {
+		args := []string{"CLUSTER", "ADDSLOTS"}
+		for i := start; i < min(start+batchSize, 16384); i++ {
+			args = append(args, strconv.Itoa(i))
+		}
+		if err := assign(args...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // RepairDisconnectedNodes attempts to repair disconnected/failed nodes (both masters and slaves)
@@ -247,43 +233,63 @@ func repairDisconnectedNodes(ctx context.Context, client kubernetes.Interface, c
 	if err != nil {
 		return err
 	}
+	namer := newClusterNodePodNamer(client, cr)
 	var lastError error
 	for _, node := range nodes {
 		if !nodeFailedOrDisconnected(node) {
 			continue
 		}
-		host, err := getHostFromClusterNode(node)
+		podName, byAddress, err := namer.resolvePod(ctx, node)
 		if err != nil {
 			lastError = err
-			log.FromContext(ctx).V(1).Error(err, "Failed to get pod name from cluster node. Continuing with other nodes.", "Node", node)
+			log.FromContext(ctx).Error(err, "Failed to resolve disconnected cluster node", "Node", node)
 			continue
 		}
-		podName := strings.Split(host, ".")[0]
-		ip := getRedisServerIP(ctx, client, RedisDetails{
-			PodName:   podName,
-			Namespace: cr.Namespace,
-		})
+		ip := getRedisServerIP(ctx, client, RedisDetails{PodName: podName, Namespace: cr.Namespace})
 		if ip == "" {
 			lastError = fmt.Errorf("failed to get IP for pod %s", podName)
-			log.FromContext(ctx).V(1).Error(lastError, "Empty IP for pod, skipping.", "Pod", podName)
+			log.FromContext(ctx).Error(lastError, "Empty IP for disconnected pod", "Pod", podName)
 			continue
 		}
-		if err = redisClient.ClusterMeet(ctx, ip, strconv.Itoa(*cr.Spec.Port)).Err(); err != nil {
+		if err := reconnectClusterNode(ctx, redisClient, makeClient, node, podName, byAddress, ip, *cr.Spec.Port); err != nil {
 			lastError = err
-			log.FromContext(ctx).V(1).Error(err, "Failed to execute CLUSTER MEET on node. Continuing with other nodes.", "Node", node)
-			continue
-		}
-		if nodeIsOfType(node, "slave") {
-			masterNodeID := node[3]
-			followerClient := makeClient(podName)
-			if err = followerClient.ClusterReplicate(ctx, masterNodeID).Err(); err != nil {
-				lastError = err
-				log.FromContext(ctx).V(1).Error(err, "Failed to execute CLUSTER REPLICATE on follower.", "Follower", podName, "MasterNodeID", masterNodeID)
-			}
-			followerClient.Close()
+			log.FromContext(ctx).Error(err, "Failed to reconnect cluster node", "Pod", podName, "Node", node)
 		}
 	}
 	return lastError
+}
+
+func reconnectClusterNode(ctx context.Context, leader *redis.Client, makeClient func(string) *redis.Client, node clusterNodesResponse, podName string, byAddress bool, ip string, port int) error {
+	var target *redis.Client
+	if byAddress {
+		target = makeClient(podName)
+		defer target.Close()
+		if err := verifyClusterNodeID(ctx, target, node[0]); err != nil {
+			return err
+		}
+	}
+	if err := leader.ClusterMeet(ctx, ip, strconv.Itoa(port)).Err(); err != nil {
+		return err
+	}
+	if !nodeIsOfType(node, "slave") {
+		return nil
+	}
+	if target == nil {
+		target = makeClient(podName)
+		defer target.Close()
+	}
+	return target.ClusterReplicate(ctx, node[3]).Err()
+}
+
+func verifyClusterNodeID(ctx context.Context, client *redis.Client, expectedID string) error {
+	id, err := client.ClusterMyID(ctx).Result()
+	if err != nil {
+		return fmt.Errorf("CLUSTER MYID for node %s: %w", expectedID, err)
+	}
+	if id = strings.TrimSpace(id); id != expectedID {
+		return fmt.Errorf("CLUSTER MYID returned %q, expected %q", id, expectedID)
+	}
+	return nil
 }
 
 // RepairStaleReplication checks connected followers for broken replication
@@ -297,67 +303,69 @@ func repairDisconnectedNodes(ctx context.Context, client kubernetes.Interface, c
 // (the follower still reports as "connected" in CLUSTER NODES), so this
 // cannot be gated behind UnhealthyNodesInCluster. Detection requires
 // asking each follower directly: one CLUSTER NODES call on leader-0 plus
-// one INFO replication call per connected follower, per invocation.
+// one INFO replication call per connected follower. Address-based matches also
+// require a matching CLUSTER MYID before reading replication state.
 // Returns the number of followers that were repaired and any error.
 func RepairStaleReplication(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster) (int, error) {
 	redisClient := configureRedisClient(ctx, client, cr, cr.Name+"-leader-0")
 	defer redisClient.Close()
+	namer := newClusterNodePodNamer(client, cr)
 	return repairStaleReplication(ctx, redisClient, func(podName string) *redis.Client {
 		return configureRedisClient(ctx, client, cr, podName)
-	})
+	}, namer.resolvePod)
 }
 
-func repairStaleReplication(ctx context.Context, redisClient *redis.Client, makeClient func(podName string) *redis.Client) (int, error) {
-	logger := log.FromContext(ctx)
-
+func repairStaleReplication(ctx context.Context, redisClient *redis.Client, makeClient func(podName string) *redis.Client, resolvePod func(context.Context, clusterNodesResponse) (string, bool, error)) (int, error) {
 	nodes, err := clusterNodes(ctx, redisClient)
 	if err != nil {
 		return 0, err
 	}
-
-	repaired := 0
+	var repaired int
 	var lastError error
 	for _, node := range nodes {
-		if !nodeIsOfType(node, "slave") {
+		if !nodeIsOfType(node, "slave") || nodeFailedOrDisconnected(node) {
 			continue
 		}
-		if nodeFailedOrDisconnected(node) {
-			continue
-		}
-		host, err := getHostFromClusterNode(node)
+		podName, byAddress, err := resolvePod(ctx, node)
 		if err != nil {
 			lastError = err
 			continue
 		}
-		podName := strings.Split(host, ".")[0]
-		masterNodeID := node[3]
-
-		followerClient := makeClient(podName)
-		info, err := followerClient.Info(ctx, "replication").Result()
+		didRepair, err := repairStaleFollower(ctx, makeClient(podName), node, podName, byAddress)
 		if err != nil {
-			followerClient.Close()
 			lastError = err
-			logger.V(1).Error(err, "Failed to get replication info", "Follower", podName)
+			log.FromContext(ctx).Error(err, "Failed to repair follower replication", "Follower", podName, "MasterNodeID", node[3])
 			continue
 		}
-
-		if replicationLinkUp(info) {
-			followerClient.Close()
-			continue
-		}
-
-		logger.Info("Follower replication link is down, re-issuing CLUSTER REPLICATE",
-			"Follower", podName, "MasterNodeID", masterNodeID)
-		if err = followerClient.ClusterReplicate(ctx, masterNodeID).Err(); err != nil {
-			lastError = err
-			logger.Error(err, "Failed to re-establish replication",
-				"Follower", podName, "MasterNodeID", masterNodeID)
-		} else {
+		if didRepair {
 			repaired++
 		}
-		followerClient.Close()
 	}
 	return repaired, lastError
+}
+
+func repairStaleFollower(ctx context.Context, follower *redis.Client, node clusterNodesResponse, podName string, byAddress bool) (bool, error) {
+	defer follower.Close()
+	if byAddress {
+		if err := verifyClusterNodeID(ctx, follower, node[0]); err != nil {
+			return false, err
+		}
+	}
+	info, err := follower.Info(ctx, "replication").Result()
+	if err != nil {
+		return false, err
+	}
+	if replicationLinkUp(info) {
+		return false, nil
+	}
+	logger := log.FromContext(ctx).WithValues("Follower", podName, "MasterNodeID", node[3])
+	if replicationSyncInProgress(info) {
+		logger.V(1).Info("Follower is performing a full resync, not re-issuing CLUSTER REPLICATE")
+		return false, nil
+	}
+	logger.Info("Follower replication link is down, re-issuing CLUSTER REPLICATE")
+	err = follower.ClusterReplicate(ctx, node[3]).Err()
+	return err == nil, err
 }
 
 // replicationLinkUp returns true when the INFO Replication output
@@ -372,13 +380,136 @@ func replicationLinkUp(info string) bool {
 	return true
 }
 
-func getHostFromClusterNode(node clusterNodesResponse) (string, error) {
-	addressAndHost := node[1]
-	s := strings.Split(addressAndHost, ",")
-	if len(s) != 2 {
-		return "", fmt.Errorf("failed to extract host from host and address string, unexpected number of elements: %d", len(s))
+func replicationSyncInProgress(info string) bool {
+	for _, line := range strings.Split(info, "\r\n") {
+		if strings.HasPrefix(line, "master_sync_in_progress:") {
+			return strings.TrimPrefix(line, "master_sync_in_progress:") == "1"
+		}
 	}
-	return strings.Split(addressAndHost, ",")[1], nil
+	return false
+}
+
+type clusterNodeAddress struct {
+	ip       string
+	port     string
+	hostname string
+}
+
+func parseClusterNodeAddress(node clusterNodesResponse) (clusterNodeAddress, error) {
+	if len(node) < 2 {
+		return clusterNodeAddress{}, fmt.Errorf("cluster node entry has %d fields, want at least 2", len(node))
+	}
+
+	var address clusterNodeAddress
+	field := node[1]
+	if ipPort, rest, found := strings.Cut(field, ","); found {
+		field = ipPort
+		address.hostname, _, _ = strings.Cut(rest, ",")
+	}
+	field, _, _ = strings.Cut(field, "@")
+
+	separator := strings.LastIndex(field, ":")
+	if separator < 0 {
+		return clusterNodeAddress{}, fmt.Errorf("cluster node address %q has no port", node[1])
+	}
+	address.ip, address.port = field[:separator], field[separator+1:]
+	return address, nil
+}
+
+type clusterNodePodNamer struct {
+	client     kubernetes.Interface
+	cr         *rcvb2.RedisCluster
+	byAddr     map[string]string
+	indexBuilt bool
+	indexErr   error
+}
+
+func newClusterNodePodNamer(client kubernetes.Interface, cr *rcvb2.RedisCluster) *clusterNodePodNamer {
+	return &clusterNodePodNamer{client: client, cr: cr}
+}
+
+func (n *clusterNodePodNamer) resolvePod(ctx context.Context, node clusterNodesResponse) (podName string, byAddress bool, err error) {
+	address, err := parseClusterNodeAddress(node)
+	if err != nil {
+		return "", false, err
+	}
+	if address.hostname != "" {
+		podName, _, _ = strings.Cut(address.hostname, ".")
+		return podName, false, nil
+	}
+
+	if address.ip == "" {
+		return "", false, fmt.Errorf("cluster node %s announces no address (%q)", node[0], node[1])
+	}
+
+	if !n.indexBuilt {
+		n.byAddr, n.indexErr = n.buildAddressIndex(ctx)
+		n.indexBuilt = true
+	}
+	if n.indexErr != nil {
+		return "", false, n.indexErr
+	}
+
+	key := address.ip
+	if n.cr.Spec.KubernetesConfig.GetServiceType() == "NodePort" {
+		key = address.port
+	}
+	podName, found := n.byAddr[key]
+	if !found {
+		return "", false, fmt.Errorf("no pod of redis cluster %s/%s announces address %q", n.cr.Namespace, n.cr.Name, node[1])
+	}
+	return podName, true, nil
+}
+
+func (n *clusterNodePodNamer) buildAddressIndex(ctx context.Context) (map[string]string, error) {
+	if n.cr.Spec.ClusterSize == nil {
+		return nil, fmt.Errorf("redis cluster %s/%s has no cluster size", n.cr.Namespace, n.cr.Name)
+	}
+	nodePort := n.cr.Spec.KubernetesConfig.GetServiceType() == "NodePort"
+
+	byAddr := map[string]string{}
+	for _, role := range []string{"leader", "follower"} {
+		replicas := n.cr.Spec.GetReplicaCounts(role)
+		for i := 0; i < int(replicas); i++ {
+			podName := n.cr.Name + "-" + role + "-" + strconv.Itoa(i)
+			address, err := n.announcedAddressOf(ctx, podName, nodePort)
+			if err != nil {
+				return nil, err
+			}
+			if address != "" {
+				byAddr[address] = podName
+			}
+		}
+	}
+	return byAddr, nil
+}
+
+func (n *clusterNodePodNamer) announcedAddressOf(ctx context.Context, podName string, nodePort bool) (string, error) {
+	if nodePort {
+		svc, err := getService(ctx, n.client, n.cr.Namespace, podName)
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				return "", nil
+			}
+			return "", err
+		}
+		clientPort, found := lo.Find(svc.Spec.Ports, func(port corev1.ServicePort) bool {
+			return port.Name == redisClientPortName
+		})
+		if !found || clientPort.NodePort == 0 {
+			return "", nil
+		}
+		return strconv.Itoa(int(clientPort.NodePort)), nil
+	}
+
+	pod, err := n.client.CoreV1().Pods(n.cr.Namespace).Get(ctx, podName, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	return pod.Status.PodIP, nil
 }
 
 // CreateMultipleLeaderRedisCommand will create command for single leader cluster creation
@@ -419,30 +550,29 @@ func (ri *RedisInvocation) AddFlag(flag ...string) *RedisInvocation {
 }
 
 // ExecuteRedisClusterCommand will execute redis cluster creation command
-func ExecuteRedisClusterCommand(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster) {
-	replicas := cr.Spec.GetReplicaCounts("leader")
-	switch int(replicas) {
-	case 1:
-		err := executeFailoverCommand(ctx, client, cr, "leader")
-		if err != nil {
-			log.FromContext(ctx).Error(err, "error executing failover command")
-		}
-		executeSingleLeaderAddSlots(ctx, client, cr, executeCommand)
-	default:
-		cmd := CreateMultipleLeaderRedisCommand(ctx, client, cr)
-		authArgs, err := getRedisClusterAuthArgs(ctx, client, cr, cr.Name+"-leader-0")
-		if err != nil {
-			// Bail out instead of creating the cluster unauthenticated: that
-			// would either fail or build a cluster the operator cannot manage.
-			log.FromContext(ctx).Error(err, "Failed to get password authentication arguments")
-			return
-		}
-		for _, arg := range authArgs {
-			cmd.AddFlag(arg)
-		}
-		cmd.AddFlag(getRedisTLSArgs(cr.Spec.TLS, cr.Name+"-leader-0")...)
-		executeCommand(ctx, client, cr, cmd.Args(), cr.Name+"-leader-0")
+func ExecuteRedisClusterCommand(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster) error {
+	podName := cr.Name + "-leader-0"
+	if cr.Spec.GetReplicaCounts("leader") == 1 {
+		leader := configureRedisClient(ctx, client, cr, podName)
+		defer leader.Close()
+		return bootstrapSingleLeader(ctx, client, cr, leader, executeCommand1)
 	}
+	cmd := CreateMultipleLeaderRedisCommand(ctx, client, cr)
+	authArgs, err := getRedisClusterAuthArgs(ctx, client, cr, podName)
+	if err != nil {
+		return err
+	}
+	cmd.AddFlag(authArgs...)
+	cmd.AddFlag(getRedisTLSArgs(cr.Spec.TLS, podName)...)
+	_, err = executeCommand1(ctx, client, cr, cmd.Args(), podName)
+	return err
+}
+
+func bootstrapSingleLeader(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster, leader *redis.Client, execute podExecFunc) error {
+	if err := redisservice.ResetIsolatedClusterMaster(ctx, leader); err != nil {
+		return fmt.Errorf("bootstrapping %s-leader-0: %w", cr.Name, err)
+	}
+	return executeSingleLeaderAddSlots(ctx, client, cr, execute)
 }
 
 // getRedisTLSArgs returns the TLS flags for the redis-cli commands the operator
@@ -504,7 +634,7 @@ func ExecuteRedisReplicationCommand(ctx context.Context, client kubernetes.Inter
 				Namespace: cr.Namespace,
 			}
 			leaderPod := RedisDetails{
-				PodName:   cr.Name + "-leader-" + strconv.Itoa((followerIdx)%int(leaderCounts)),
+				PodName:   cr.Name + "-leader-" + strconv.Itoa(followerIdx%int(leaderCounts)),
 				Namespace: cr.Namespace,
 			}
 			podIP = getRedisServerIP(ctx, client, followerPod)
@@ -555,64 +685,18 @@ func clusterNodes(ctx context.Context, redisClient *redis.Client) ([]clusterNode
 	return response, nil
 }
 
-// ExecuteFailoverOperation will execute redis failover operations
-func ExecuteFailoverOperation(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster) error {
-	err := executeFailoverCommand(ctx, client, cr, "leader")
-	if err != nil {
-		return err
-	}
-	err = executeFailoverCommand(ctx, client, cr, "follower")
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-// executeFailoverCommand will execute failover command
-func executeFailoverCommand(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster, role string) error {
-	replicas := cr.Spec.GetReplicaCounts(role)
-	podName := fmt.Sprintf("%s-%s-", cr.Name, role)
-	for podCount := 0; podCount <= int(replicas)-1; podCount++ {
-		log.FromContext(ctx).V(1).Info("Executing redis failover operations", "Redis Node", podName+strconv.Itoa(podCount))
-		client := configureRedisClient(ctx, client, cr, podName+strconv.Itoa(podCount))
-		defer client.Close()
-		cmd := redis.NewStringCmd(ctx, "cluster", "reset")
-		err := client.Process(ctx, cmd)
-		if err != nil {
-			log.FromContext(ctx).Error(err, "Redis command failed with this error")
-			flushcommand := redis.NewStringCmd(ctx, "flushall")
-			err = client.Process(ctx, flushcommand)
-			if err != nil {
-				log.FromContext(ctx).Error(err, "Redis flush command failed with this error")
-				return err
-			}
-		}
-		err = client.Process(ctx, cmd)
-		if err != nil {
-			log.FromContext(ctx).Error(err, "Redis command failed with this error")
-			return err
-		}
-		output, err := cmd.Result()
-		if err != nil {
-			log.FromContext(ctx).Error(err, "Redis command failed with this error")
-			return err
-		}
-		log.FromContext(ctx).V(1).Info("Redis cluster failover executed", "Output", output)
-	}
-	return nil
-}
-
 // CheckRedisNodeCount will check the count of redis nodes known to the cluster
 // (including failed/disconnected ones). This is used by the controller to
 // decide whether the cluster topology exists at all. For detecting unhealthy
 // nodes that need repair, use UnhealthyNodesInCluster instead.
-func CheckRedisNodeCount(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster, nodeType string) int32 {
-	redisClient := configureRedisClient(ctx, client, cr, cr.Name+"-leader-0")
+func CheckRedisNodeCount(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster, nodeType string) (int32, error) {
+	leader := cr.Name + "-leader-0"
+	redisClient := configureRedisClient(ctx, client, cr, leader)
 	defer redisClient.Close()
 	var redisNodeType string
 	clusterNodes, err := clusterNodes(ctx, redisClient)
 	if err != nil {
-		log.FromContext(ctx).Error(err, "failed to get cluster nodes")
+		return 0, fmt.Errorf("failed to get Redis cluster topology from %s: %w", leader, err)
 	}
 	count := len(clusterNodes)
 
@@ -635,7 +719,7 @@ func CheckRedisNodeCount(ctx context.Context, client kubernetes.Interface, cr *r
 	} else {
 		log.FromContext(ctx).V(1).Info("Total number of redis nodes are", "Nodes", strconv.Itoa(count))
 	}
-	return int32(count)
+	return int32(count), nil
 }
 
 // RedisClusterStatusHealth use `redis-cli --cluster check 127.0.0.1:6379`
@@ -793,7 +877,7 @@ func configureRedisClient(ctx context.Context, client kubernetes.Interface, cr *
 		WriteTimeout: defaultRedisClientTimeout,
 	}
 	if cr.Spec.TLS != nil {
-		opts.TLSConfig = getRedisTLSConfig(ctx, client, cr.Namespace, cr.Spec.TLS)
+		opts.TLSConfig = GetRedisTLSConfig(ctx, client, cr.Namespace, cr.Spec.TLS)
 	}
 	return redis.NewClient(opts)
 }
@@ -817,7 +901,7 @@ func configureRedisStandaloneClient(ctx context.Context, client kubernetes.Inter
 		DB:       0,
 	}
 	if cr.Spec.TLS != nil {
-		opts.TLSConfig = getRedisTLSConfig(ctx, client, cr.Namespace, cr.Spec.TLS)
+		opts.TLSConfig = GetRedisTLSConfig(ctx, client, cr.Namespace, cr.Spec.TLS)
 	}
 	return redis.NewClient(opts)
 }
@@ -866,8 +950,7 @@ func executeCommand1(ctx context.Context, client kubernetes.Interface, cr *rcvb2
 	}
 	targetContainer, pod := getContainerID(ctx, client, cr, podName)
 	if targetContainer < 0 {
-		log.FromContext(ctx).Error(err, "Could not find pod to execute")
-		return "", err
+		return "", fmt.Errorf("could not find leader container in pod %s", podName)
 	}
 
 	req := client.CoreV1().RESTClient().Post().Resource("pods").Name(podName).Namespace(cr.Namespace).SubResource("exec")
@@ -989,7 +1072,7 @@ func configureRedisReplicationClientForAddress(ctx context.Context, client kuber
 		WriteTimeout: defaultRedisClientTimeout,
 	}
 	if cr.Spec.TLS != nil {
-		opts.TLSConfig = getRedisTLSConfig(ctx, client, cr.Namespace, cr.Spec.TLS)
+		opts.TLSConfig = GetRedisTLSConfig(ctx, client, cr.Namespace, cr.Spec.TLS)
 	}
 	return redis.NewClient(opts)
 }
@@ -1063,30 +1146,30 @@ func checkRedisOffset(ctx context.Context, redisClient *redis.Client, podName st
 	return 0, errors.New("master_repl_offset not found")
 }
 
-// checkAttachedSlave would return redis pod name which has slave
 func checkAttachedSlave(ctx context.Context, redisClient *redis.Client, podName string) int {
 	info, err := redisClient.Info(ctx, "Replication").Result()
 	if err != nil {
 		log.FromContext(ctx).Error(err, "Failed to get the connected slaves count of the", "redis pod", podName)
-		return -1 // return -1 if failed to get the connected slaves count
+		return -1
 	}
 
 	lines := strings.Split(info, "\r\n")
 	for _, line := range lines {
-		if strings.HasPrefix(line, "connected_slaves:") {
-			var connected_slaves int
-			connected_slaves, err = strconv.Atoi(strings.TrimPrefix(line, "connected_slaves:"))
-			if err != nil {
-				log.FromContext(ctx).Error(err, "Failed to convert the connected slaves count of the", "redis pod", podName)
-				return -1
-			}
-			log.FromContext(ctx).V(1).Info("Connected Slaves of the Redis Pod", "pod", podName, "connected_slaves", connected_slaves)
-			return connected_slaves
+		value, found := strings.CutPrefix(line, "connected_slaves:")
+		if !found {
+			continue
 		}
+		connected, err := strconv.Atoi(value)
+		if err != nil || connected < 0 {
+			log.FromContext(ctx).Error(err, "Invalid connected_slaves count", "pod", podName, "value", value)
+			return -1
+		}
+		log.FromContext(ctx).V(1).Info("Connected Slaves of the Redis Pod", "pod", podName, "connected_slaves", connected)
+		return connected
 	}
 
 	log.FromContext(ctx).Error(nil, "Failed to find connected_slaves from Info # Replication in", "redis pod", podName)
-	return 0
+	return -1
 }
 
 func CreateMasterSlaveReplication(ctx context.Context, client kubernetes.Interface, cr *rrvb2.RedisReplication, masterPods []string, realMasterPod string) error {
@@ -1127,12 +1210,16 @@ func CreateMasterSlaveReplication(ctx context.Context, client kubernetes.Interfa
 	return nil
 }
 
+// GetRedisReplicationAttachedSlaves returns the pod's connected replica count, or -1 on error.
+func GetRedisReplicationAttachedSlaves(ctx context.Context, client kubernetes.Interface, cr *rrvb2.RedisReplication, podName string) int {
+	redisClient := configureRedisReplicationClient(ctx, client, cr, podName)
+	defer redisClient.Close()
+	return checkAttachedSlave(ctx, redisClient, podName)
+}
+
 func GetRedisReplicationRealMaster(ctx context.Context, client kubernetes.Interface, cr *rrvb2.RedisReplication, masterPods []string) string {
 	for _, podName := range masterPods {
-		redisClient := configureRedisReplicationClient(ctx, client, cr, podName)
-		defer redisClient.Close()
-
-		if checkAttachedSlave(ctx, redisClient, podName) > 0 {
+		if GetRedisReplicationAttachedSlaves(ctx, client, cr, podName) > 0 {
 			return podName
 		}
 	}
@@ -1199,6 +1286,12 @@ func applyDynamicConfig(ctx context.Context, redisClient *redis.Client, podName 
 
 // SetRedisClusterDynamicConfig applies dynamic configuration to each Redis instance in the cluster
 func SetRedisClusterDynamicConfig(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster) error {
+	return setRedisClusterDynamicConfig(ctx, cr, func(podName string) *redis.Client {
+		return configureRedisClient(ctx, client, cr, podName)
+	})
+}
+
+func setRedisClusterDynamicConfig(ctx context.Context, cr *rcvb2.RedisCluster, makeClient func(podName string) *redis.Client) error {
 	// Get dynamic configuration
 	dynamicConfig := cr.Spec.GetRedisDynamicConfig()
 	if len(dynamicConfig) == 0 {
@@ -1218,7 +1311,7 @@ func SetRedisClusterDynamicConfig(ctx context.Context, client kubernetes.Interfa
 			podName = cr.Name + "-follower-" + strconv.Itoa(i-int(leaderReplicas))
 		}
 
-		redisClient := configureRedisClient(ctx, client, cr, podName)
+		redisClient := makeClient(podName)
 		_, err := applyDynamicConfig(ctx, redisClient, podName, dynamicConfig)
 		redisClient.Close()
 		if err != nil {

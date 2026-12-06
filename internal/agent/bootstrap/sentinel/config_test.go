@@ -18,30 +18,10 @@ func Test_GenerateConfig_SentinelAnnounceIP(t *testing.T) {
 		announceHostnames string
 		hostnamesEnabled  bool
 	}{
-		{
-			name:              "both enabled - uses FQDN, never 0.0.0.0",
-			resolveHostnames:  "yes",
-			announceHostnames: "yes",
-			hostnamesEnabled:  true,
-		},
-		{
-			name:              "resolve only - does not set sentinel announce-ip",
-			resolveHostnames:  "yes",
-			announceHostnames: "no",
-			hostnamesEnabled:  false,
-		},
-		{
-			name:              "announce only - does not set sentinel announce-ip",
-			resolveHostnames:  "no",
-			announceHostnames: "yes",
-			hostnamesEnabled:  false,
-		},
-		{
-			name:              "both disabled - does not set sentinel announce-ip",
-			resolveHostnames:  "no",
-			announceHostnames: "no",
-			hostnamesEnabled:  false,
-		},
+		{name: "both enabled - uses FQDN, never 0.0.0.0", resolveHostnames: "yes", announceHostnames: "yes", hostnamesEnabled: true},
+		{name: "resolve only - does not set sentinel announce-ip", resolveHostnames: "yes", announceHostnames: "no"},
+		{name: "announce only - does not set sentinel announce-ip", resolveHostnames: "no", announceHostnames: "yes"},
+		{name: "both disabled - does not set sentinel announce-ip", resolveHostnames: "no", announceHostnames: "no"},
 	}
 
 	for _, tt := range tests {
@@ -213,4 +193,65 @@ func Test_GenerateConfig_ExternalConfig_MissingVarBecomesEmpty(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotContains(t, string(includedRaw), "${NOT_SET_VAR}")
 	assert.Contains(t, string(includedRaw), "loglevel \n")
+}
+
+func Test_GenerateConfig_MasterMonitor(t *testing.T) {
+	tests := []struct {
+		name        string
+		ip          string
+		setIP       bool
+		wantMonitor bool
+	}{
+		{name: "unset IP omits monitor directives", setIP: false, wantMonitor: false},
+		{name: "empty IP omits monitor directives", ip: "", setIP: true, wantMonitor: false},
+		{name: "whitespace IP omits monitor directives", ip: "   ", setIP: true, wantMonitor: false},
+		{name: "0.0.0.0 omits monitor directives", ip: "0.0.0.0", setIP: true, wantMonitor: false},
+		{name: ":: omits monitor directives", ip: "::", setIP: true, wantMonitor: false},
+		{name: "valid IPv4 emits monitor directives", ip: "10.0.0.10", setIP: true, wantMonitor: true},
+		{name: "valid FQDN emits monitor directives", ip: "redis-0.redis-hl.default.svc.cluster.local", setIP: true, wantMonitor: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			confPath := filepath.Join(t.TempDir(), "sentinel.conf")
+			t.Setenv("SENTINEL_CONFIG_FILE", confPath)
+			t.Setenv("MASTER_GROUP_NAME", "mymaster")
+			t.Setenv("MASTER_PASSWORD", "secret")
+			t.Setenv("IP", "")
+			if tt.setIP {
+				t.Setenv("IP", tt.ip)
+			} else {
+				require.NoError(t, os.Unsetenv("IP"))
+			}
+
+			require.NoError(t, GenerateConfig())
+
+			raw, err := os.ReadFile(confPath)
+			require.NoError(t, err)
+			conf := string(raw)
+
+			assert.Contains(t, conf, "sentinel resolve-hostnames no")
+			assert.Contains(t, conf, "sentinel announce-hostnames no")
+			assert.Contains(t, conf, "port 26379")
+			assertMasterMonitorLines(t, conf, tt.ip, tt.wantMonitor)
+		})
+	}
+}
+
+func assertMasterMonitorLines(t *testing.T, conf, ip string, wantMonitor bool) {
+	t.Helper()
+	if !wantMonitor {
+		assert.NotContains(t, conf, "\nsentinel monitor ")
+		assert.NotContains(t, conf, "\nsentinel down-after-milliseconds ")
+		assert.NotContains(t, conf, "\nsentinel parallel-syncs ")
+		assert.NotContains(t, conf, "\nsentinel failover-timeout ")
+		assert.NotContains(t, conf, "\nsentinel auth-pass ")
+		assert.NotContains(t, conf, "0.0.0.0")
+		return
+	}
+	assert.Contains(t, conf, "sentinel monitor mymaster "+ip+" 6379 2")
+	assert.Contains(t, conf, "sentinel down-after-milliseconds mymaster 30000")
+	assert.Contains(t, conf, "sentinel parallel-syncs mymaster 1")
+	assert.Contains(t, conf, "sentinel failover-timeout mymaster 180000")
+	assert.Contains(t, conf, "sentinel auth-pass mymaster secret")
 }

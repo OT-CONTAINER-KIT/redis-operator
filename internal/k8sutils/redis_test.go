@@ -3,6 +3,7 @@ package k8sutils
 import (
 	"context"
 	"encoding/csv"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -14,11 +15,14 @@ import (
 	"github.com/go-redis/redismock/v9"
 	redis "github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	k8sClientFake "k8s.io/client-go/kubernetes/fake"
+	k8sTesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 )
 
@@ -244,9 +248,12 @@ e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 127.0.0.1:30001@31001,redis-cluster-lea
 	)
 	followerMock.ExpectClusterReplicate("e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca").SetVal("OK")
 
+	namer := newClusterNodePodNamer(k8sClientFake.NewSimpleClientset(), &rcvb2.RedisCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "redis-cluster", Namespace: "default"},
+	})
 	repaired, lastError := repairStaleReplication(ctx, redisClient, func(_ string) *redis.Client {
 		return followerClient
-	})
+	}, namer.resolvePod)
 	assert.NoError(t, lastError)
 	assert.Equal(t, 1, repaired)
 	assert.NoError(t, followerMock.ExpectationsWereMet(), "expected CLUSTER REPLICATE on the stale follower")
@@ -266,416 +273,215 @@ e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 127.0.0.1:30001@31001,redis-cluster-lea
 		"# Replication\r\nrole:slave\r\nmaster_host:10.0.0.1\r\nmaster_port:6379\r\nmaster_link_status:up\r\nmaster_last_io_seconds_ago:0\r\n",
 	)
 
+	namer := newClusterNodePodNamer(k8sClientFake.NewSimpleClientset(), &rcvb2.RedisCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "redis-cluster", Namespace: "default"},
+	})
 	repaired, lastError := repairStaleReplication(ctx, redisClient, func(_ string) *redis.Client {
 		return followerClient
-	})
+	}, namer.resolvePod)
 	assert.NoError(t, lastError)
 	assert.Equal(t, 0, repaired)
 }
 
-func TestGetRedisServerIP(t *testing.T) {
+func TestReplicationSyncInProgress(t *testing.T) {
 	tests := []struct {
-		name        string
-		setup       func() *k8sClientFake.Clientset
-		redisInfo   RedisDetails
-		expectedIP  string
-		expectEmpty bool
+		name     string
+		info     string
+		expected bool
 	}{
 		{
-			name: "Successfully retrieve IPv4 address",
-			setup: func() *k8sClientFake.Clientset {
-				return k8sClientFake.NewSimpleClientset(&corev1.Pod{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "redis-pod",
-						Namespace: "default",
-					},
-					Status: corev1.PodStatus{
-						PodIP: "192.168.1.1",
-					},
-				})
-			},
-			redisInfo: RedisDetails{
-				PodName:   "redis-pod",
-				Namespace: "default",
-			},
-			expectedIP:  "192.168.1.1",
-			expectEmpty: false,
+			name:     "full resync in progress",
+			info:     "# Replication\r\nrole:slave\r\nmaster_host:10.0.0.1\r\nmaster_port:6379\r\nmaster_link_status:down\r\nmaster_sync_in_progress:1\r\n",
+			expected: true,
 		},
 		{
-			name: "Successfully retrieve IPv6 address",
-			setup: func() *k8sClientFake.Clientset {
-				return k8sClientFake.NewSimpleClientset(&corev1.Pod{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "redis-pod",
-						Namespace: "default",
-					},
-					Status: corev1.PodStatus{
-						PodIP: "2001:0db8:85a3:0000:0000:8a2e:0370:7334",
-					},
-				})
-			},
-			redisInfo: RedisDetails{
-				PodName:   "redis-pod",
-				Namespace: "default",
-			},
-			expectedIP:  "2001:0db8:85a3:0000:0000:8a2e:0370:7334",
-			expectEmpty: false,
+			name:     "no sync in progress",
+			info:     "# Replication\r\nrole:slave\r\nmaster_host:10.0.0.1\r\nmaster_port:6379\r\nmaster_link_status:down\r\nmaster_sync_in_progress:0\r\n",
+			expected: false,
 		},
 		{
-			name: "Error retrieving pod results in empty IP",
-			setup: func() *k8sClientFake.Clientset {
-				client := k8sClientFake.NewSimpleClientset()
-				return client
-			},
-			redisInfo: RedisDetails{
-				PodName:   "nonexistent-pod",
-				Namespace: "default",
-			},
-			expectEmpty: true,
+			name:     "master node - no master_sync_in_progress field",
+			info:     "# Replication\r\nrole:master\r\nconnected_slaves:2\r\n",
+			expected: false,
 		},
 		{
-			name: "Empty results in empty IP",
-			setup: func() *k8sClientFake.Clientset {
-				return k8sClientFake.NewSimpleClientset(&corev1.Pod{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "redis-pod",
-						Namespace: "default",
-					},
-					Status: corev1.PodStatus{
-						PodIP: "",
-					},
-				})
-			},
-			redisInfo: RedisDetails{
-				PodName:   "redis-pod",
-				Namespace: "default",
-			},
-			expectEmpty: true,
+			name:     "empty info",
+			info:     "",
+			expected: false,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			client := tt.setup()
+			assert.Equal(t, tt.expected, replicationSyncInProgress(tt.info))
+		})
+	}
+}
 
-			redisIP := getRedisServerIP(context.TODO(), client, tt.redisInfo)
+func TestRepairStaleReplication_fullResyncInProgress(t *testing.T) {
+	ctx := context.Background()
+	redisClient, mock := redismock.NewClientMock()
 
-			if tt.expectEmpty {
-				assert.Empty(t, redisIP, "Expected an empty IP address")
-			} else {
-				assert.Equal(t, tt.expectedIP, redisIP, "Expected and actual IP do not match")
+	mock.ExpectClusterNodes().SetVal(`
+e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 127.0.0.1:30001@31001,redis-cluster-leader-0 myself,master - 0 0 1 connected 0-16383
+07c37dfeb235213a872192d90877d0cd55635b91 127.0.0.1:30002@31002,redis-cluster-follower-0 slave e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 0 1426238317239 1 connected
+`)
+
+	followerClient, followerMock := redismock.NewClientMock()
+	followerMock.ExpectInfo("replication").SetVal(
+		"# Replication\r\nrole:slave\r\nmaster_host:10.130.24.167\r\nmaster_port:6379\r\nmaster_link_status:down\r\nmaster_last_io_seconds_ago:-1\r\nmaster_sync_in_progress:1\r\n",
+	)
+
+	namer := newClusterNodePodNamer(k8sClientFake.NewSimpleClientset(), &rcvb2.RedisCluster{})
+	repaired, lastError := repairStaleReplication(ctx, redisClient, func(_ string) *redis.Client {
+		return followerClient
+	}, namer.resolvePod)
+	assert.NoError(t, lastError)
+	assert.Equal(t, 0, repaired)
+	assert.NoError(t, followerMock.ExpectationsWereMet(), "expected no CLUSTER REPLICATE during a full resync")
+}
+
+func redisPodWithIP(ip string) *corev1.Pod {
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "redis-pod", Namespace: "default"},
+		Status:     corev1.PodStatus{PodIP: ip},
+	}
+}
+
+func TestGetRedisServerIP(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		pod  *corev1.Pod
+		want string
+	}{
+		{"IPv4", redisPodWithIP("192.168.1.1"), "192.168.1.1"},
+		{"IPv6", redisPodWithIP("2001:0db8:85a3:0000:0000:8a2e:0370:7334"), "2001:0db8:85a3:0000:0000:8a2e:0370:7334"},
+		{"pod not found", nil, ""},
+		{"empty IP", redisPodWithIP(""), ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var pods []runtime.Object
+			if tt.pod != nil {
+				pods = append(pods, tt.pod)
 			}
+			client := k8sClientFake.NewSimpleClientset(pods...)
+			info := RedisDetails{PodName: "redis-pod", Namespace: "default"}
+			assert.Equal(t, tt.want, getRedisServerIP(t.Context(), client, info))
 		})
 	}
 }
 
 func TestGetRedisServerAddress(t *testing.T) {
-	tests := []struct {
-		name         string
-		setup        func() *k8sClientFake.Clientset
-		redisInfo    RedisDetails
-		expectedAddr string
-		expectEmpty  bool
+	for _, tt := range []struct {
+		ip      string
+		address string
 	}{
-		{
-			name: "Successfully retrieve IPv4 URI",
-			setup: func() *k8sClientFake.Clientset {
-				return k8sClientFake.NewSimpleClientset(&corev1.Pod{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "redis-pod",
-						Namespace: "default",
-					},
-					Status: corev1.PodStatus{
-						PodIP: "192.168.1.1",
-					},
-				})
-			},
-			redisInfo: RedisDetails{
-				PodName:   "redis-pod",
-				Namespace: "default",
-			},
-			expectedAddr: "192.168.1.1:6379",
-			expectEmpty:  false,
-		},
-		{
-			name: "Successfully retrieve IPv6 URI",
-			setup: func() *k8sClientFake.Clientset {
-				return k8sClientFake.NewSimpleClientset(&corev1.Pod{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "redis-pod",
-						Namespace: "default",
-					},
-					Status: corev1.PodStatus{
-						PodIP: "2001:0db8:85a3:0000:0000:8a2e:0370:7334",
-					},
-				})
-			},
-			redisInfo: RedisDetails{
-				PodName:   "redis-pod",
-				Namespace: "default",
-			},
-			expectedAddr: "[2001:0db8:85a3:0000:0000:8a2e:0370:7334]:6379",
-			expectEmpty:  false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			client := tt.setup()
-
-			redisIP := getRedisServerAddress(context.TODO(), client, tt.redisInfo, 6379)
-
-			if tt.expectEmpty {
-				assert.Empty(t, redisIP, "Expected an empty address")
-			} else {
-				assert.Equal(t, tt.expectedAddr, redisIP, "Expected and actual address do not match")
-			}
+		{"192.168.1.1", "192.168.1.1:6379"},
+		{"2001:0db8:85a3:0000:0000:8a2e:0370:7334", "[2001:0db8:85a3:0000:0000:8a2e:0370:7334]:6379"},
+	} {
+		t.Run(tt.ip, func(t *testing.T) {
+			pod := redisPodWithIP(tt.ip)
+			client := k8sClientFake.NewSimpleClientset(pod)
+			info := RedisDetails{PodName: pod.Name, Namespace: pod.Namespace}
+			assert.Equal(t, tt.address, getRedisServerAddress(t.Context(), client, info, 6379))
 		})
+	}
+}
+
+func redisCommandTestCluster(name string, size int32, version *string) *rcvb2.RedisCluster {
+	return &rcvb2.RedisCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+		Spec:       rcvb2.RedisClusterSpec{ClusterSize: ptr.To(size), ClusterVersion: version, Port: ptr.To(6379)},
 	}
 }
 
 func TestExecuteSingleLeaderAddSlots(t *testing.T) {
-	type recordedExec struct {
-		cmd     []string
-		podName string
-	}
-
-	newCluster := func(version *string, withAuth, withTLS bool) *rcvb2.RedisCluster {
-		cr := &rcvb2.RedisCluster{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "redis-cluster",
-				Namespace: "default",
-			},
-			Spec: rcvb2.RedisClusterSpec{
-				ClusterSize:    ptr.To(int32(1)),
-				ClusterVersion: version,
-				Port:           ptr.To(6379),
-			},
-		}
-		if withAuth {
-			cr.Spec.KubernetesConfig.ExistingPasswordSecret = &common.ExistingPasswordSecret{
-				Name: ptr.To("redis-password-secret"),
-				Key:  ptr.To("password"),
-			}
-		}
-		if withTLS {
-			// CaCertFile is set explicitly so getRedisTLSArgs emits --cacert;
-			// without an explicit CA the operator now relies on --insecure and
-			// the system trust store instead of passing a CA file.
-			cr.Spec.TLS = &common.TLSConfig{CaCertFile: "ca.crt"}
-		}
-		return cr
-	}
-
-	tests := []struct {
-		name          string
-		redisCluster  *rcvb2.RedisCluster
-		expectedFlags []string
-		rangeCommand  bool
+	for _, tt := range []struct {
+		name              string
+		version           *string
+		withAuth, withTLS bool
+		flags             []string
+		rangeCommand      bool
 	}{
-		{
-			name:         "redis v7 uses a single ADDSLOTSRANGE command",
-			redisCluster: newCluster(ptr.To("v7"), false, false),
-			rangeCommand: true,
-		},
-		{
-			name:          "redis v7 with auth includes password flag",
-			redisCluster:  newCluster(ptr.To("v7"), true, false),
-			expectedFlags: []string{"-a", "password"},
-			rangeCommand:  true,
-		},
-		{
-			name:         "redis v8 also uses a single ADDSLOTSRANGE command",
-			redisCluster: newCluster(ptr.To("v8"), false, false),
-			rangeCommand: true,
-		},
-		{
-			name:         "redis v6 falls back to batched ADDSLOTS",
-			redisCluster: newCluster(ptr.To("v6"), false, false),
-		},
-		{
-			name:         "unset cluster version falls back to batched ADDSLOTS",
-			redisCluster: newCluster(nil, false, false),
-		},
-		{
-			name:          "redis v6 with TLS includes TLS flags in every batch",
-			redisCluster:  newCluster(nil, false, true),
-			expectedFlags: []string{"--tls", "--cacert", "/tls/ca.crt", "--cert", "/tls/tls.crt", "--key", "/tls/tls.key", "--insecure"},
-		},
-	}
-
-	for _, tt := range tests {
+		{name: "v7", version: ptr.To("v7"), rangeCommand: true},
+		{name: "v7 with auth", version: ptr.To("v7"), withAuth: true, flags: []string{"-a", authTestPassword}, rangeCommand: true},
+		{name: "v8", version: ptr.To("v8"), rangeCommand: true},
+		{name: "v6", version: ptr.To("v6")},
+		{name: "unset version"},
+		{name: "TLS", withTLS: true, flags: []string{"--tls", "--cacert", "/tls/ca.crt", "--cert", "/tls/tls.crt", "--key", "/tls/tls.key", "--insecure"}},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
-			var objects []runtime.Object
-			if tt.redisCluster.Spec.KubernetesConfig.ExistingPasswordSecret != nil {
-				objects = mock_utils.CreateFakeObjectWithSecret("redis-password-secret", "default", "password")
-				// The leader pod must exist so the operator can check whether
-				// REDISCLI_AUTH is already set before deciding to pass -a on the
-				// command line. This pod has no REDISCLI_AUTH, so the -a fallback
-				// applies and the password flag is still emitted.
-				objects = append(objects, &corev1.Pod{
-					ObjectMeta: metav1.ObjectMeta{Name: "redis-cluster-leader-0", Namespace: "default"},
-					Spec: corev1.PodSpec{
-						Containers: []corev1.Container{{Name: "redis-cluster-leader"}},
-					},
-				})
+			cr := newAuthTestCluster(tt.withAuth)
+			cr.Spec.ClusterVersion = tt.version
+			cr.Spec.Port = ptr.To(6379)
+			if tt.withTLS {
+				cr.Spec.TLS = &common.TLSConfig{CaCertFile: "ca.crt"}
 			}
-			client := k8sClientFake.NewSimpleClientset(objects...)
-
-			var execs []recordedExec
-			executeSingleLeaderAddSlots(context.TODO(), client, tt.redisCluster, func(_ context.Context, _ kubernetes.Interface, _ *rcvb2.RedisCluster, cmd []string, podName string) {
-				execs = append(execs, recordedExec{cmd: cmd, podName: podName})
+			client := k8sClientFake.NewSimpleClientset(authTestSecret(), leaderPod(false, "", ""))
+			var commands [][]string
+			err := executeSingleLeaderAddSlots(t.Context(), client, cr, func(_ context.Context, _ kubernetes.Interface, _ *rcvb2.RedisCluster, cmd []string, podName string) (string, error) {
+				assert.Equal(t, authTestLeaderPod, podName)
+				commands = append(commands, cmd)
+				return "OK", nil
 			})
-
-			expectedPrefix := append([]string{"redis-cli"}, tt.expectedFlags...)
+			require.NoError(t, err)
+			prefix := append([]string{"redis-cli"}, tt.flags...)
 			if tt.rangeCommand {
-				assert.Len(t, execs, 1, "v7 should issue exactly one command")
-				assert.Equal(t, append(expectedPrefix, "CLUSTER", "ADDSLOTSRANGE", "0", "16383"), execs[0].cmd)
-				assert.Equal(t, "redis-cluster-leader-0", execs[0].podName)
+				require.Equal(t, [][]string{append(prefix, "CLUSTER", "ADDSLOTSRANGE", "0", "16383")}, commands)
 				return
 			}
-
-			assert.Len(t, execs, 17, "16384 slots in batches of 1000 should issue 17 commands")
-			slot := 0
-			for _, exec := range execs {
-				assert.Equal(t, "redis-cluster-leader-0", exec.podName)
-				expectedCmd := append(append([]string{}, expectedPrefix...), "CLUSTER", "ADDSLOTS")
-				assert.Equal(t, expectedCmd, exec.cmd[:len(expectedCmd)])
-				slots := exec.cmd[len(expectedCmd):]
-				assert.LessOrEqual(t, len(slots), 1000, "batch exceeds max size")
-				for _, s := range slots {
-					assert.Equal(t, strconv.Itoa(slot), s, "slots must be contiguous with no gaps or duplicates")
-					slot++
-				}
-			}
-			assert.Equal(t, 16384, slot, "all 16384 slots must be assigned")
+			assertSlotBatches(t, commands, append(prefix, "CLUSTER", "ADDSLOTS"))
 		})
 	}
 }
 
-func TestCreateMultipleLeaderRedisCommand(t *testing.T) {
-	tests := []struct {
-		name             string
-		redisCluster     *rcvb2.RedisCluster
-		expectedCommands []string
-	}{
-		{
-			name: "Multiple leaders cluster version v7",
-			redisCluster: &rcvb2.RedisCluster{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "mycluster",
-					Namespace: "default",
-				},
-				Spec: rcvb2.RedisClusterSpec{
-					ClusterSize:    ptr.To(int32(3)),
-					ClusterVersion: ptr.To("v7"),
-					Port:           ptr.To(6379),
-				},
-			},
-			expectedCommands: []string{
-				"redis-cli", "--cluster", "create",
-				"mycluster-leader-0.mycluster-leader-headless.default.svc.cluster.local:6379",
-				"mycluster-leader-1.mycluster-leader-headless.default.svc.cluster.local:6379",
-				"mycluster-leader-2.mycluster-leader-headless.default.svc.cluster.local:6379",
-				"--cluster-yes",
-			},
-		},
-		{
-			name: "Multiple leaders cluster version v8 keeps FQDN addressing",
-			redisCluster: &rcvb2.RedisCluster{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "mycluster",
-					Namespace: "default",
-				},
-				Spec: rcvb2.RedisClusterSpec{
-					ClusterSize:    ptr.To(int32(3)),
-					ClusterVersion: ptr.To("v8"),
-					Port:           ptr.To(6379),
-				},
-			},
-			expectedCommands: []string{
-				"redis-cli", "--cluster", "create",
-				"mycluster-leader-0.mycluster-leader-headless.default.svc.cluster.local:6379",
-				"mycluster-leader-1.mycluster-leader-headless.default.svc.cluster.local:6379",
-				"mycluster-leader-2.mycluster-leader-headless.default.svc.cluster.local:6379",
-				"--cluster-yes",
-			},
-		},
-		{
-			name: "Multiple leaders cluster version v6 uses pod IPs",
-			redisCluster: &rcvb2.RedisCluster{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "mycluster",
-					Namespace: "default",
-				},
-				Spec: rcvb2.RedisClusterSpec{
-					ClusterSize:    ptr.To(int32(3)),
-					ClusterVersion: ptr.To("v6"),
-					Port:           ptr.To(6379),
-				},
-			},
-			expectedCommands: []string{
-				"redis-cli", "--cluster", "create",
-				"192.168.1.1:6379",
-				"192.168.1.2:6379",
-				"192.168.1.3:6379",
-				"--cluster-yes",
-			},
-		},
-		{
-			name: "Multiple leaders cluster without version v7",
-			redisCluster: &rcvb2.RedisCluster{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "mycluster",
-					Namespace: "default",
-				},
-				Spec: rcvb2.RedisClusterSpec{
-					ClusterSize: ptr.To(int32(3)),
-					Port:        ptr.To(6379),
-				},
-			},
-			expectedCommands: []string{
-				"redis-cli", "--cluster", "create",
-				"192.168.1.1:6379",
-				"192.168.1.2:6379",
-				"192.168.1.3:6379",
-				"--cluster-yes",
-			},
-		},
-		{
-			name: "Multiple leaders cluster without version v7 with IPv6",
-			redisCluster: &rcvb2.RedisCluster{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "mycluster",
-					Namespace: "default",
-				},
-				Spec: rcvb2.RedisClusterSpec{
-					ClusterSize: ptr.To(int32(3)),
-					Port:        ptr.To(6379),
-				},
-			},
-			expectedCommands: []string{
-				"redis-cli", "--cluster", "create",
-				"2001:db8:42:1::100:6379",
-				"2001:db8:42:1::101:6379",
-				"2001:db8:42:1::102:6379",
-				"--cluster-yes",
-			},
-		},
+func assertSlotBatches(t *testing.T, commands [][]string, prefix []string) {
+	t.Helper()
+	require.Len(t, commands, 17)
+	slot := 0
+	for _, cmd := range commands {
+		require.Greater(t, len(cmd), len(prefix))
+		require.Equal(t, prefix, cmd[:len(prefix)])
+		slots := cmd[len(prefix):]
+		require.LessOrEqual(t, len(slots), 1000)
+		for _, s := range slots {
+			require.Equal(t, strconv.Itoa(slot), s)
+			slot++
+		}
 	}
+	assert.Equal(t, 16384, slot)
+}
 
-	for _, tt := range tests {
+func TestCreateMultipleLeaderRedisCommand(t *testing.T) {
+	names := []string{
+		"mycluster-leader-0.mycluster-leader-headless.default.svc.cluster.local:6379",
+		"mycluster-leader-1.mycluster-leader-headless.default.svc.cluster.local:6379",
+		"mycluster-leader-2.mycluster-leader-headless.default.svc.cluster.local:6379",
+	}
+	ipv4 := []string{"192.168.1.1:6379", "192.168.1.2:6379", "192.168.1.3:6379"}
+	for _, tt := range []struct {
+		name      string
+		version   *string
+		endpoints []string
+		ipv6      bool
+	}{
+		{"v7", ptr.To("v7"), names, false},
+		{"v8", ptr.To("v8"), names, false},
+		{"v6", ptr.To("v6"), ipv4, false},
+		{"default", nil, ipv4, false},
+		{"IPv6", nil, []string{"2001:db8:42:1::100:6379", "2001:db8:42:1::101:6379", "2001:db8:42:1::102:6379"}, true},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
+			cr := redisCommandTestCluster("mycluster", 3, tt.version)
 			var client *k8sClientFake.Clientset
-			if strings.Contains(tt.name, "IPv6") {
-				client = mock_utils.CreateFakeClientWithIPv6PodIPs_LeaderPods(tt.redisCluster)
+			if tt.ipv6 {
+				client = mock_utils.CreateFakeClientWithIPv6PodIPs_LeaderPods(cr)
 			} else {
-				client = mock_utils.CreateFakeClientWithPodIPs_LeaderPods(tt.redisCluster)
+				client = mock_utils.CreateFakeClientWithPodIPs_LeaderPods(cr)
 			}
-
-			invocation := CreateMultipleLeaderRedisCommand(context.TODO(), client, tt.redisCluster)
-			cmd := invocation.Args()
-			assert.Equal(t, tt.expectedCommands, cmd)
+			invocation := CreateMultipleLeaderRedisCommand(t.Context(), client, cr)
+			want := append([]string{"redis-cli", "--cluster", "create"}, tt.endpoints...)
+			assert.Equal(t, append(want, "--cluster-yes"), invocation.Args())
 		})
 	}
 }
@@ -728,334 +534,125 @@ func TestGetRedisTLSArgs(t *testing.T) {
 }
 
 func TestCreateRedisReplicationCommand(t *testing.T) {
-	type secret struct {
-		name      string
-		namespace string
-		key       string
+	names := []string{
+		"redis-cluster-follower-0.redis-cluster-follower-headless.default.svc.cluster.local:6379",
+		"redis-cluster-leader-0.redis-cluster-leader-headless.default.svc.cluster.local:6379",
+		"--cluster-slave",
 	}
-	tests := []struct {
-		name         string
-		redisCluster *rcvb2.RedisCluster
-		secret
-		leaderPod       RedisDetails
-		followerPod     RedisDetails
-		expectedCommand []string
+	for _, tt := range []struct {
+		name       string
+		version    *string
+		secretName string
+		ipv6       bool
+		args       []string
 	}{
-		{
-			name: "Test case with cluster version v7",
-			secret: secret{
-				name:      "redis-password-secret",
-				namespace: "default",
-				key:       "password",
-			},
-			redisCluster: &rcvb2.RedisCluster{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "redis-cluster",
-					Namespace: "default",
-				},
-				Spec: rcvb2.RedisClusterSpec{
-					ClusterSize: ptr.To(int32(3)),
-					KubernetesConfig: common.KubernetesConfig{
-						ExistingPasswordSecret: &common.ExistingPasswordSecret{
-							Name: ptr.To("redis-password-secret"),
-							Key:  ptr.To("password"),
-						},
-					},
-					ClusterVersion: ptr.To("v7"),
-					Port:           ptr.To(6379),
-				},
-			},
-			leaderPod: RedisDetails{
-				PodName:   "redis-cluster-leader-0",
-				Namespace: "default",
-			},
-			followerPod: RedisDetails{
-				PodName:   "redis-cluster-follower-0",
-				Namespace: "default",
-			},
-			expectedCommand: []string{
-				"redis-cli", "--cluster", "add-node",
-				"redis-cluster-follower-0.redis-cluster-follower-headless.default.svc.cluster.local:6379",
-				"redis-cluster-leader-0.redis-cluster-leader-headless.default.svc.cluster.local:6379",
-				"--cluster-slave",
-				"-a", "password",
-			},
-		},
-		{
-			name: "Test case with cluster version v7 failed to get password",
-			secret: secret{
-				name:      "wrong-name",
-				namespace: "default",
-				key:       "password",
-			},
-			redisCluster: &rcvb2.RedisCluster{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "redis-cluster",
-					Namespace: "default",
-				},
-				Spec: rcvb2.RedisClusterSpec{
-					ClusterSize: ptr.To(int32(3)),
-					KubernetesConfig: common.KubernetesConfig{
-						ExistingPasswordSecret: &common.ExistingPasswordSecret{
-							Name: ptr.To("redis-password-secret"),
-							Key:  ptr.To("password"),
-						},
-					},
-					ClusterVersion: ptr.To("v7"),
-					Port:           ptr.To(6379),
-				},
-			},
-			leaderPod: RedisDetails{
-				PodName:   "redis-cluster-leader-0",
-				Namespace: "default",
-			},
-			followerPod: RedisDetails{
-				PodName:   "redis-cluster-follower-0",
-				Namespace: "default",
-			},
-			expectedCommand: []string{
-				"redis-cli", "--cluster", "add-node",
-				"redis-cluster-follower-0.redis-cluster-follower-headless.default.svc.cluster.local:6379",
-				"redis-cluster-leader-0.redis-cluster-leader-headless.default.svc.cluster.local:6379",
-				"--cluster-slave",
-			},
-		},
-		{
-			name: "Test case without cluster version v7",
-			redisCluster: &rcvb2.RedisCluster{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "redis-cluster",
-					Namespace: "default",
-				},
-				Spec: rcvb2.RedisClusterSpec{
-					ClusterSize: ptr.To(int32(3)),
-					Port:        ptr.To(6379),
-				},
-			},
-			leaderPod: RedisDetails{
-				PodName:   "redis-cluster-leader-0",
-				Namespace: "default",
-			},
-			followerPod: RedisDetails{
-				PodName:   "redis-cluster-follower-0",
-				Namespace: "default",
-			},
-			expectedCommand: []string{
-				"redis-cli", "--cluster", "add-node",
-				"192.168.2.1:6379",
-				"192.168.1.1:6379",
-				"--cluster-slave",
-			},
-		},
-		{
-			name: "Test case without cluster version v7 with IPv6",
-			redisCluster: &rcvb2.RedisCluster{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "redis-cluster",
-					Namespace: "default",
-				},
-				Spec: rcvb2.RedisClusterSpec{
-					ClusterSize: ptr.To(int32(3)),
-					Port:        ptr.To(6379),
-				},
-			},
-			leaderPod: RedisDetails{
-				PodName:   "redis-cluster-leader-0",
-				Namespace: "default",
-			},
-			followerPod: RedisDetails{
-				PodName:   "redis-cluster-follower-0",
-				Namespace: "default",
-			},
-			expectedCommand: []string{
-				"redis-cli", "--cluster", "add-node",
-				"2001:db8:42:2::200:6379",
-				"2001:db8:42:1::100:6379",
-				"--cluster-slave",
-			},
-		},
-	}
-
-	for _, tt := range tests {
+		{"v7", ptr.To("v7"), "redis-password-secret", false, append(names, "-a", "password")},
+		{"v7 missing password", ptr.To("v7"), "wrong-name", false, names},
+		{"default", nil, "", false, []string{"192.168.2.1:6379", "192.168.1.1:6379", "--cluster-slave"}},
+		{"IPv6", nil, "", true, []string{"2001:db8:42:2::200:6379", "2001:db8:42:1::100:6379", "--cluster-slave"}},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
-			var pods []runtime.Object
-			if strings.Contains(tt.name, "IPv6") {
-				pods = mock_utils.CreateFakeObjectWithIPv6PodIPs(tt.redisCluster)
-			} else {
-				pods = mock_utils.CreateFakeObjectWithPodIPs(tt.redisCluster)
-			}
-			var secret []runtime.Object
-			if tt.redisCluster.Spec.KubernetesConfig.ExistingPasswordSecret != nil {
-				secret = mock_utils.CreateFakeObjectWithSecret(tt.secret.name, tt.secret.namespace, tt.secret.key) //nolint
-			}
-
+			cr := redisCommandTestCluster("redis-cluster", 3, tt.version)
 			var objects []runtime.Object
-			objects = append(objects, pods...)
-			objects = append(objects, secret...)
-
-			client := k8sClientFake.NewSimpleClientset(objects...)
-			cmd := createRedisReplicationCommand(context.TODO(), client, tt.redisCluster, tt.leaderPod, tt.followerPod)
-
-			// Assert the command is as expected using testify
-			assert.Equal(t, tt.expectedCommand, cmd)
+			if tt.ipv6 {
+				objects = mock_utils.CreateFakeObjectWithIPv6PodIPs(cr)
+			} else {
+				objects = mock_utils.CreateFakeObjectWithPodIPs(cr)
+			}
+			if tt.secretName != "" {
+				cr.Spec.KubernetesConfig.ExistingPasswordSecret = &common.ExistingPasswordSecret{Name: ptr.To("redis-password-secret"), Key: ptr.To("password")}
+				objects = append(objects, mock_utils.CreateFakeObjectWithSecret(tt.secretName, cr.Namespace, "password")...)
+			}
+			leader := RedisDetails{PodName: "redis-cluster-leader-0", Namespace: cr.Namespace}
+			follower := RedisDetails{PodName: "redis-cluster-follower-0", Namespace: cr.Namespace}
+			cmd := createRedisReplicationCommand(t.Context(), k8sClientFake.NewSimpleClientset(objects...), cr, leader, follower)
+			assert.Equal(t, append([]string{"redis-cli", "--cluster", "add-node"}, tt.args...), cmd)
 		})
 	}
 }
 
 func TestGetContainerID(t *testing.T) {
-	tests := []struct {
-		name         string
-		setupPod     *corev1.Pod
-		redisCluster *rcvb2.RedisCluster
-		expectedID   int
-		expectError  bool
+	cr := redisCommandTestCluster("redis-cluster", 3, nil)
+	for _, tt := range []struct {
+		name       string
+		containers []corev1.Container
+		wantID     int
 	}{
-		{
-			name: "Successful retrieval of leader container",
-			setupPod: &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "redis-cluster-leader-0",
-					Namespace: "default",
-				},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{
-						{
-							Name: "redis-cluster-leader",
-						},
-						{
-							Name: "another-container",
-						},
-					},
-				},
-			},
-			redisCluster: &rcvb2.RedisCluster{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "redis-cluster",
-					Namespace: "default",
-				},
-			},
-			expectedID:  0,
-			expectError: false,
-		},
-		{
-			name:     "Pod not found",
-			setupPod: &corev1.Pod{},
-			redisCluster: &rcvb2.RedisCluster{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "redis-cluster",
-					Namespace: "default",
-				},
-			},
-			expectedID:  -1,
-			expectError: true,
-		},
-		{
-			name: "Leader container not found in the pod",
-			setupPod: &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "redis-cluster-leader-0",
-					Namespace: "default",
-				},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{
-						{
-							Name: "non-leader-container",
-						},
-					},
-				},
-			},
-			redisCluster: &rcvb2.RedisCluster{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "redis-cluster",
-					Namespace: "default",
-				},
-			},
-			expectedID:  -1,
-			expectError: true,
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			client := k8sClientFake.NewSimpleClientset(test.setupPod)
-			id, pod := getContainerID(context.TODO(), client, test.redisCluster, test.setupPod.Name)
-			if test.expectError {
-				assert.Nil(t, pod, "Expected no pod but got one")
-				assert.Equal(t, test.expectedID, id, "Expected ID does not match")
-			} else {
-				assert.NotNil(t, pod, "Expected a pod but got none")
-				assert.Equal(t, test.expectedID, id, "Expected ID does not match")
-				assert.Equal(t, test.setupPod.Name, pod.GetName(), "Pod names do not match")
-				assert.Equal(t, test.setupPod.Namespace, pod.GetNamespace(), "Pod namespaces do not match")
+		{"leader container", []corev1.Container{{Name: "redis-cluster-leader"}, {Name: "another-container"}}, 0},
+		{"pod not found", nil, -1},
+		{"leader container missing", []corev1.Container{{Name: "non-leader-container"}}, -1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			podName := cr.Name + "-leader-0"
+			var objects []runtime.Object
+			if tt.containers != nil {
+				objects = append(objects, &corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{Name: podName, Namespace: cr.Namespace},
+					Spec:       corev1.PodSpec{Containers: tt.containers},
+				})
 			}
+			id, pod := getContainerID(t.Context(), k8sClientFake.NewSimpleClientset(objects...), cr, podName)
+			assert.Equal(t, tt.wantID, id)
+			if tt.wantID == -1 {
+				assert.Nil(t, pod)
+				return
+			}
+			require.NotNil(t, pod)
+			assert.Equal(t, podName, pod.Name)
+			assert.Equal(t, cr.Namespace, pod.Namespace)
 		})
 	}
 }
 
+const replicationBacklogInfo = "master_failover_state:no-failover\r\n" +
+	"master_replid:7b634a76ebb7d5f07007f1d5aec8abff8200704e\r\n" +
+	"master_replid2:0000000000000000000000000000000000000000\r\n" +
+	"master_repl_offset:0\r\n" +
+	"second_repl_offset:-1\r\n" +
+	"repl_backlog_active:0\r\n" +
+	"repl_backlog_size:1048576\r\n" +
+	"repl_backlog_first_byte_offset:0\r\n" +
+	"repl_backlog_histlen:0\r\n"
+
 func Test_checkAttachedSlave(t *testing.T) {
 	tests := []struct {
 		name               string
-		podName            string
 		infoReturn         string
 		infoErr            error
 		expectedSlaveCount int
 	}{
 		{
-			name:    "no attached slaves",
-			podName: "pod1",
+			name: "no attached slaves",
 			infoReturn: "# Replication\r\n" +
 				"role:master\r\n" +
 				"connected_slaves:0\r\n" +
-				"master_failover_state:no-failover\r\n" +
-				"master_replid:7b634a76ebb7d5f07007f1d5aec8abff8200704e\r\n" +
-				"master_replid2:0000000000000000000000000000000000000000\r\n" +
-				"master_repl_offset:0\r\n" +
-				"second_repl_offset:-1\r\n" +
-				"repl_backlog_active:0\r\n" +
-				"repl_backlog_size:1048576\r\n" +
-				"repl_backlog_first_byte_offset:0\r\n" +
-				"repl_backlog_histlen:0\r\n",
+				replicationBacklogInfo,
 			expectedSlaveCount: 0,
 		},
 		{
-			name:    "two attached slaves",
-			podName: "pod2",
+			name: "two attached slaves",
 			infoReturn: "# Replication\r\n" +
 				"role:master\r\n" +
 				"connected_slaves:2\r\n" +
-				"master_failover_state:no-failover\r\n" +
-				"master_replid:7b634a76ebb7d5f07007f1d5aec8abff8200704e\r\n" +
-				"master_replid2:0000000000000000000000000000000000000000\r\n" +
-				"master_repl_offset:0\r\n" +
-				"second_repl_offset:-1\r\n" +
-				"repl_backlog_active:0\r\n" +
-				"repl_backlog_size:1048576\r\n" +
-				"repl_backlog_first_byte_offset:0\r\n" +
-				"repl_backlog_histlen:0\r\n",
+				replicationBacklogInfo,
 			expectedSlaveCount: 2,
 		},
 		{
 			name:               "error fetching slave info",
-			podName:            "pod3",
-			infoReturn:         "",
 			infoErr:            redis.ErrClosed,
 			expectedSlaveCount: -1,
 		},
 		{
-			name:    "field not found",
-			podName: "pod2",
+			name: "field not found",
 			infoReturn: "# Replication\r\n" +
 				"role:master\r\n" +
-				"master_failover_state:no-failover\r\n" +
-				"master_replid:7b634a76ebb7d5f07007f1d5aec8abff8200704e\r\n" +
-				"master_replid2:0000000000000000000000000000000000000000\r\n" +
-				"master_repl_offset:0\r\n" +
-				"second_repl_offset:-1\r\n" +
-				"repl_backlog_active:0\r\n" +
-				"repl_backlog_size:1048576\r\n" +
-				"repl_backlog_first_byte_offset:0\r\n" +
-				"repl_backlog_histlen:0\r\n",
-			expectedSlaveCount: 0,
+				replicationBacklogInfo,
+			expectedSlaveCount: -1,
+		},
+		{
+			name:               "negative count",
+			infoReturn:         "connected_slaves:-2\r\n",
+			expectedSlaveCount: -1,
 		},
 	}
 
@@ -1070,11 +667,9 @@ func Test_checkAttachedSlave(t *testing.T) {
 				mock.ExpectInfo("Replication").SetVal(tt.infoReturn)
 			}
 
-			slaveCount := checkAttachedSlave(ctx, client, tt.podName)
+			slaveCount := checkAttachedSlave(ctx, client, "pod")
 			assert.Equal(t, tt.expectedSlaveCount, slaveCount, "Test case: "+tt.name)
-			if err := mock.ExpectationsWereMet(); err != nil {
-				t.Errorf("there were unmet expectations: %s", err)
-			}
+			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
 }
@@ -1134,7 +729,6 @@ func Test_checkRedisServerRole(t *testing.T) {
 		podName        string
 		infoReturn     string
 		infoErr        error
-		shouldFail     bool
 		expectedResult string
 	}{
 		{
@@ -1143,15 +737,7 @@ func Test_checkRedisServerRole(t *testing.T) {
 			infoReturn: "# Replication\r\n" +
 				"role:master\r\n" +
 				"connected_slaves:0\r\n" +
-				"master_failover_state:no-failover\r\n" +
-				"master_replid:7b634a76ebb7d5f07007f1d5aec8abff8200704e\r\n" +
-				"master_replid2:0000000000000000000000000000000000000000\r\n" +
-				"master_repl_offset:0\r\n" +
-				"second_repl_offset:-1\r\n" +
-				"repl_backlog_active:0\r\n" +
-				"repl_backlog_size:1048576\r\n" +
-				"repl_backlog_first_byte_offset:0\r\n" +
-				"repl_backlog_histlen:0\r\n",
+				replicationBacklogInfo,
 			expectedResult: "master",
 		},
 		{
@@ -1160,38 +746,20 @@ func Test_checkRedisServerRole(t *testing.T) {
 			infoReturn: "# Replication\r\n" +
 				"role:slave\r\n" +
 				"connected_slaves:0\r\n" +
-				"master_failover_state:no-failover\r\n" +
-				"master_replid:7b634a76ebb7d5f07007f1d5aec8abff8200704e\r\n" +
-				"master_replid2:0000000000000000000000000000000000000000\r\n" +
-				"master_repl_offset:0\r\n" +
-				"second_repl_offset:-1\r\n" +
-				"repl_backlog_active:0\r\n" +
-				"repl_backlog_size:1048576\r\n" +
-				"repl_backlog_first_byte_offset:0\r\n" +
-				"repl_backlog_histlen:0\r\n",
+				replicationBacklogInfo,
 			expectedResult: "slave",
 		},
 		{
-			name:       "error fetching role info",
-			podName:    "pod3",
-			infoErr:    redis.ErrClosed,
-			shouldFail: true,
+			name:    "error fetching role info",
+			podName: "pod3",
+			infoErr: redis.ErrClosed,
 		},
 		{
 			name:    "field not found",
 			podName: "pod2",
 			infoReturn: "# Replication\r\n" +
 				"connected_slaves:0\r\n" +
-				"master_failover_state:no-failover\r\n" +
-				"master_replid:7b634a76ebb7d5f07007f1d5aec8abff8200704e\r\n" +
-				"master_replid2:0000000000000000000000000000000000000000\r\n" +
-				"master_repl_offset:0\r\n" +
-				"second_repl_offset:-1\r\n" +
-				"repl_backlog_active:0\r\n" +
-				"repl_backlog_size:1048576\r\n" +
-				"repl_backlog_first_byte_offset:0\r\n" +
-				"repl_backlog_histlen:0\r\n",
-			shouldFail: true,
+				replicationBacklogInfo,
 		},
 	}
 
@@ -1207,17 +775,9 @@ func Test_checkRedisServerRole(t *testing.T) {
 			}
 
 			role, err := checkRedisServerRole(ctx, client, tt.podName)
-			if err != nil {
-				assert.Error(t, err)
-			}
-			if tt.shouldFail {
-				assert.Empty(t, role, "Test case: "+tt.name)
-			} else {
-				assert.Equal(t, tt.expectedResult, role, "Test case: "+tt.name)
-			}
-			if err := mock.ExpectationsWereMet(); err != nil {
-				t.Errorf("there were unmet expectations: %s", err)
-			}
+			assert.ErrorIs(t, err, tt.infoErr)
+			assert.Equal(t, tt.expectedResult, role)
+			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
 }
@@ -1280,4 +840,300 @@ e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 127.0.0.1:30001@31001,hostname1 myself,
 			}
 		})
 	}
+}
+
+func TestBootstrapSingleLeaderStopsOnRefusedReset(t *testing.T) {
+	leader, mock := redismock.NewClientMock()
+	mock.ExpectClusterNodes().SetVal("node 127.0.0.1:6379@16379 myself,master - 0 0 0 connected")
+	refused := errors.New("ERR CLUSTER RESET can't be called with master nodes containing keys")
+	mock.ExpectDo("cluster", "reset").SetErr(refused)
+	mock.ExpectFlushAll().SetVal("OK")
+	cr := redisCommandTestCluster("example", 1, nil)
+	err := bootstrapSingleLeader(t.Context(), k8sClientFake.NewSimpleClientset(), cr, leader, failOnSlotAssignment(t))
+	require.ErrorIs(t, err, refused)
+	require.ErrorContains(t, mock.ExpectationsWereMet(), "flushall")
+}
+
+func TestBootstrapSingleLeaderRefusesRecoveredReplica(t *testing.T) {
+	leader, mock := redismock.NewClientMock()
+	mock.ExpectClusterNodes().SetVal("node 127.0.0.1:6379@16379 myself,slave upstream 0 0 0 connected")
+	mock.ExpectDo("cluster", "reset").SetVal("OK")
+	cr := redisCommandTestCluster("example", 1, nil)
+	err := bootstrapSingleLeader(t.Context(), k8sClientFake.NewSimpleClientset(), cr, leader, failOnSlotAssignment(t))
+	require.ErrorContains(t, err, "myself,slave")
+	require.ErrorContains(t, mock.ExpectationsWereMet(), "reset")
+}
+
+func failOnSlotAssignment(t *testing.T) podExecFunc {
+	t.Helper()
+	return func(_ context.Context, _ kubernetes.Interface, _ *rcvb2.RedisCluster, cmd []string, _ string) (string, error) {
+		t.Fatalf("unexpected slot assignment: %v", cmd)
+		return "", nil
+	}
+}
+
+func TestBootstrapSingleLeaderAssignsSlotsAfterReset(t *testing.T) {
+	leader, mock := redismock.NewClientMock()
+	mock.ExpectClusterNodes().SetVal("node 127.0.0.1:6379@16379 myself,master - 0 0 0 connected")
+	mock.ExpectDo("cluster", "reset").SetVal("OK")
+	cr := redisCommandTestCluster("example", 1, ptr.To("v7"))
+	var commands [][]string
+	err := bootstrapSingleLeader(t.Context(), k8sClientFake.NewSimpleClientset(), cr, leader,
+		func(_ context.Context, _ kubernetes.Interface, _ *rcvb2.RedisCluster, cmd []string, _ string) (string, error) {
+			commands = append(commands, cmd)
+			return "OK", nil
+		})
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+	require.Equal(t, [][]string{{"redis-cli", "CLUSTER", "ADDSLOTSRANGE", "0", "16383"}}, commands)
+}
+
+func TestExecuteSingleLeaderAddSlotsNilPort(t *testing.T) {
+	cr := redisCommandTestCluster("example", 1, ptr.To("v7"))
+	cr.Spec.Port = nil
+	var commands [][]string
+	err := executeSingleLeaderAddSlots(t.Context(), k8sClientFake.NewSimpleClientset(), cr,
+		func(_ context.Context, _ kubernetes.Interface, _ *rcvb2.RedisCluster, cmd []string, _ string) (string, error) {
+			commands = append(commands, cmd)
+			return "OK", nil
+		})
+	require.NoError(t, err)
+	require.Equal(t, [][]string{{"redis-cli", "CLUSTER", "ADDSLOTSRANGE", "0", "16383"}}, commands)
+}
+
+func TestParseClusterNodeAddress(t *testing.T) {
+	tests := []struct {
+		name             string
+		field            string
+		expectedIP       string
+		expectedPort     string
+		expectedHostname string
+		expectError      bool
+	}{
+		{
+			name:             "address with an announced hostname",
+			field:            "127.0.0.1:30001@31001,redis-cluster-leader-0.redis-cluster-leader-headless.default.svc.cluster.local",
+			expectedIP:       "127.0.0.1",
+			expectedPort:     "30001",
+			expectedHostname: "redis-cluster-leader-0.redis-cluster-leader-headless.default.svc.cluster.local",
+		},
+		{
+			name:         "address without a hostname",
+			field:        "192.0.2.16:30366@30781",
+			expectedIP:   "192.0.2.16",
+			expectedPort: "30366",
+		},
+		{
+			name:             "address with auxiliary fields after the hostname",
+			field:            "127.0.0.1:6379@16379,redis-cluster-leader-0,shard-id=69bfa0c",
+			expectedIP:       "127.0.0.1",
+			expectedPort:     "6379",
+			expectedHostname: "redis-cluster-leader-0",
+		},
+		{
+			name:         "IPv6 address",
+			field:        "2001:db8::1:6379@16379",
+			expectedIP:   "2001:db8::1",
+			expectedPort: "6379",
+		},
+		{
+			name:        "address without a port",
+			field:       "127.0.0.1",
+			expectError: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			address, err := parseClusterNodeAddress(clusterNodesResponse{"nodeid", tt.field, "master"})
+			if tt.expectError {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.expectedIP, address.ip)
+			assert.Equal(t, tt.expectedPort, address.port)
+			assert.Equal(t, tt.expectedHostname, address.hostname)
+		})
+	}
+
+	t.Run("entry without an address field", func(t *testing.T) {
+		_, err := parseClusterNodeAddress(clusterNodesResponse{"nodeid"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "want at least 2")
+	})
+}
+
+func nodePortTestCluster() *rcvb2.RedisCluster {
+	cr := redisCommandTestCluster("redis-cluster", 1, nil)
+	cr.Spec.KubernetesConfig.Service = &common.ServiceConfig{ServiceType: "NodePort"}
+	return cr
+}
+
+func perPodNodePortService(name string, nodePort int32) *corev1.Service {
+	return &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+		Spec: corev1.ServiceSpec{
+			Type: corev1.ServiceTypeNodePort,
+			Ports: []corev1.ServicePort{
+				{Name: "redis-bus", Port: 16379, NodePort: nodePort + 1000},
+				{Name: "redis-client", Port: 6379, NodePort: nodePort},
+			},
+		},
+	}
+}
+
+func TestClusterNodePodNamer(t *testing.T) {
+	client := k8sClientFake.NewSimpleClientset(
+		perPodNodePortService("redis-cluster-leader-0", 30366),
+		perPodNodePortService("redis-cluster-follower-0", 30445),
+	)
+	namer := newClusterNodePodNamer(client, nodePortTestCluster())
+	node := func(address string) clusterNodesResponse {
+		return clusterNodesResponse{"nodeid", address, "master"}
+	}
+
+	podName, byAddress, err := namer.resolvePod(t.Context(), node("127.0.0.1:30001@31001,redis-cluster-leader-0.headless.default.svc.cluster.local"))
+	require.NoError(t, err)
+	assert.Equal(t, "redis-cluster-leader-0", podName)
+	assert.False(t, byAddress)
+	assert.Empty(t, client.Actions())
+
+	_, _, err = namer.resolvePod(t.Context(), clusterNodesResponse{"f54b90db", ":0@0", "master,noaddr"})
+	require.ErrorContains(t, err, "announces no address")
+	assert.ErrorContains(t, err, "f54b90db")
+	assert.Empty(t, client.Actions())
+
+	for _, tt := range []struct{ address, podName string }{
+		{"192.0.2.16:30445@30199", "redis-cluster-follower-0"},
+		{"192.0.2.99:30366@30781", "redis-cluster-leader-0"},
+	} {
+		podName, byAddress, err := namer.resolvePod(t.Context(), node(tt.address))
+		require.NoError(t, err)
+		assert.Equal(t, tt.podName, podName)
+		assert.True(t, byAddress)
+	}
+	_, _, err = namer.resolvePod(t.Context(), node("192.0.2.16:31999@32999"))
+	require.ErrorContains(t, err, `announces address "192.0.2.16:31999@32999"`)
+	require.Len(t, client.Actions(), 2)
+	for _, action := range client.Actions() {
+		assert.True(t, action.Matches("get", "services"))
+	}
+}
+
+func TestClusterNodePodNamerByPodIP(t *testing.T) {
+	client := k8sClientFake.NewSimpleClientset(newReadyRedisPod("redis-cluster-follower-0", "10.0.0.2"))
+	namer := newClusterNodePodNamer(client, redisCommandTestCluster("redis-cluster", 1, nil))
+	podName, byAddress, err := namer.resolvePod(t.Context(), clusterNodesResponse{"nodeid", "10.0.0.2:6379@16379"})
+	require.NoError(t, err)
+	assert.Equal(t, "redis-cluster-follower-0", podName)
+	assert.True(t, byAddress)
+}
+
+func TestClusterNodePodNamerCachesIndexError(t *testing.T) {
+	client := k8sClientFake.NewSimpleClientset()
+	apiErr := apierrors.NewServiceUnavailable("pod lookup unavailable")
+	client.PrependReactor("get", "pods", func(k8sTesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apiErr
+	})
+	namer := newClusterNodePodNamer(client, redisCommandTestCluster("redis-cluster", 1, nil))
+	for _, node := range []clusterNodesResponse{
+		{"follower-a", "10.0.0.2:6379@16379"},
+		{"follower-b", "10.0.0.3:6379@16379"},
+	} {
+		_, _, err := namer.resolvePod(t.Context(), node)
+		require.ErrorIs(t, err, apiErr)
+		require.Len(t, client.Actions(), 1)
+	}
+	assert.True(t, client.Actions()[0].Matches("get", "pods"))
+}
+
+func TestRepairStaleReplication_nodePortClusterWithoutHostname(t *testing.T) {
+	ctx := context.Background()
+	redisClient, mock := redismock.NewClientMock()
+
+	mock.ExpectClusterNodes().SetVal(`
+e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 192.0.2.16:30366@30781 myself,master - 0 0 1 connected 0-16383
+07c37dfeb235213a872192d90877d0cd55635b91 192.0.2.16:30445@30199 slave e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 0 1426238317239 1 connected
+`)
+
+	followerClient, followerMock := redismock.NewClientMock()
+	followerMock.ExpectDo("cluster", "myid").SetVal("07c37dfeb235213a872192d90877d0cd55635b91")
+	followerMock.ExpectInfo("replication").SetVal(
+		"# Replication\r\nrole:slave\r\nmaster_host:10.130.24.167\r\nmaster_port:6379\r\nmaster_link_status:down\r\n",
+	)
+	followerMock.ExpectClusterReplicate("e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca").SetVal("OK")
+
+	client := k8sClientFake.NewSimpleClientset(
+		perPodNodePortService("redis-cluster-leader-0", 30366),
+		perPodNodePortService("redis-cluster-follower-0", 30445),
+	)
+	namer := newClusterNodePodNamer(client, nodePortTestCluster())
+
+	var repairedPod string
+	repaired, lastError := repairStaleReplication(ctx, redisClient, func(podName string) *redis.Client {
+		repairedPod = podName
+		return followerClient
+	}, namer.resolvePod)
+
+	require.NoError(t, lastError)
+	assert.Equal(t, 1, repaired)
+	assert.Equal(t, "redis-cluster-follower-0", repairedPod)
+	assert.NoError(t, followerMock.ExpectationsWereMet(), "expected CLUSTER REPLICATE on the stale follower")
+}
+
+func TestRepairRejectsReassignedPodIP(t *testing.T) {
+	for _, linkState := range []string{"disconnected", "connected"} {
+		t.Run(linkState, func(t *testing.T) {
+			const oldIP = "10.0.0.2"
+			cr := redisCommandTestCluster("redis-cluster", 2, nil)
+			client := k8sClientFake.NewSimpleClientset(
+				newReadyRedisPod("redis-cluster-follower-0", "10.0.0.3"),
+				newReadyRedisPod("redis-cluster-follower-1", oldIP),
+			)
+			leader, leaderMock := redismock.NewClientMock()
+			leaderMock.ExpectClusterNodes().SetVal("follower-a " + oldIP + ":6379@16379 slave master-a 0 0 1 " + linkState)
+			leaderMock.ExpectClusterMeet(oldIP, "6379").SetVal("OK")
+			followerB, followerMock := redismock.NewClientMock()
+			followerMock.ExpectDo("cluster", "myid").SetVal("follower-b")
+			followerMock.ExpectClusterReplicate("master-a").SetVal("OK")
+			makeClient := func(podName string) *redis.Client {
+				require.Equal(t, "redis-cluster-follower-1", podName)
+				return followerB
+			}
+
+			var err error
+			if linkState == "disconnected" {
+				err = repairDisconnectedNodes(t.Context(), client, cr, leader, makeClient)
+			} else {
+				namer := newClusterNodePodNamer(client, cr)
+				var repaired int
+				repaired, err = repairStaleReplication(t.Context(), leader, makeClient, namer.resolvePod)
+				require.Zero(t, repaired)
+			}
+			require.EqualError(t, err, `CLUSTER MYID returned "follower-b", expected "follower-a"`)
+			assert.ErrorContains(t, leaderMock.ExpectationsWereMet(), "[cluster meet "+oldIP+" 6379]")
+			assert.ErrorContains(t, followerMock.ExpectationsWereMet(), "[cluster replicate master-a]")
+		})
+	}
+}
+
+func TestRepairDisconnectedNodesMatchingID(t *testing.T) {
+	cr := redisCommandTestCluster("redis-cluster", 1, nil)
+	pod := newReadyRedisPod("redis-cluster-follower-0", "10.0.0.2")
+	client := k8sClientFake.NewSimpleClientset(pod)
+	leader, leaderMock := redismock.NewClientMock()
+	leaderMock.ExpectClusterNodes().SetVal("follower-a 10.0.0.2:6379@16379 slave master-a 0 0 1 disconnected")
+	leaderMock.ExpectClusterMeet(pod.Status.PodIP, "6379").SetVal("OK")
+	follower, followerMock := redismock.NewClientMock()
+	followerMock.ExpectDo("cluster", "myid").SetVal("follower-a\r\n")
+	followerMock.ExpectClusterReplicate("master-a").SetVal("OK")
+
+	err := repairDisconnectedNodes(t.Context(), client, cr, leader, func(podName string) *redis.Client {
+		require.Equal(t, pod.Name, podName)
+		return follower
+	})
+	require.NoError(t, err)
+	require.NoError(t, leaderMock.ExpectationsWereMet())
+	require.NoError(t, followerMock.ExpectationsWereMet())
 }

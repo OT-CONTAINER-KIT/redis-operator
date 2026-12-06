@@ -214,9 +214,11 @@ env: []
   #   value: "value1"
 
 pdb:
+  # -- Enable the PodDisruptionBudget. Set either minAvailable or maxUnavailable, including 0.
+  # If neither key is specified, minAvailable defaults to 1.
   enabled: false
-  minAvailable: 1
-  maxUnavailable: null
+  # minAvailable: 2
+  # maxUnavailable: 1
 
 podManagementPolicy: OrderedReady
 
@@ -300,3 +302,10 @@ sentinel:
   terminationGracePeriodSeconds:
   # -- ServiceAccount name for Sentinel pods.
   serviceAccountName: ""
+  pdb:
+    # -- Create a PodDisruptionBudget for the Sentinel pods. The top-level `pdb` covers only the Redis pods.
+    enabled: false
+    # -- Minimum number of Sentinel pods that must stay available. With neither this nor maxUnavailable set, a majority of the Sentinels.
+    minAvailable:
+    # -- Maximum number of Sentinel pods that can be unavailable. Takes precedence over minAvailable.
+    maxUnavailable:
