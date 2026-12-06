@@ -106,8 +106,14 @@ spec:
   {{- if .Values.pdb.enabled }}
   pdb:
     enabled: {{ .Values.pdb.enabled }}
-    minAvailable: {{ .Values.pdb.minAvailable }}
-    maxUnavailable: {{ .Values.pdb.maxUnavailable }}
+    {{- if and (not (hasKey .Values.pdb "minAvailable")) (kindIs "invalid" .Values.pdb.maxUnavailable) }}
+    minAvailable: 1
+    {{- end }}
+    {{- range $key, $value := pick .Values.pdb "minAvailable" "maxUnavailable" }}
+    {{- if not (kindIs "invalid" $value) }}
+    {{ $key }}: {{ $value }}
+    {{- end }}
+    {{- end }}
   {{- end }}
   {{- with .Values.livenessProbe }}
   livenessProbe:
