@@ -1315,8 +1315,8 @@ func (f *fakeChecker) GetPassword(context.Context, string, *commonapi.ExistingPa
 	return "", nil
 }
 
-func (f *fakeChecker) CheckClusterSlotsAssigned(context.Context, *rcvb2.RedisCluster) (bool, error) {
-	return true, nil
+func (f *fakeChecker) GetClusterSlotsAssigned(context.Context, *rcvb2.RedisCluster) (int, error) {
+	return 16384, nil
 }
 
 func (f *fakeChecker) GetReplicationKeyCounts(_ context.Context, _ *rrvb2.RedisReplication, pods []string) (map[string]int64, error) {

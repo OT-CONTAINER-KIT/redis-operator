@@ -18,6 +18,7 @@ package rediscluster
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"time"
 
@@ -136,10 +137,27 @@ func (r *Reconciler) shouldScaleUpExistingCluster(ctx context.Context, instance 
 	if leaderCount > 2 {
 		return true, nil
 	}
-	if leaderCount == 0 {
-		return false, nil
+	formed, err := r.clusterHasFullSlotCoverage(ctx, instance)
+	if formed && leaderCount == 0 {
+		return false, fmt.Errorf("refusing cluster creation: all slots are assigned but no leaders are visible")
 	}
-	return r.Checker.CheckClusterSlotsAssigned(ctx, instance)
+	return formed, err
+}
+
+func (r *Reconciler) clusterHasFullSlotCoverage(ctx context.Context, instance *rcvb2.RedisCluster) (bool, error) {
+	slots, err := r.Checker.GetClusterSlotsAssigned(ctx, instance)
+	if err != nil {
+		return false, err
+	}
+	const totalSlots = 16384
+	switch slots {
+	case totalSlots:
+		return true, nil
+	case 0:
+		return false, nil
+	default:
+		return false, fmt.Errorf("refusing cluster creation with %d of %d slots assigned", slots, totalSlots)
+	}
 }
 
 func (r *Reconciler) updateStatus(ctx context.Context, rc *rcvb2.RedisCluster, status rcvb2.RedisClusterStatus) (ctrl.Result, error) {

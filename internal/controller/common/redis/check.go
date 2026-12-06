@@ -3,6 +3,7 @@ package redis
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 
 	commonapi "github.com/OT-CONTAINER-KIT/redis-operator/api/common/v1beta2"
@@ -24,7 +25,7 @@ type Checker interface {
 	GetMasterFromReplication(ctx context.Context, rr *rr.RedisReplication) (corev1.Pod, error)
 	GetReplicationKeyCounts(ctx context.Context, rr *rr.RedisReplication, podNames []string) (map[string]int64, error)
 	GetPassword(ctx context.Context, ns string, secret *commonapi.ExistingPasswordSecret) (string, error)
-	CheckClusterSlotsAssigned(ctx context.Context, cr *rcvb2.RedisCluster) (bool, error)
+	GetClusterSlotsAssigned(ctx context.Context, cr *rcvb2.RedisCluster) (int, error)
 	GetSentinelElectedMaster(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rr.RedisReplication) (corev1.Pod, error)
 }
 
@@ -145,29 +146,30 @@ func (c *checker) GetReplicationKeyCounts(ctx context.Context, rr *rr.RedisRepli
 	return keyCounts, ctx.Err()
 }
 
-// CheckClusterSlotsAssigned verifies if all Redis cluster slots (16384 total) are properly assigned
-func (c *checker) CheckClusterSlotsAssigned(ctx context.Context, cr *rcvb2.RedisCluster) (bool, error) {
+// GetClusterSlotsAssigned returns the slot coverage reported by leader-0.
+func (c *checker) GetClusterSlotsAssigned(ctx context.Context, cr *rcvb2.RedisCluster) (int, error) {
 	leaderPodName := cr.Name + "-leader-0"
 	pod, err := c.k8s.CoreV1().Pods(cr.Namespace).Get(ctx, leaderPodName, metav1.GetOptions{})
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 
 	password, err := c.GetPassword(ctx, cr.Namespace, cr.Spec.KubernetesConfig.ExistingPasswordSecret)
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 
-	connInfo, err := createConnectionInfo(ctx, *pod, password, cr.Spec.TLS, c.k8s, cr.Namespace, "6379")
+	connInfo, err := createConnectionInfo(ctx, *pod, password, cr.Spec.TLS, c.k8s, cr.Namespace, strconv.Itoa(ptr.Deref(cr.Spec.Port, 6379)))
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 	clusterStatus, err := c.redis.Connect(connInfo).GetClusterInfo(ctx)
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 
-	allAssigned := clusterStatus.SlotsAssigned == 16384
-
-	return allAssigned, nil
+	if clusterStatus == nil {
+		return 0, errors.New("missing Redis cluster slot information")
+	}
+	return clusterStatus.SlotsAssigned, nil
 }

@@ -28,12 +28,12 @@ import (
 
 type fakeChecker struct {
 	redis.Checker
-	slotsAssigned bool
+	slotsAssigned int
 	err           error
 	called        bool
 }
 
-func (f *fakeChecker) CheckClusterSlotsAssigned(ctx context.Context, cr *rcvb2.RedisCluster) (bool, error) {
+func (f *fakeChecker) GetClusterSlotsAssigned(ctx context.Context, cr *rcvb2.RedisCluster) (int, error) {
 	f.called = true
 	return f.slotsAssigned, f.err
 }
@@ -42,50 +42,17 @@ func TestShouldScaleUpExistingCluster(t *testing.T) {
 	tests := []struct {
 		name           string
 		leaderCount    int32
-		slotsAssigned  bool
+		slotsAssigned  int
 		checkErr       error
 		wantScaleUp    bool
-		wantErr        bool
 		wantCheckerHit bool
 	}{
-		{
-			name:           "formed single-node cluster scales up via add-node (issue #1521)",
-			leaderCount:    1,
-			slotsAssigned:  true,
-			wantScaleUp:    true,
-			wantCheckerHit: true,
-		},
-		{
-			name:           "fresh nodes without assigned slots fall back to cluster creation",
-			leaderCount:    1,
-			slotsAssigned:  false,
-			wantScaleUp:    false,
-			wantCheckerHit: true,
-		},
-		{
-			name:           "formed two-leader cluster scales up via add-node",
-			leaderCount:    2,
-			slotsAssigned:  true,
-			wantScaleUp:    true,
-			wantCheckerHit: true,
-		},
-		{
-			name:        "no leaders means initial creation, slot check skipped",
-			leaderCount: 0,
-			wantScaleUp: false,
-		},
-		{
-			name:        "more than two leaders is always a formed cluster, slot check skipped",
-			leaderCount: 3,
-			wantScaleUp: true,
-		},
-		{
-			name:           "slot check error is propagated",
-			leaderCount:    1,
-			checkErr:       errors.New("connection refused"),
-			wantErr:        true,
-			wantCheckerHit: true,
-		},
+		{name: "formed single leader scales up", leaderCount: 1, slotsAssigned: 16384, wantScaleUp: true, wantCheckerHit: true},
+		{name: "fresh single leader", leaderCount: 1, wantCheckerHit: true},
+		{name: "formed two leaders scale up", leaderCount: 2, slotsAssigned: 16384, wantScaleUp: true, wantCheckerHit: true},
+		{name: "no leaders", wantCheckerHit: true},
+		{name: "three leaders already formed", leaderCount: 3, wantScaleUp: true},
+		{name: "slot check error", leaderCount: 1, checkErr: errors.New("connection refused"), wantCheckerHit: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -94,12 +61,8 @@ func TestShouldScaleUpExistingCluster(t *testing.T) {
 
 			scaleUp, err := r.shouldScaleUpExistingCluster(context.Background(), &rcvb2.RedisCluster{}, tt.leaderCount)
 
-			if tt.wantErr {
-				assert.Error(t, err)
-			} else {
-				assert.NoError(t, err)
-				assert.Equal(t, tt.wantScaleUp, scaleUp)
-			}
+			assert.ErrorIs(t, err, tt.checkErr)
+			assert.Equal(t, tt.wantScaleUp, scaleUp)
 			assert.Equal(t, tt.wantCheckerHit, checker.called)
 		})
 	}
@@ -248,16 +211,58 @@ func TestReconcileRetriesWhenClusterTopologyIsUnavailable(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "example-leader-0", Namespace: instance.Namespace},
 		Status:     corev1.PodStatus{PodIP: addr.IP.String()},
 	}
-	r := &Reconciler{
-		Client:      clientfake.NewClientBuilder().WithScheme(scheme).WithObjects(instance).Build(),
-		StatefulSet: &fakeStatefulSet{replicas: 1, ready: true},
-		K8sClient:   k8sfake.NewSimpleClientset(leader),
-		Checker:     &fakeChecker{slotsAssigned: true},
-		Recorder:    record.NewFakeRecorder(10),
-	}
+	for _, tt := range []struct {
+		name      string
+		slots     int
+		wantError string
+	}{
+		{"bootstrap probes the leader before reset", 0, "bootstrapping example-leader-0: checking topology before CLUSTER RESET"},
+		{"formed cluster checks membership", 16384, "failed to get Redis cluster topology"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := &Reconciler{
+				Client:      clientfake.NewClientBuilder().WithScheme(scheme).WithObjects(instance).Build(),
+				StatefulSet: &fakeStatefulSet{replicas: 1, ready: true},
+				K8sClient:   k8sfake.NewSimpleClientset(leader),
+				Checker:     &fakeChecker{slotsAssigned: tt.slots},
+				Recorder:    record.NewFakeRecorder(10),
+			}
 
-	_, err := r.Reconcile(t.Context(), ctrl.Request{
-		NamespacedName: types.NamespacedName{Name: instance.Name, Namespace: instance.Namespace},
-	})
-	require.ErrorContains(t, err, "failed to get Redis cluster topology")
+			_, err := r.Reconcile(t.Context(), ctrl.Request{
+				NamespacedName: types.NamespacedName{Name: instance.Name, Namespace: instance.Namespace},
+			})
+			require.ErrorContains(t, err, tt.wantError)
+		})
+	}
+}
+
+func TestMembershipRefusesPartialSlotCoverage(t *testing.T) {
+	cr := &rcvb2.RedisCluster{Spec: rcvb2.RedisClusterSpec{ClusterSize: ptr.To(int32(1))}}
+	r := &Reconciler{Checker: &fakeChecker{slotsAssigned: 8192}}
+	_, err := r.reconcileMembership(t.Context(), cr)
+	require.ErrorContains(t, err, "8192 of 16384 slots assigned")
+
+	cr.Spec.ClusterSize = ptr.To(int32(3))
+	_, err = r.reconcileLeaderMembership(t.Context(), cr, 2, 3)
+	require.ErrorContains(t, err, "8192 of 16384 slots assigned")
+}
+
+func TestBootstrapRefusesFullyAssignedSlotsWithNoVisibleLeaders(t *testing.T) {
+	cr := &rcvb2.RedisCluster{Spec: rcvb2.RedisClusterSpec{ClusterSize: ptr.To(int32(3))}}
+	r := &Reconciler{Checker: &fakeChecker{slotsAssigned: 16384}}
+	_, err := r.reconcileLeaderMembership(t.Context(), cr, 0, 3)
+	require.ErrorContains(t, err, "all slots are assigned but no leaders are visible")
+}
+
+func TestBootstrapPropagatesCreationError(t *testing.T) {
+	cr := &rcvb2.RedisCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "example", Namespace: "default"},
+		Spec: rcvb2.RedisClusterSpec{
+			ClusterSize: ptr.To(int32(3)), ClusterVersion: ptr.To("v7"), Port: ptr.To(6379),
+			KubernetesConfig: commonapi.KubernetesConfig{ExistingPasswordSecret: &commonapi.ExistingPasswordSecret{Name: ptr.To("redis-auth"), Key: ptr.To("password")}},
+		},
+	}
+	r := &Reconciler{Checker: &fakeChecker{}, K8sClient: k8sfake.NewSimpleClientset()}
+	_, err := r.reconcileLeaderMembership(t.Context(), cr, 1, 3)
+	require.ErrorContains(t, err, "error checking pod authentication config")
 }

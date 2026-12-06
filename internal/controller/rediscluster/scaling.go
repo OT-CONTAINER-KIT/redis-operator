@@ -107,16 +107,22 @@ func (r *Reconciler) removeShard(ctx context.Context, instance *rcvb2.RedisClust
 	return nil
 }
 
+func (r *Reconciler) bootstrapCluster(ctx context.Context, instance *rcvb2.RedisCluster) (ctrl.Result, error) {
+	if err := k8sutils.ExecuteRedisClusterCommand(ctx, r.K8sClient, instance); err != nil {
+		return intctrlutil.RequeueE(ctx, err, "failed to bootstrap Redis cluster")
+	}
+	return intctrlutil.RequeueAfter(ctx, 10*time.Second, "waiting for Redis cluster bootstrap to converge")
+}
+
 func (r *Reconciler) reconcileMembership(ctx context.Context, instance *rcvb2.RedisCluster) (ctrl.Result, error) {
 	leaderReplicas := instance.Spec.GetReplicaCounts("leader")
 	if leaderReplicas == 1 {
-		slotsAssigned, err := r.Checker.CheckClusterSlotsAssigned(ctx, instance)
+		formed, err := r.clusterHasFullSlotCoverage(ctx, instance)
 		if err != nil {
-			return intctrlutil.RequeueE(ctx, err, "failed to get cluster slots")
+			return intctrlutil.RequeueE(ctx, err, "failed to determine whether to bootstrap Redis cluster")
 		}
-		if !slotsAssigned {
-			log.FromContext(ctx).Info("Start creating a single-node redis cluster")
-			k8sutils.ExecuteRedisClusterCommand(ctx, r.K8sClient, instance)
+		if !formed {
+			return r.bootstrapCluster(ctx, instance)
 		}
 	}
 	nc, err := k8sutils.CheckRedisNodeCount(ctx, r.K8sClient, instance, "")
@@ -128,7 +134,7 @@ func (r *Reconciler) reconcileMembership(ctx context.Context, instance *rcvb2.Re
 		log.FromContext(ctx).Info("Number of Redis nodes match desired")
 		return intctrlutil.Reconciled()
 	}
-	log.FromContext(ctx).Info("Creating redis cluster by executing cluster creation commands")
+	log.FromContext(ctx).Info("Reconciling Redis cluster membership", "Current.Count", nc, "Desired.Count", totalReplicas)
 	leaderCount, err := k8sutils.CheckRedisNodeCount(ctx, r.K8sClient, instance, "leader")
 	if err != nil {
 		return intctrlutil.RequeueE(ctx, err, "failed to count Redis cluster leaders")
@@ -156,9 +162,7 @@ func (r *Reconciler) reconcileLeaderMembership(ctx context.Context, instance *rc
 		return intctrlutil.RequeueE(ctx, err, "failed to determine whether an existing cluster is being scaled up")
 	}
 	if !scaleUp {
-		logger.Info("Creating cluster", "Current.Leaders", leaderCount, "Desired.Leaders", leaderReplicas)
-		k8sutils.ExecuteRedisClusterCommand(ctx, r.K8sClient, instance)
-		return intctrlutil.Reconciled()
+		return r.bootstrapCluster(ctx, instance)
 	}
 	logger.Info("Scaling up existing cluster", "Current.Leaders", leaderCount, "Desired.Leaders", leaderReplicas)
 	if err := k8sutils.FixRedisCluster(ctx, r.K8sClient, instance); err != nil {
