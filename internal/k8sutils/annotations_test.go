@@ -272,10 +272,6 @@ func TestStatefulSetSettlesAfterPVCResize(t *testing.T) {
 				Spec: rvb2.RedisSpec{
 					KubernetesConfig: commonapi.KubernetesConfig{
 						Image: "redis:latest",
-						// Otherwise the recreate annotation is also copied into the
-						// volume claim templates. Turning recreation on would then
-						// change them, and a real API server rejects that update.
-						IgnoreAnnotations: []string{common.AnnotationKeyRecreateStatefulset},
 					},
 					Storage: &commonapi.Storage{
 						VolumeClaimTemplate: corev1.PersistentVolumeClaim{
@@ -308,6 +304,7 @@ func TestStatefulSetSettlesAfterPVCResize(t *testing.T) {
 
 		live := getLive(t, cl, statefulSetResource, "test").(*appsv1.StatefulSet)
 		require.Equal(t, templates, live.Spec.VolumeClaimTemplates)
+		require.NotContains(t, live.Spec.VolumeClaimTemplates[0].Annotations, common.AnnotationKeyRecreateStatefulset)
 		require.Equal(t, strconv.FormatInt(resized.Value(), 10), live.Annotations["storageCapacity"])
 	}
 

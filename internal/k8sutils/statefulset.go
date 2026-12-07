@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"github.com/pkg/errors"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
@@ -220,15 +222,7 @@ func patchStatefulSet(ctx context.Context, storedStateful, newStateful *appsv1.S
 		return err
 	}
 
-	// Since PodManagementPolicy is immutable, revert to the stored value if we
-	// are not recreating the StatefulSet, otherwise the API server would reject
-	// the update.
-	if !recreateStatefulSet && newStateful.Spec.PodManagementPolicy != storedStateful.Spec.PodManagementPolicy {
-		if newStateful.Spec.PodManagementPolicy != "" {
-			log.FromContext(ctx).V(1).Info("PodManagementPolicy change is being ignored because the field is immutable. Consider enabling recreating the statefulset option.")
-		}
-		newStateful.Spec.PodManagementPolicy = storedStateful.Spec.PodManagementPolicy
-	}
+	preserveImmutableStatefulSetFields(ctx, storedStateful, newStateful, recreateStatefulSet)
 
 	// Calculate the patch between the stored and new objects, ignoring immutable or unnecessary fields.
 	patchResult, err := patch.DefaultPatchMaker.Calculate(storedStateful, newStateful,
@@ -258,6 +252,30 @@ func patchStatefulSet(ctx context.Context, storedStateful, newStateful *appsv1.S
 	return updateStatefulSet(ctx, cl, namespace, newStateful, recreateStatefulSet, deletePropagation)
 }
 
+func preserveImmutableStatefulSetFields(ctx context.Context, stored, desired *appsv1.StatefulSet, recreate bool) {
+	if desired.Spec.RevisionHistoryLimit == nil && stored.Spec.RevisionHistoryLimit != nil {
+		desired.Spec.RevisionHistoryLimit = ptr.To(*stored.Spec.RevisionHistoryLimit)
+	}
+	if recreate {
+		return
+	}
+	logger := log.FromContext(ctx).V(1)
+	if stored.Spec.Selector != nil && !equality.Semantic.DeepEqual(desired.Spec.Selector, stored.Spec.Selector) {
+		logger.Info("Preserving the immutable StatefulSet selector")
+		desired.Spec.Selector = stored.Spec.Selector.DeepCopy()
+	}
+	if stored.Spec.ServiceName != "" && desired.Spec.ServiceName != stored.Spec.ServiceName {
+		logger.Info("Preserving the immutable StatefulSet service name")
+		desired.Spec.ServiceName = stored.Spec.ServiceName
+	}
+	if desired.Spec.PodManagementPolicy != stored.Spec.PodManagementPolicy {
+		if desired.Spec.PodManagementPolicy != "" {
+			logger.Info("PodManagementPolicy change is being ignored because the field is immutable. Consider enabling recreating the statefulset option.")
+		}
+		desired.Spec.PodManagementPolicy = stored.Spec.PodManagementPolicy
+	}
+}
+
 func reconcileVolumeClaimTemplates(ctx context.Context, cl kubernetes.Interface, stored, desired *appsv1.StatefulSet, recreate bool) (bool, error) {
 	if !hasVolumeClaimTemplates(desired, stored) {
 		return false, nil
@@ -276,6 +294,15 @@ func reconcileVolumeClaimTemplates(ctx context.Context, cl kubernetes.Interface,
 		desired.Spec.VolumeClaimTemplates = stored.Spec.VolumeClaimTemplates
 		if changed {
 			log.FromContext(ctx).V(1).Info("VolumeClaimTemplate change is being ignored because the field is immutable. Consider enabling recreating the statefulset option.")
+		}
+		return changed, nil
+	}
+	for i, claim := range desired.Spec.VolumeClaimTemplates {
+		for _, storedClaim := range stored.Spec.VolumeClaimTemplates {
+			if claim.Name == storedClaim.Name && equality.Semantic.DeepEqual(claim.Spec, storedClaim.Spec) {
+				desired.Spec.VolumeClaimTemplates[i] = *storedClaim.DeepCopy()
+				break
+			}
 		}
 	}
 	return changed, nil
@@ -365,11 +392,11 @@ func generateStatefulSetsDef(stsMeta metav1.ObjectMeta, params statefulSetParame
 func statefulSetClaimTemplates(stsMeta metav1.ObjectMeta, params statefulSetParameters, persistence *bool) []corev1.PersistentVolumeClaim {
 	var templates []corev1.PersistentVolumeClaim
 	if persistence != nil && params.ClusterMode && params.NodeConfVolume {
-		templates = append(templates, createPVCTemplate("node-conf", stsMeta, params.NodeConfPersistentVolumeClaim))
+		templates = append(templates, createPVCTemplate("node-conf", stsMeta, params.NodeConfPersistentVolumeClaim, params.IgnoreAnnotations))
 	}
 	if ptr.Deref(persistence, false) {
 		pvcTplName := util.CoalesceEnv1(common.EnvOperatorSTSPVCTemplateName, stsMeta.GetName())
-		templates = append(templates, createPVCTemplate(pvcTplName, stsMeta, params.PersistentVolumeClaim))
+		templates = append(templates, createPVCTemplate(pvcTplName, stsMeta, params.PersistentVolumeClaim, params.IgnoreAnnotations))
 	}
 	return templates
 }
@@ -472,13 +499,13 @@ func computeConfigMapChecksum(cm *corev1.ConfigMap) string {
 }
 
 // createPVCTemplate will create the persistent volume claim template
-func createPVCTemplate(volumeName string, stsMeta metav1.ObjectMeta, storageSpec corev1.PersistentVolumeClaim) corev1.PersistentVolumeClaim {
+func createPVCTemplate(volumeName string, stsMeta metav1.ObjectMeta, storageSpec corev1.PersistentVolumeClaim, ignoreAnnotations []string) corev1.PersistentVolumeClaim {
 	pvcTemplate := storageSpec
 	pvcTemplate.CreationTimestamp = metav1.Time{}
 	pvcTemplate.Name = volumeName
 	pvcTemplate.Labels = stsMeta.GetLabels()
-	// We want the same annotation as the StatefulSet here
-	pvcTemplate.Annotations = generateStatefulSetsAnots(stsMeta, nil)
+	excluded := append(slices.Clone(ignoreAnnotations), common.AnnotationKeyRecreateStatefulset, common.AnnotationKeyRecreateStatefulsetStrategy)
+	pvcTemplate.Annotations = generateStatefulSetsAnots(stsMeta, excluded)
 	if storageSpec.Spec.AccessModes == nil {
 		pvcTemplate.Spec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}
 	} else {
