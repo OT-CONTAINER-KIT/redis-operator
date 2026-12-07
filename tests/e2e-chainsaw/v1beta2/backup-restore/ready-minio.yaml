@@ -1,0 +1,21 @@
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: minio
+status:
+  readyReplicas: 1
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: create-bucket
+status:
+  succeeded: 1
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: mc
+status:
+  phase: Running

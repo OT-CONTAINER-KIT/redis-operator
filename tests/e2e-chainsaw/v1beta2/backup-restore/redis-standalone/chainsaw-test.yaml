@@ -1,0 +1,214 @@
+---
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+# Back up a standalone Redis to MinIO, destroy it with its volume, recreate it
+# empty, refuse a corrupted archive, restore the real one, and check every key.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: backup-restore-redis-standalone
+  labels:
+    e2e.redis.opstreelabs.in/scope: backup
+spec:
+  steps:
+    - name: Start MinIO
+      try:
+        - apply:
+            file: ../secrets.yaml
+        - apply:
+            file: ../minio.yaml
+        - assert:
+            file: ../ready-minio.yaml
+
+    - name: Install Redis
+      try:
+        - apply:
+            file: standalone.yaml
+        - assert:
+            file: ready-standalone.yaml
+
+    - name: Seed data
+      try:
+        - script:
+            shell: bash
+            timeout: 2m
+            content: |
+              set -euo pipefail
+              cli() { kubectl -n "$NAMESPACE" exec -i redis-standalone-0 -c redis-standalone -- redis-cli "$@" | tr -d '\r'; }
+              {
+                for i in $(seq 1 1000); do echo "SET k:$i v-$i"; done
+                echo "HSET h f1 v1 f2 v2"
+                echo "RPUSH l a b c"
+                echo "SADD s x y"
+                echo "ZADD z 1 one 2 two"
+                echo "SET canary ORIGINAL"
+              } | cli --pipe >/dev/null
+              cli -n 3 SET db3key three >/dev/null
+              echo "seeded db0=$(cli DBSIZE) db3=$(cli -n 3 DBSIZE)"
+            check:
+              (contains($stdout, 'seeded db0=1005 db3=1')): true
+
+    - name: Back up
+      try:
+        - apply:
+            file: backup.yaml
+        - assert:
+            timeout: 5m
+            file: backup-completed.yaml
+
+    - name: Validate the archive in MinIO
+      try:
+        - script:
+            shell: bash
+            timeout: 1m
+            content: ../check-archive.sh standalone-backup Redis 1
+            check:
+              (contains($stdout, 'archive ok')): true
+              # Both databases counted; nothing changed during the snapshot, so exact.
+              (contains($stdout, 'shard-0 pod=redis-standalone-0 keys=1006 exact=true')): true
+
+    - name: Destroy Redis and its volume
+      try:
+        - delete:
+            ref:
+              apiVersion: redis.redis.opstreelabs.in/v1beta2
+              kind: Redis
+              name: redis-standalone
+        - delete:
+            timeout: 3m
+            ref:
+              apiVersion: v1
+              kind: PersistentVolumeClaim
+              labels:
+                redis_setup_type: standalone
+
+    - name: Recreate it empty
+      try:
+        - apply:
+            file: standalone.yaml
+        - assert:
+            file: ready-standalone.yaml
+        - script:
+            shell: bash
+            timeout: 1m
+            content: |
+              cli() { kubectl -n "$NAMESPACE" exec redis-standalone-0 -c redis-standalone -- redis-cli "$@" | tr -d '\r'; }
+              echo "db0=$(cli DBSIZE) db3=$(cli -n 3 DBSIZE)"
+            check:
+              (contains($stdout, 'db0=0 db3=0')): true
+
+    - name: Refuse a corrupted archive without touching the target
+      try:
+        - script:
+            shell: bash
+            timeout: 2m
+            content: |
+              set -euo pipefail
+              mc() { kubectl -n "$NAMESPACE" exec mc -- mc "$@"; }
+              src=local/$(kubectl -n "$NAMESPACE" get redisbackup standalone-backup -o jsonpath='{.status.backupLocation}' | sed 's#^s3://##')
+              bad=local/redis-backups/backups/redis-standalone/corrupt
+              mc cp -r "$src/" "$bad/" >/dev/null
+              base=$(mc cat "$bad/manifest.json" | jq -r '.files | keys[] | select(endswith(".base.rdb"))')
+              mc rm "$bad/$base" >/dev/null
+              echo "removed $base"
+            check:
+              (contains($stdout, 'removed shard-0/data/appendonlydir/')): true
+        - apply:
+            file: restore.yaml
+            bindings:
+              - name: name
+                value: restore-corrupt
+              - name: location
+                value: s3://redis-backups/backups/redis-standalone/corrupt
+        - assert:
+            timeout: 3m
+            file: corrupt-restore-failed.yaml
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: StatefulSet
+              metadata:
+                name: redis-standalone
+              spec:
+                replicas: 1
+              status:
+                readyReplicas: 1
+        - script:
+            shell: bash
+            timeout: 1m
+            content: |
+              kubectl -n "$NAMESPACE" get redis redis-standalone -o jsonpath='{.metadata.annotations}'
+            check:
+              (contains($stdout, 'skip-reconcile')): false
+
+    - name: Restore
+      try:
+        - script:
+            shell: bash
+            timeout: 30s
+            content: kubectl -n "$NAMESPACE" get redisbackup standalone-backup -o jsonpath='{.status.backupLocation}'
+            outputs:
+              - name: location
+                value: ($stdout)
+        - apply:
+            file: restore.yaml
+            bindings:
+              - name: name
+                value: restore
+        - assert:
+            timeout: 10m
+            resource:
+              apiVersion: redis.redis.opstreelabs.in/v1alpha1
+              kind: RedisRestore
+              metadata:
+                name: restore
+              status:
+                phase: Completed
+
+    - name: Verify every key came back
+      try:
+        - script:
+            shell: bash
+            timeout: 2m
+            content: |
+              set -euo pipefail
+              cli() { kubectl -n "$NAMESPACE" exec -i redis-standalone-0 -c redis-standalone -- redis-cli "$@" | tr -d '\r'; }
+              wrong=$(for i in $(seq 1 1000); do echo "GET k:$i"; done | cli | awk '$0 != "v-" NR' | wc -l)
+              echo "wrong=$wrong"
+              echo "db0=$(cli DBSIZE) db3=$(cli -n 3 DBSIZE)"
+              echo "hash=$(cli HGETALL h | tr '\n' ' ')"
+              echo "list=$(cli LRANGE l 0 -1 | tr '\n' ' ')"
+              echo "set=$(cli SMEMBERS s | sort | tr '\n' ' ')"
+              echo "zset=$(cli ZRANGE z 0 -1 WITHSCORES | tr '\n' ' ')"
+              echo "canary=$(cli GET canary) db3key=$(cli -n 3 GET db3key)"
+              echo "appendonly=$(cli CONFIG GET appendonly | tail -1)"
+              echo "annotations=$(kubectl -n "$NAMESPACE" get redis redis-standalone -o jsonpath='{.metadata.annotations}')"
+            check:
+              (contains($stdout, 'wrong=0')): true
+              (contains($stdout, 'db0=1005 db3=1')): true
+              (contains($stdout, 'hash=f1 v1 f2 v2 ')): true
+              (contains($stdout, 'list=a b c ')): true
+              (contains($stdout, 'set=x y ')): true
+              (contains($stdout, 'zset=one 1 two 2 ')): true
+              (contains($stdout, 'canary=ORIGINAL db3key=three')): true
+              (contains($stdout, 'appendonly=yes')): true
+              (contains($stdout, 'skip-reconcile')): false
+
+    - name: Deleting the backup removes its objects
+      try:
+        - delete:
+            ref:
+              apiVersion: redis.redis.opstreelabs.in/v1alpha1
+              kind: RedisBackup
+              name: standalone-backup
+        - script:
+            shell: bash
+            timeout: 2m
+            content: |
+              for _ in $(seq 1 30); do
+                if ! kubectl -n "$NAMESPACE" exec mc -- mc ls -r local/redis-backups/backups/redis-standalone/ | grep -q standalone-backup-; then
+                  echo "objects deleted"; exit 0
+                fi
+                sleep 2
+              done
+            check:
+              (contains($stdout, 'objects deleted')): true

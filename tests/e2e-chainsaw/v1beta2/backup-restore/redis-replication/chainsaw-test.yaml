@@ -1,0 +1,220 @@
+---
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+# Fail the master over with Sentinel, back up (it must read the real master),
+# destroy the replication with its volumes, recreate it empty and restore.
+# pod-0 must come back as master with both replicas synced, and the embedded
+# sentinels must follow it.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: backup-restore-redis-replication
+  labels:
+    e2e.redis.opstreelabs.in/scope: backup
+spec:
+  steps:
+    - name: Start MinIO
+      try:
+        - apply:
+            file: ../secrets.yaml
+        - apply:
+            file: ../minio.yaml
+        - assert:
+            file: ../ready-minio.yaml
+
+    - name: Install the replication
+      try:
+        - apply:
+            file: replication.yaml
+        - assert:
+            timeout: 6m
+            file: ready-replication.yaml
+
+    - name: Seed data
+      try:
+        - script:
+            shell: bash
+            timeout: 3m
+            content: |
+              set -euo pipefail
+              cli() { kubectl -n "$NAMESPACE" exec -i "$1" -c redis-replication -- redis-cli "${@:2}" | tr -d '\r'; }
+              { for i in $(seq 1 1999); do echo "SET k:$i v-$i"; done; echo "SET canary ORIGINAL"; } |
+                cli redis-replication-0 --pipe >/dev/null
+              for _ in $(seq 1 60); do
+                [ "$(cli redis-replication-1 DBSIZE)" = 2000 ] && [ "$(cli redis-replication-2 DBSIZE)" = 2000 ] && break
+                sleep 2
+              done
+              for i in 0 1 2; do echo "pod-$i keys=$(cli redis-replication-$i DBSIZE)"; done
+            check:
+              (contains($stdout, 'pod-0 keys=2000')): true
+              (contains($stdout, 'pod-1 keys=2000')): true
+              (contains($stdout, 'pod-2 keys=2000')): true
+
+    - name: Fail the master over
+      try:
+        - script:
+            shell: bash
+            timeout: 4m
+            content: |
+              set -euo pipefail
+              info() { kubectl -n "$NAMESPACE" exec "$1" -c redis-replication -- redis-cli INFO replication | tr -d '\r'; }
+              kubectl -n "$NAMESPACE" exec redis-replication-s-0 -c sentinel -- redis-cli -p 26379 SENTINEL FAILOVER mymaster
+              for _ in $(seq 1 90); do
+                info redis-replication-0 | grep -q '^master_link_status:up' && break
+                sleep 2
+              done
+              for p in redis-replication-0 redis-replication-1 redis-replication-2; do
+                echo "$p $(info "$p" | grep '^role:')"
+              done
+            check:
+              (contains($stdout, 'redis-replication-0 role:slave')): true
+              (contains($stdout, 'role:master')): true
+
+    - name: Back up
+      try:
+        - apply:
+            file: backup.yaml
+        - assert:
+            timeout: 5m
+            file: backup-completed.yaml
+
+    - name: Validate the archive in MinIO
+      try:
+        - script:
+            shell: bash
+            timeout: 1m
+            content: |
+              set -euo pipefail
+              ../check-archive.sh replication-backup RedisReplication 1
+              src=$(kubectl -n "$NAMESPACE" exec mc -- mc cat \
+                "local/$(kubectl -n "$NAMESPACE" get redisbackup replication-backup -o jsonpath='{.status.backupLocation}' | sed 's#^s3://##')/manifest.json" |
+                jq -r '.perShard[0].sourcePod')
+              echo "source=$src $(kubectl -n "$NAMESPACE" exec "$src" -c redis-replication -- redis-cli INFO replication | tr -d '\r' | grep '^role:')"
+            check:
+              (contains($stdout, 'archive ok')): true
+              (contains($stdout, 'keys=2000 exact=true')): true
+              # Read from the live master, not the stale pod-0.
+              (contains($stdout, 'source=redis-replication-0')): false
+              (contains($stdout, 'role:master')): true
+
+    - name: Destroy the replication and its volumes
+      try:
+        - delete:
+            ref:
+              apiVersion: redis.redis.opstreelabs.in/v1beta2
+              kind: RedisReplication
+              name: redis-replication
+        - delete:
+            timeout: 3m
+            ref:
+              apiVersion: v1
+              kind: PersistentVolumeClaim
+              labels:
+                redis_setup_type: replication
+
+    - name: Recreate it empty
+      try:
+        - apply:
+            file: replication.yaml
+        - assert:
+            timeout: 6m
+            file: ready-replication.yaml
+        - script:
+            shell: bash
+            timeout: 2m
+            content: |
+              cli() { kubectl -n "$NAMESPACE" exec "$1" -c redis-replication -- redis-cli "${@:2}" | tr -d '\r'; }
+              for _ in $(seq 1 60); do
+                [ "$(cli redis-replication-1 INFO replication | grep -c '^master_link_status:up')" = 1 ] &&
+                  [ "$(cli redis-replication-2 INFO replication | grep -c '^master_link_status:up')" = 1 ] && break
+                sleep 2
+              done
+              for i in 0 1 2; do echo "pod-$i keys=$(cli redis-replication-$i DBSIZE)"; done
+            check:
+              (contains($stdout, 'pod-0 keys=0')): true
+              (contains($stdout, 'pod-1 keys=0')): true
+              (contains($stdout, 'pod-2 keys=0')): true
+
+    - name: Restore
+      try:
+        - script:
+            shell: bash
+            timeout: 30s
+            content: kubectl -n "$NAMESPACE" get redisbackup replication-backup -o jsonpath='{.status.backupLocation}'
+            outputs:
+              - name: location
+                value: ($stdout)
+        - apply:
+            file: restore.yaml
+        - assert:
+            timeout: 15m
+            resource:
+              apiVersion: redis.redis.opstreelabs.in/v1alpha1
+              kind: RedisRestore
+              metadata:
+                name: restore
+              status:
+                phase: Completed
+
+    - name: Verify topology, data and sentinels
+      try:
+        - assert:
+            file: ready-replication.yaml
+        - script:
+            shell: bash
+            timeout: 5m
+            content: |
+              set -euo pipefail
+              cli() { kubectl -n "$NAMESPACE" exec -i "$1" -c redis-replication -- redis-cli "${@:2}" | tr -d '\r'; }
+              field() { cli "$1" INFO replication | sed -n "s/^$2://p"; }
+              echo "pod-0 role=$(field redis-replication-0 role) label=$(kubectl -n "$NAMESPACE" get pod redis-replication-0 -o jsonpath='{.metadata.labels.redis-role}')"
+              for i in 1 2; do
+                echo "pod-$i role=$(field redis-replication-$i role) link=$(field redis-replication-$i master_link_status)"
+              done
+              for i in 0 1 2; do echo "pod-$i keys=$(cli redis-replication-$i DBSIZE)"; done
+              wrong=$(for i in $(seq 1 1999); do echo "GET k:$i"; done | cli redis-replication-2 | awk '$0 != "v-" NR' | wc -l)
+              echo "wrong=$wrong canary=$(cli redis-replication-1 GET canary)"
+
+              # Every sentinel must monitor pod-0, by IP or by hostname.
+              ip0=$(kubectl -n "$NAMESPACE" get pod redis-replication-0 -o jsonpath='{.status.podIP}')
+              for _ in $(seq 1 90); do
+                following=0
+                for s in 0 1 2; do
+                  addr=$(kubectl -n "$NAMESPACE" exec "redis-replication-s-$s" -c sentinel -- \
+                    redis-cli -p 26379 --raw SENTINEL get-master-addr-by-name mymaster | head -1 | tr -d '\r')
+                  if [ "$addr" = "$ip0" ] || [[ "$addr" == redis-replication-0.* ]]; then following=$((following + 1)); fi
+                done
+                [ "$following" = 3 ] && break
+                sleep 2
+              done
+              echo "sentinels following pod-0 = $following/3"
+              echo "annotations=$(kubectl -n "$NAMESPACE" get redisreplication redis-replication -o jsonpath='{.metadata.annotations}')"
+            check:
+              (contains($stdout, 'pod-0 role=master label=master')): true
+              (contains($stdout, 'pod-1 role=slave link=up')): true
+              (contains($stdout, 'pod-2 role=slave link=up')): true
+              (contains($stdout, 'pod-0 keys=2000')): true
+              (contains($stdout, 'pod-1 keys=2000')): true
+              (contains($stdout, 'pod-2 keys=2000')): true
+              (contains($stdout, 'wrong=0 canary=ORIGINAL')): true
+              (contains($stdout, 'sentinels following pod-0 = 3/3')): true
+              (contains($stdout, 'skip-reconcile')): false
+
+    - name: Stable after the controllers resume
+      try:
+        - sleep:
+            duration: 60s
+        - assert:
+            file: ready-replication.yaml
+        - script:
+            shell: bash
+            timeout: 1m
+            content: |
+              cli() { kubectl -n "$NAMESPACE" exec "$1" -c redis-replication -- redis-cli "${@:2}" | tr -d '\r'; }
+              echo "pod-0 $(cli redis-replication-0 INFO replication | grep '^role:') keys=$(cli redis-replication-0 DBSIZE)"
+              for i in 1 2; do
+                echo "pod-$i $(cli redis-replication-$i INFO replication | grep '^master_link_status:') keys=$(cli redis-replication-$i DBSIZE)"
+              done
+            check:
+              (contains($stdout, 'pod-0 role:master keys=2000')): true
+              (contains($stdout, 'pod-1 master_link_status:up keys=2000')): true
+              (contains($stdout, 'pod-2 master_link_status:up keys=2000')): true

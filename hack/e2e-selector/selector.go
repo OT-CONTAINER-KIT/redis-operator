@@ -47,6 +47,13 @@ var (
 			"api/redissentinel/", "internal/controller/redissentinel/", "internal/k8sutils/redis-sentinel.go",
 			"internal/agent/bootstrap/sentinel/", "config/crd/bases/redis.redis.opstreelabs.in_redissentinels.yaml",
 		},
+		"backup": {
+			"api/redisbackup/", "internal/backuputil/", "internal/controller/redisbackup/", "internal/controller/redisrestore/",
+			"config/crd/bases/redis.redis.opstreelabs.in_redisbackups.yaml",
+			"config/crd/bases/redis.redis.opstreelabs.in_redisrestores.yaml",
+			// The tests share fixtures in this directory, outside any one test.
+			defaultTestRoot + "/backup-restore/",
+		},
 	}
 )
 
