@@ -1,6 +1,9 @@
 package redis
 
 import (
+	"context"
+	"net"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -84,4 +87,26 @@ func TestReplicationStateNeverReplicated(t *testing.T) {
 			assert.False(t, state.NeverReplicated())
 		})
 	}
+}
+
+func promoteOnFakeServer(t *testing.T, reply string) ([][]string, error) {
+	t.Helper()
+	srv := startFakeSentinelServer(t, reply)
+	host, port, err := net.SplitHostPort(srv.addr)
+	require.NoError(t, err)
+
+	err = ReplicationAdmin{}.PromoteToMaster(context.Background(), ConnectionInfo{Host: host, Port: port})
+	return srv.recordedCommands(), err
+}
+
+func TestPromoteToMasterDetachesTheServerFromItsMaster(t *testing.T) {
+	commands, err := promoteOnFakeServer(t, "+OK\r\n")
+	require.NoError(t, err)
+	require.Len(t, commands, 1)
+	assert.Equal(t, "SLAVEOF NO ONE", strings.ToUpper(strings.Join(commands[0], " ")))
+}
+
+func TestPromoteToMasterReportsARefusal(t *testing.T) {
+	_, err := promoteOnFakeServer(t, "-ERR unknown command\r\n")
+	assert.ErrorContains(t, err, "unknown command")
 }

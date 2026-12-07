@@ -130,3 +130,14 @@ func TestGetMasterFromReplicationKeepsAnEmptyMasterWithAttachedReplicas(t *testi
 	require.NoError(t, err)
 	assert.Equal(t, "example-replication-1", master.Name)
 }
+
+func TestGetMasterFromReplicationFailsWhenKeyCountsCannotBeRead(t *testing.T) {
+	rr, objects := newReplicationFixture("10.0.0.10", "10.0.0.11", "10.0.0.12")
+	client := &fakeRedisClient{isMasterByHost: map[string]bool{"10.0.0.11": true}}
+	c := &checker{redis: client, k8s: k8sfake.NewSimpleClientset(objects...)}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := c.GetMasterFromReplication(ctx, rr)
+	require.ErrorIs(t, err, context.Canceled)
+}
