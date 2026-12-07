@@ -86,3 +86,47 @@ func TestGetMasterFromReplicationSoleMasterSafetyGuards(t *testing.T) {
 		})
 	}
 }
+
+func TestGetMasterFromReplicationWithholdsASoleMasterThatLostItsData(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		keyCounts map[string]int64
+		keyErrs   map[string]error
+		want      string
+	}{
+		{"every pod is empty", nil, nil, "example-replication-1"},
+		{"the master holds data", map[string]int64{"10.0.0.11": 7}, nil, "example-replication-1"},
+		{"the master and a replica hold data", map[string]int64{"10.0.0.11": 7, "10.0.0.12": 7}, nil, "example-replication-1"},
+		{"only a replica holds data", map[string]int64{"10.0.0.12": 7}, nil, ""},
+		{"a replica cannot be read", nil, map[string]error{"10.0.0.10": errors.New("dial timeout")}, ""},
+		{"the master cannot be read", map[string]int64{"10.0.0.12": 7}, map[string]error{"10.0.0.11": errors.New("dial timeout")}, "example-replication-1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rr, objects := newReplicationFixture("10.0.0.10", "10.0.0.11", "10.0.0.12")
+			client := &fakeRedisClient{
+				isMasterByHost:    map[string]bool{"10.0.0.11": true},
+				keyCountByHost:    tc.keyCounts,
+				keyCountErrByHost: tc.keyErrs,
+			}
+			c := &checker{redis: client, k8s: k8sfake.NewSimpleClientset(objects...)}
+
+			master, err := c.GetMasterFromReplication(context.Background(), rr)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, master.Name)
+		})
+	}
+}
+
+func TestGetMasterFromReplicationKeepsAnEmptyMasterWithAttachedReplicas(t *testing.T) {
+	rr, objects := newReplicationFixture("10.0.0.10", "10.0.0.11", "10.0.0.12")
+	client := &fakeRedisClient{
+		isMasterByHost: map[string]bool{"10.0.0.11": true},
+		replicasByHost: map[string]int{"10.0.0.11": 1},
+		keyCountByHost: map[string]int64{"10.0.0.12": 7},
+	}
+	c := &checker{redis: client, k8s: k8sfake.NewSimpleClientset(objects...)}
+
+	master, err := c.GetMasterFromReplication(context.Background(), rr)
+	require.NoError(t, err)
+	assert.Equal(t, "example-replication-1", master.Name)
+}
