@@ -2,12 +2,14 @@ package k8sutils
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
 	"github.com/go-redis/redismock/v9"
 	redis "github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func Test_clusterHasEmptyMasters_WhenConnectedMasterHasNoSlots_ReturnsTrue(t *testing.T) {
@@ -209,74 +211,21 @@ func Test_clusterHasEmptyMasters_ReturnsTrue(t *testing.T) {
 }
 
 func Test_clusterHasEmptyMasters_ReturnsFalse(t *testing.T) {
-	tests := []struct {
-		name              string
-		expectedBool      bool
-		secondMasterSlots string
+	for _, tt := range []struct {
+		name, secondMasterSlots string
 	}{
-		{
-			name:              "with slot (without brackets)",
-			secondMasterSlots: "5461",
-		}, {
-			name:              "with slot (with brackets)",
-			secondMasterSlots: "[5461]",
-		}, {
-			name:              "with migration markers",
-			secondMasterSlots: "[5461->-nodeid]",
-		}, {
-			name:              "with migration markers",
-			secondMasterSlots: "[5461->-nodeid]",
-		}, {
-			name:              "with import markers",
-			secondMasterSlots: "[5461-<-nodeid]",
-		},
-	}
-
-	for _, tt := range tests {
+		{"with slot (without brackets)", "5461"},
+		{"with slot (with brackets)", "[5461]"},
+		{"with migration markers", "[5461->-nodeid]"},
+		{"with import markers", "[5461-<-nodeid]"},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
 			nodes := []clusterNodesResponse{
-				// master with slots assigned
-				{
-					"id-master-with-slots",
-					"10.0.0.10:6379@16379",
-					"myself,master",
-					"-",
-					"0",
-					"0",
-					"1",
-					"connected",
-					"0-5460",
-				},
-				// second master with slot token
-				{
-					"id-empty-master",
-					"10.0.0.11:6379@16379",
-					"master",
-					"-",
-					"0",
-					"0",
-					"2",
-					"connected",
-					tt.secondMasterSlots,
-				},
-				// a replica (should be ignored)
-				{
-					"id-replica",
-					"10.0.0.12:6379@16379",
-					"slave",
-					"id-master-with-slots",
-					"0",
-					"0",
-					"3",
-					"connected",
-				},
+				{"id-master-with-slots", "10.0.0.10:6379@16379", "myself,master", "-", "0", "0", "1", "connected", "0-5460"},
+				{"id-empty-master", "10.0.0.11:6379@16379", "master", "-", "0", "0", "2", "connected", tt.secondMasterSlots},
+				{"id-replica", "10.0.0.12:6379@16379", "slave", "id-master-with-slots", "0", "0", "3", "connected"},
 			}
-
-			// Act:
-			got := clusterHasEmptyMasters(nodes)
-
-			// Assert:
-			if got {
+			if clusterHasEmptyMasters(nodes) {
 				t.Fatalf("expected false, got true")
 			}
 		})
@@ -388,109 +337,25 @@ func Test_clusterStableNoOpenSlots_malformedNode_ReturnsFalse(t *testing.T) {
 }
 
 func Test_clusterStableNoOpenSlots_ReturnsFalse(t *testing.T) {
-	tests := []struct {
-		name                            string
-		clusterState                    string
-		clusterSlotMigrationActiveTasks string
-		nodeFields                      string
-		linkState                       string
-		slots                           string
+	for _, tt := range []struct {
+		name, clusterState, activeTasks, nodeFields, linkState, slots string
 	}{
-		{
-			name:                            "cluster state no ok",
-			clusterState:                    "bad",
-			clusterSlotMigrationActiveTasks: "0",
-			nodeFields:                      "master",
-			linkState:                       "connected",
-			slots:                           "5461",
-		},
-		{
-			name:                            "active migration tasks",
-			clusterState:                    "ok",
-			clusterSlotMigrationActiveTasks: "2",
-			nodeFields:                      "master",
-			linkState:                       "connected",
-			slots:                           "5461",
-		},
-		{
-			name:                            "handshake flag",
-			clusterState:                    "ok",
-			clusterSlotMigrationActiveTasks: "0",
-			nodeFields:                      "master,handshake",
-			linkState:                       "connected",
-			slots:                           "5461",
-		},
-		{
-			name:                            "fail flag",
-			clusterState:                    "ok",
-			clusterSlotMigrationActiveTasks: "0",
-			nodeFields:                      "master,fail",
-			linkState:                       "connected",
-			slots:                           "5461",
-		},
-		{
-			name:                            "noaddr flag",
-			clusterState:                    "ok",
-			clusterSlotMigrationActiveTasks: "0",
-			nodeFields:                      "master,noaddr",
-			linkState:                       "connected",
-			slots:                           "5461",
-		},
-		{
-			name:                            "linkState not connected",
-			clusterState:                    "ok",
-			clusterSlotMigrationActiveTasks: "0",
-			nodeFields:                      "master",
-			linkState:                       "disconnected",
-			slots:                           "5461",
-		},
-		{
-			name:                            "migrating slots",
-			clusterState:                    "ok",
-			clusterSlotMigrationActiveTasks: "0",
-			nodeFields:                      "master",
-			linkState:                       "connected",
-			slots:                           "[5491->-6000]",
-		},
-		{
-			name:                            "importing slots",
-			clusterState:                    "ok",
-			clusterSlotMigrationActiveTasks: "0",
-			nodeFields:                      "master",
-			linkState:                       "connected",
-			slots:                           "[5491-<-6000]",
-		},
-	}
-
-	for _, tt := range tests {
+		{"cluster state no ok", "bad", "0", "master", "connected", "5461"},
+		{"active migration tasks", "ok", "2", "master", "connected", "5461"},
+		{"handshake flag", "ok", "0", "master,handshake", "connected", "5461"},
+		{"fail flag", "ok", "0", "master,fail", "connected", "5461"},
+		{"noaddr flag", "ok", "0", "master,noaddr", "connected", "5461"},
+		{"linkState not connected", "ok", "0", "master", "disconnected", "5461"},
+		{"migrating slots", "ok", "0", "master", "connected", "[5491->-6000]"},
+		{"importing slots", "ok", "0", "master", "connected", "[5491-<-6000]"},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
-			info := "cluster_state:" + tt.clusterState + "\ncluster_slot_migration_active_tasks:" + tt.clusterSlotMigrationActiveTasks + "\n"
-
+			info := "cluster_state:" + tt.clusterState + "\ncluster_slot_migration_active_tasks:" + tt.activeTasks + "\n"
 			nodes := []clusterNodesResponse{
-				{
-					"id-1",
-					"10.0.0.10:6379@16379",
-					"master",
-					"-",
-					"0",
-					"0",
-					"1",
-					"connected",
-					"0-5460",
-				},
-				{
-					"id-2",
-					"10.0.0.11:6379@16379",
-					tt.nodeFields,
-					"-",
-					"0",
-					"0",
-					"2",
-					tt.linkState,
-					tt.slots,
-				},
+				{"id-1", "10.0.0.10:6379@16379", "master", "-", "0", "0", "1", "connected", "0-5460"},
+				{"id-2", "10.0.0.11:6379@16379", tt.nodeFields, "-", "0", "0", "2", tt.linkState, tt.slots},
 			}
-			if got := clusterStableNoOpenSlots(info, nodes); got {
+			if clusterStableNoOpenSlots(info, nodes) {
 				t.Fatalf("expected false, got true")
 			}
 		})
@@ -547,157 +412,73 @@ func Test_verifyLeaderPodInfo(t *testing.T) {
 	}
 }
 
-func Test_getRedisClusterSlots(t *testing.T) {
-	tests := []struct {
-		name            string
-		nodeID          string
-		clusterSlots    []redis.ClusterSlot
-		clusterSlotsErr error
-		expectedResult  string
-	}{
-		{
-			name:   "successful slot count",
-			nodeID: "node123",
-			clusterSlots: []redis.ClusterSlot{
-				{Start: 0, End: 4999, Nodes: []redis.ClusterNode{{ID: "node123"}}},
-				{Start: 5000, End: 9999, Nodes: []redis.ClusterNode{{ID: "node123"}}},
-			},
-			expectedResult: "10000",
-		},
-		{
-			name:            "error fetching cluster slots",
-			nodeID:          "node123",
-			clusterSlotsErr: redis.ErrClosed,
-			expectedResult:  "",
-		},
-		{
-			name:   "no slots for node",
-			nodeID: "node999",
-			clusterSlots: []redis.ClusterSlot{
-				{Start: 0, End: 4999, Nodes: []redis.ClusterNode{{ID: "node123"}}},
-			},
-			expectedResult: "0",
-		},
-		{
-			name:   "slots for multiple nodes",
-			nodeID: "node123",
-			clusterSlots: []redis.ClusterSlot{
-				{Start: 0, End: 1999, Nodes: []redis.ClusterNode{{ID: "node123"}}},
-				{Start: 2000, End: 3999, Nodes: []redis.ClusterNode{{ID: "node456"}}},
-				{Start: 4000, End: 5999, Nodes: []redis.ClusterNode{{ID: "node123"}, {ID: "node789"}}},
-			},
-			expectedResult: "4000",
-		},
-		{
-			name:   "single slot range",
-			nodeID: "node123",
-			clusterSlots: []redis.ClusterSlot{
-				{Start: 100, End: 100, Nodes: []redis.ClusterNode{{ID: "node123"}}},
-			},
-			expectedResult: "1",
-		},
-		{
-			name:   "mixed slot ranges",
-			nodeID: "node123",
-			clusterSlots: []redis.ClusterSlot{
-				{Start: 0, End: 499, Nodes: []redis.ClusterNode{{ID: "node123"}}},
-				{Start: 500, End: 999, Nodes: []redis.ClusterNode{{ID: "node123"}, {ID: "node999"}}},
-				{Start: 1000, End: 1499, Nodes: []redis.ClusterNode{{ID: "node999"}}},
-				{Start: 1500, End: 1999, Nodes: []redis.ClusterNode{{ID: "node123"}}},
-			},
-			expectedResult: "1500",
-		},
+func slotRangeForNodes(start, end int, ids ...string) redis.ClusterSlot {
+	nodes := make([]redis.ClusterNode, len(ids))
+	for i, id := range ids {
+		nodes[i] = redis.ClusterNode{ID: id}
 	}
+	return redis.ClusterSlot{Start: start, End: end, Nodes: nodes}
+}
 
-	for _, tt := range tests {
+func Test_getRedisClusterSlots(t *testing.T) {
+	for _, tt := range []struct {
+		name, nodeID, want string
+		slots              []redis.ClusterSlot
+		err                error
+	}{
+		{"successful slot count", "node123", "10000", []redis.ClusterSlot{slotRangeForNodes(0, 4999, "node123"), slotRangeForNodes(5000, 9999, "node123")}, nil},
+		{"error fetching cluster slots", "node123", "", nil, redis.ErrClosed},
+		{"no slots for node", "node999", "0", []redis.ClusterSlot{slotRangeForNodes(0, 4999, "node123")}, nil},
+		{"slots for multiple nodes", "node123", "4000", []redis.ClusterSlot{slotRangeForNodes(0, 1999, "node123"), slotRangeForNodes(2000, 3999, "node456"), slotRangeForNodes(4000, 5999, "node123", "node789")}, nil},
+		{"single slot range", "node123", "1", []redis.ClusterSlot{slotRangeForNodes(100, 100, "node123")}, nil},
+		{"mixed slot ranges", "node123", "1500", []redis.ClusterSlot{slotRangeForNodes(0, 499, "node123"), slotRangeForNodes(500, 999, "node123", "node999"), slotRangeForNodes(1000, 1499, "node999"), slotRangeForNodes(1500, 1999, "node123")}, nil},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx := context.TODO()
 			client, mock := redismock.NewClientMock()
-
-			if tt.clusterSlotsErr != nil {
-				mock.ExpectClusterSlots().SetErr(tt.clusterSlotsErr)
+			if tt.err != nil {
+				mock.ExpectClusterSlots().SetErr(tt.err)
 			} else {
-				mock.ExpectClusterSlots().SetVal(tt.clusterSlots)
+				mock.ExpectClusterSlots().SetVal(tt.slots)
 			}
-
-			result := getRedisClusterSlots(ctx, client, tt.nodeID)
-
-			assert.Equal(t, tt.expectedResult, result, "Test case: "+tt.name)
-
-			if err := mock.ExpectationsWereMet(); err != nil {
-				t.Errorf("there were unmet expectations: %s", err)
-			}
+			assert.Equal(t, tt.want, getRedisClusterSlots(context.TODO(), client, tt.nodeID), "Test case: "+tt.name)
+			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
 }
 
 func Test_getAttachedFollowerNodeIDs(t *testing.T) {
-	tests := []struct {
-		name                 string
-		masterNodeID         string
-		slaveNodeIDs         []string
-		clusterSlavesErr     error
-		expectedslaveNodeIDs []string
+	for _, tt := range []struct {
+		name, masterNodeID string
+		slaves, want       []string
+		err                error
 	}{
-		{
-			name:                 "successful retrieval of slave nodes",
-			masterNodeID:         "master123",
-			slaveNodeIDs:         []string{"slave1", "slave2"},
-			expectedslaveNodeIDs: []string{"slave1", "slave2"},
-		},
-		{
-			name:                 "error fetching slave nodes",
-			masterNodeID:         "master123",
-			clusterSlavesErr:     redis.ErrClosed,
-			expectedslaveNodeIDs: nil,
-		},
-		{
-			name:                 "no attached slave nodes",
-			masterNodeID:         "master456",
-			slaveNodeIDs:         []string{},
-			expectedslaveNodeIDs: []string{},
-		},
-		{
-			name:                 "nil response for slave nodes",
-			masterNodeID:         "masterNode123",
-			slaveNodeIDs:         nil,
-			expectedslaveNodeIDs: nil,
-			clusterSlavesErr:     nil,
-		},
-		{
-			name:                 "large number of attached slave nodes",
-			masterNodeID:         "master123",
-			slaveNodeIDs:         generateLargeListOfSlaves(1000), // Helper function needed
-			expectedslaveNodeIDs: generateLargeListOfSlaves(1000),
-		},
-		{
-			name:                 "invalid master node ID",
-			masterNodeID:         "invalidMasterID",
-			slaveNodeIDs:         nil,
-			expectedslaveNodeIDs: nil,
-		},
-	}
-
-	for _, tt := range tests {
+		{"successful retrieval of slave nodes", "master123", []string{"slave1", "slave2"}, []string{"slave1", "slave2"}, nil},
+		{"error fetching slave nodes", "master123", nil, nil, redis.ErrClosed},
+		{"no attached slave nodes", "master456", []string{}, []string{}, nil},
+		{"nil response for slave nodes", "masterNode123", nil, nil, nil},
+		{"large number of attached slave nodes", "master123", generateLargeListOfSlaves(1000), generateLargeListOfSlaves(1000), nil},
+		{"invalid master node ID", "invalidMasterID", nil, nil, nil},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx := context.Background()
 			client, mock := redismock.NewClientMock()
-
-			if tt.clusterSlavesErr != nil {
-				mock.ExpectClusterSlaves(tt.masterNodeID).SetErr(tt.clusterSlavesErr)
+			if tt.err != nil {
+				mock.ExpectClusterSlaves(tt.masterNodeID).SetErr(tt.err)
 			} else {
-				mock.ExpectClusterSlaves(tt.masterNodeID).SetVal(tt.slaveNodeIDs)
+				mock.ExpectClusterSlaves(tt.masterNodeID).SetVal(tt.slaves)
 			}
-
-			result := getAttachedFollowerNodeIDs(ctx, client, tt.masterNodeID)
-
-			assert.ElementsMatch(t, tt.expectedslaveNodeIDs, result, "Test case: "+tt.name)
-
-			if err := mock.ExpectationsWereMet(); err != nil {
-				t.Errorf("there were unmet expectations: %s", err)
-			}
+			assert.ElementsMatch(t, tt.want, getAttachedFollowerNodeIDs(context.Background(), client, tt.masterNodeID), "Test case: "+tt.name)
+			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
+}
+
+func TestScaleCommandPropagatesRedisCLIError(t *testing.T) {
+	const msg = "[ERR] Node cache-leader-3 is not empty"
+	require.ErrorContains(t, clusterCLIResult("checking slots\n"+msg, nil), msg)
+	exit := errors.New("exit status 1")
+	err := clusterCLIResult(msg, exit)
+	require.ErrorIs(t, err, exit)
+	require.ErrorContains(t, err, msg)
 }
 
 func generateLargeListOfSlaves(n int) []string {

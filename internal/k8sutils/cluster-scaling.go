@@ -10,6 +10,7 @@ import (
 	rcvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/rediscluster/v1beta2"
 	redisservice "github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
 	redis "github.com/redis/go-redis/v9"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -150,123 +151,43 @@ func clusterStableNoOpenSlots(clusterInfo string, nodes []clusterNodesResponse) 
 		}
 	}
 
-	for _, fields := range nodes {
-		if len(fields) < 8 {
-			return false
-		}
-
-		flags := fields[2]
-		linkState := fields[7]
-
-		if hasAnyFlag(flags, "handshake", "fail", "noaddr") || linkState != "connected" {
+	parsed, err := redisservice.ParseClusterNodes(nodes)
+	if err != nil {
+		return false
+	}
+	for _, node := range parsed {
+		if !node.IsHealthy() || node.HasOpenSlots() {
 			return false
 		}
 	}
-
-	return !clusterHasOpenSlots(nodes)
-}
-
-func clusterHasOpenSlots(nodes []clusterNodesResponse) bool {
-	for _, fields := range nodes {
-		// Open slot markers appear in the slot tokens:
-		// "[5491->-...]" migrating / "[5491-<-...]" importing
-		for _, tok := range fields[8:] {
-			if strings.Contains(tok, "->-") || strings.Contains(tok, "-<-") {
-				return true
-			}
-		}
-	}
-	return false
+	return true
 }
 
 func waitForClusterNoOpenSlots(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster, timeout time.Duration) error {
-	redisClient := configureRedisClient(ctx, client, cr, cr.Name+"-leader-0")
-	defer redisClient.Close()
-
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		info, err := redisClient.ClusterInfo(ctx).Result()
-		if err != nil || !strings.Contains(info, "cluster_state:ok") {
-			time.Sleep(2 * time.Second)
-			continue
-		}
-
-		nodes, err := redisservice.ClusterNodes(ctx, redisClient)
-		if err != nil {
-			time.Sleep(2 * time.Second)
-			continue
-		}
-
-		if clusterHasOpenSlots(nodes) {
-			time.Sleep(2 * time.Second)
-			continue
-		}
-
-		return nil
+	err := wait.PollUntilContextTimeout(ctx, 2*time.Second, timeout, true, func(ctx context.Context) (bool, error) {
+		return ClusterStableNoOpenSlots(ctx, client, cr)
+	})
+	if err != nil {
+		return fmt.Errorf("waiting for a stable cluster without open slots: %w", err)
 	}
-	return fmt.Errorf("cluster still has open slots or is not converged after %s", timeout)
+	return nil
 }
 
-// ReshardRedisCluster transfer the slots from the last node to the provided transfer node.
-//
-// NOTE: when all slot been transferred, the node become slave of the transfer node.
-func ReshardRedisCluster(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster, shardIdx int32, transferNodeIdx int32, remove bool) {
-	transferNodeName := fmt.Sprintf("%s-leader-%d", cr.Name, transferNodeIdx)
-	redisClient := configureRedisClient(ctx, client, cr, transferNodeName)
-	defer redisClient.Close()
-
-	var cmd []string
-
-	// Transfer Pod details
-	transferPOD := RedisDetails{
-		PodName:   transferNodeName,
-		Namespace: cr.Namespace,
-	}
-	// Remove POD details
-	removePOD := RedisDetails{
-		PodName:   cr.Name + "-leader-" + strconv.Itoa(int(shardIdx)),
-		Namespace: cr.Namespace,
-	}
-	cmd = []string{"redis-cli", "--cluster", "reshard"}
-	cmd = append(cmd, getEndpoint(ctx, client, cr, transferPOD))
-	authArgs, err := getRedisClusterAuthArgs(ctx, client, cr, transferNodeName)
+// ReshardRedisCluster moves all owned slots from the retiring master to its retained target.
+func ReshardRedisCluster(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster, target string, source, destination redisservice.ClusterNode) error {
+	count, err := source.OwnedSlotCount()
 	if err != nil {
-		log.FromContext(ctx).Error(err, "Failed to get password authentication arguments")
+		return err
 	}
-	cmd = append(cmd, authArgs...)
-
-	cmd = append(cmd, getRedisTLSArgs(cr.Spec.TLS, transferNodeName)...)
-
-	//--cluster-from <node-id> --cluster-to <node-id> --cluster-slots <number of slots> --cluster-yes
-
-	// Remove Node
-	removeNodeID := getRedisNodeID(ctx, client, cr, removePOD)
-	cmd = append(cmd, "--cluster-from")
-	cmd = append(cmd, removeNodeID)
-
-	// Transfer Node
-	transferNodeID := getRedisNodeID(ctx, client, cr, transferPOD)
-	cmd = append(cmd, "--cluster-to")
-	cmd = append(cmd, transferNodeID)
-
-	// Cluster Slots
-	slots := getRedisClusterSlots(ctx, redisClient, removeNodeID)
-	if slots == "0" || slots == "" {
-		log.FromContext(ctx).Info("skipping the execution cmd because no slots found", "Cmd", cmd)
-		return
+	pod := RedisDetails{PodName: target, Namespace: cr.Namespace}
+	args := []string{
+		"redis-cli", "--cluster", "reshard", getEndpoint(ctx, client, cr, pod),
+		"--cluster-from", source.ID, "--cluster-to", destination.ID, "--cluster-slots", strconv.Itoa(count), "--cluster-yes",
 	}
-	cmd = append(cmd, "--cluster-slots")
-	cmd = append(cmd, slots)
-
-	cmd = append(cmd, "--cluster-yes")
-
-	log.FromContext(ctx).Info(fmt.Sprintf("transferring %s slots from shard %d to shard %d", slots, shardIdx, transferNodeIdx))
-	executeCommand(ctx, client, cr, cmd, transferNodeName)
-	log.FromContext(ctx).Info(fmt.Sprintf("transferring %s slots from shard %d to shard %d completed", slots, shardIdx, transferNodeIdx))
-
-	if remove {
-		RemoveRedisNodeFromCluster(ctx, client, cr, removePOD)
+	if err := runClusterCLI(ctx, client, cr, target, args); err != nil {
+		return err
 	}
+	return waitForClusterNoOpenSlots(ctx, client, cr, 2*time.Minute)
 }
 
 func getRedisClusterSlots(ctx context.Context, redisClient *redis.Client, nodeID string) string {
@@ -392,71 +313,97 @@ func CheckIfEmptyMasters(ctx context.Context, client kubernetes.Interface, cr *r
 	return nil
 }
 
-// Rebalance Redis Cluster Would Rebalance the Redis Cluster without using the empty masters
-func RebalanceRedisCluster(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster) {
-	// cmd = redis-cli --cluster rebalance <redis>:<port>
-	var cmd []string
-	pod := RedisDetails{
-		PodName:   cr.Name + "-leader-1",
-		Namespace: cr.Namespace,
-	}
-	cmd = []string{"redis-cli", "--cluster", "rebalance"}
-	cmd = append(cmd, getEndpoint(ctx, client, cr, pod))
-	authArgs, err := getRedisClusterAuthArgs(ctx, client, cr, cr.Name+"-leader-0")
-	if err != nil {
-		log.FromContext(ctx).Error(err, "Failed to get password authentication arguments")
-	}
-	cmd = append(cmd, authArgs...)
-
-	cmd = append(cmd, getRedisTLSArgs(cr.Spec.TLS, cr.Name+"-leader-0")...)
-
-	executeCommand(ctx, client, cr, cmd, cr.Name+"-leader-1")
+// RebalanceRedisCluster redistributes slots among the remaining masters.
+func RebalanceRedisCluster(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster) error {
+	pod := RedisDetails{PodName: cr.Name + "-leader-0", Namespace: cr.Namespace}
+	return runClusterCLI(ctx, client, cr, pod.PodName, []string{"redis-cli", "--cluster", "rebalance", getEndpoint(ctx, client, cr, pod)})
 }
 
-func waitForNodePresence(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster, nodeIP string, timeout time.Duration) error {
-	redisClient := configureRedisClient(ctx, client, cr, cr.Name+"-leader-0")
-	defer redisClient.Close()
-
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		nodes, err := redisservice.ClusterNodes(ctx, redisClient)
-		if err == nil && checkRedisNodePresence(ctx, nodes, nodeIP) {
-			return nil
-		}
-		time.Sleep(2 * time.Second)
-	}
-	return fmt.Errorf("node %s did not appear in cluster nodes after %s", nodeIP, timeout)
-}
-
-// Add redis cluster node would add a node to the existing redis cluster using redis-cli
-func AddRedisNodeToCluster(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster) error {
-	cmd := []string{"redis-cli", "--cluster", "add-node"}
-	activeRedisNode, err := CheckRedisNodeCount(ctx, client, cr, "leader")
+func runClusterCLI(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster, pod string, cmd []string) error {
+	auth, err := getRedisClusterAuthArgs(ctx, client, cr, pod)
 	if err != nil {
 		return err
 	}
-	newPod := RedisDetails{
-		PodName:   cr.Name + "-leader-" + strconv.Itoa(int(activeRedisNode)),
-		Namespace: cr.Namespace,
+	cmd = append(cmd, auth...)
+	cmd = append(cmd, getRedisTLSArgs(cr.Spec.TLS, pod)...)
+	return clusterCLIResult(executeCommand1(ctx, client, cr, cmd, pod))
+}
+
+func clusterCLIResult(output string, err error) error {
+	for line := range strings.SplitSeq(output, "\n") {
+		if strings.Contains(line, "[ERR]") {
+			if err != nil {
+				return fmt.Errorf("%s: %w", line, err)
+			}
+			return fmt.Errorf("redis-cli: %s", line)
+		}
 	}
-	existingPod := RedisDetails{
-		PodName:   cr.Name + "-leader-0",
-		Namespace: cr.Namespace,
-	}
-	cmd = append(cmd, getEndpoint(ctx, client, cr, newPod))
-	cmd = append(cmd, getEndpoint(ctx, client, cr, existingPod))
-	authArgs, err := getRedisClusterAuthArgs(ctx, client, cr, cr.Name+"-leader-0")
+	return err
+}
+
+func waitForNodePresence(ctx context.Context, pods *clusterNodePodNamer, name string, timeout time.Duration) error {
+	err := wait.PollUntilContextTimeout(ctx, 2*time.Second, timeout, true, func(ctx context.Context) (bool, error) {
+		nodes, err := pods.nodes(ctx, pods.leaders[0])
+		if err != nil {
+			return false, err
+		}
+		return pods.isPodInClusterNodes(ctx, nodes, name)
+	})
 	if err != nil {
-		log.FromContext(ctx).Error(err, "Failed to get password authentication arguments")
+		return fmt.Errorf("waiting for %s to join Redis cluster: %w", name, err)
 	}
-	cmd = append(cmd, authArgs...)
+	return nil
+}
 
-	cmd = append(cmd, getRedisTLSArgs(cr.Spec.TLS, cr.Name+"-leader-0")...)
+func (n *clusterNodePodNamer) isPodInClusterNodes(ctx context.Context, nodes []clusterNodesResponse, name string) (bool, error) {
+	client, err := n.connect(ctx, name)
+	if err != nil {
+		return false, err
+	}
+	defer client.Close()
+	id, err := client.ClusterMyID(ctx).Result()
+	if err != nil {
+		return false, fmt.Errorf("reading CLUSTER MYID on %s: %w", name, err)
+	}
+	for _, node := range nodes {
+		if node[0] == id {
+			return true, nil
+		}
+	}
+	for _, node := range nodes {
+		peer, _, err := n.resolvePod(ctx, node)
+		if err != nil {
+			return false, err
+		}
+		if peer == name {
+			return true, nil
+		}
+	}
+	return false, nil
+}
 
-	executeCommand(ctx, client, cr, cmd, cr.Name+"-leader-0")
-
-	if err := waitForNodePresence(ctx, client, cr, getRedisServerIP(ctx, client, newPod), 90*time.Second); err != nil {
-		log.FromContext(ctx).Error(err, "node added but not converged yet: %w")
+// AddRedisNodeToCluster adds the first desired leader missing from the seed's view.
+func AddRedisNodeToCluster(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster) error {
+	pods := newClusterNodePodNamer(client, cr)
+	seed := RedisDetails{PodName: cr.Name + "-leader-0", Namespace: cr.Namespace}
+	nodes, err := pods.nodes(ctx, seed.PodName)
+	if err != nil {
+		return err
+	}
+	for _, name := range pods.leaders {
+		present, err := pods.isPodInClusterNodes(ctx, nodes, name)
+		if err != nil {
+			return err
+		}
+		if present {
+			continue
+		}
+		target := RedisDetails{PodName: name, Namespace: cr.Namespace}
+		cmd := []string{"redis-cli", "--cluster", "add-node", getEndpoint(ctx, client, cr, target), getEndpoint(ctx, client, cr, seed)}
+		if err := runClusterCLI(ctx, client, cr, seed.PodName, cmd); err != nil {
+			return fmt.Errorf("adding %s: %w", name, err)
+		}
+		return waitForNodePresence(ctx, pods, name, 90*time.Second)
 	}
 	return nil
 }
@@ -478,71 +425,6 @@ func getAttachedFollowerNodeIDs(ctx context.Context, redisClient *redis.Client, 
 	return slaveIDs
 }
 
-// Remove redis follower node would remove all follower nodes of last leader node using redis-cli
-func RemoveRedisFollowerNodesFromCluster(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster, shardIdx int32) {
-	var cmd []string
-	redisClient := configureRedisClient(ctx, client, cr, cr.Name+"-leader-0")
-	defer redisClient.Close()
-
-	existingPod := RedisDetails{
-		PodName:   cr.Name + "-leader-0",
-		Namespace: cr.Namespace,
-	}
-	lastLeaderPod := RedisDetails{
-		PodName:   cr.Name + "-leader-" + strconv.Itoa(int(shardIdx)),
-		Namespace: cr.Namespace,
-	}
-
-	cmd = []string{"redis-cli"}
-
-	authArgs, err := getRedisClusterAuthArgs(ctx, client, cr, cr.Name+"-leader-0")
-	if err != nil {
-		log.FromContext(ctx).Error(err, "Failed to get password authentication arguments")
-	}
-	cmd = append(cmd, authArgs...)
-	cmd = append(cmd, getRedisTLSArgs(cr.Spec.TLS, cr.Name+"-leader-0")...)
-
-	lastLeaderPodNodeID := getRedisNodeID(ctx, client, cr, lastLeaderPod)
-	followerNodeIDs := getAttachedFollowerNodeIDs(ctx, redisClient, lastLeaderPodNodeID)
-
-	cmd = append(cmd, "--cluster", "del-node")
-	cmd = append(cmd, getEndpoint(ctx, client, cr, existingPod))
-	for _, followerNodeID := range followerNodeIDs {
-		cmd = append(cmd, followerNodeID)
-		executeCommand(ctx, client, cr, cmd, cr.Name+"-leader-0")
-		cmd = cmd[:len(cmd)-1]
-	}
-}
-
-// Remove redis cluster node would remove last node to the existing redis cluster using redis-cli
-func RemoveRedisNodeFromCluster(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster, removePod RedisDetails) {
-	redisClient := configureRedisClient(ctx, client, cr, cr.Name+"-leader-0")
-	defer redisClient.Close()
-	existingPod := RedisDetails{
-		PodName:   cr.Name + "-leader-0",
-		Namespace: cr.Namespace,
-	}
-	cmd := []string{"redis-cli", "--cluster", "del-node"}
-	cmd = append(cmd, getEndpoint(ctx, client, cr, existingPod))
-	cmd = append(cmd, getRedisNodeID(ctx, client, cr, removePod))
-	authArgs, err := getRedisClusterAuthArgs(ctx, client, cr, cr.Name+"-leader-0")
-	if err != nil {
-		log.FromContext(ctx).Error(err, "Failed to get password authentication arguments")
-	}
-	cmd = append(cmd, authArgs...)
-	cmd = append(cmd, getRedisTLSArgs(cr.Spec.TLS, cr.Name+"-leader-0")...)
-	executeCommand(ctx, client, cr, cmd, cr.Name+"-leader-0")
-}
-
-// verifyLeaderPod return true if the pod is leader/master
-func VerifyLeaderPod(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster, leadIndex int32) bool {
-	podName := cr.Name + "-leader-" + strconv.Itoa(int(leadIndex))
-
-	redisClient := configureRedisClient(ctx, client, cr, podName)
-	defer redisClient.Close()
-	return verifyLeaderPodInfo(ctx, redisClient, podName)
-}
-
 func verifyLeaderPodInfo(ctx context.Context, redisClient *redis.Client, podName string) bool {
 	info, err := redisClient.Info(ctx, "replication").Result()
 	if err != nil {
@@ -559,37 +441,4 @@ func verifyLeaderPodInfo(ctx context.Context, redisClient *redis.Client, podName
 		}
 	}
 	return false
-}
-
-func ClusterFailover(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster, shardIdx int32) error {
-	slavePodName := cr.Name + "-leader-" + strconv.Itoa(int(shardIdx))
-	// cmd = redis-cli cluster failover
-	var cmd []string
-	pod := RedisDetails{
-		PodName:   slavePodName,
-		Namespace: cr.Namespace,
-	}
-	endpoint := getEndpoint(ctx, client, cr, pod)
-	lastColon := strings.LastIndex(endpoint, ":")
-	if lastColon < 0 {
-		return fmt.Errorf("invalid endpoint format: %s", endpoint)
-	}
-	host, port := endpoint[:lastColon], endpoint[lastColon+1:]
-	cmd = []string{"redis-cli", "-h", host, "-p", port}
-	authArgs, err := getRedisClusterAuthArgs(ctx, client, cr, slavePodName)
-	if err != nil {
-		log.FromContext(ctx).Error(err, "Failed to get password authentication arguments")
-	}
-	cmd = append(cmd, authArgs...)
-
-	cmd = append(cmd, getRedisTLSArgs(cr.Spec.TLS, slavePodName)...)
-	cmd = append(cmd, "cluster", "failover")
-
-	log.FromContext(ctx).V(1).Info("Redis cluster failover command is", "Command", cmd)
-	execOut, err := executeCommand1(ctx, client, cr, cmd, slavePodName)
-	if err != nil {
-		log.FromContext(ctx).Error(err, "Could not execute command", "Command", cmd, "Output", execOut)
-		return err
-	}
-	return nil
 }

@@ -18,6 +18,7 @@ package rediscluster
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	rcvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/rediscluster/v1beta2"
@@ -49,6 +50,10 @@ func (r *Reconciler) reconcileLeader(ctx context.Context, instance *rcvb2.RedisC
 }
 
 func (r *Reconciler) reconcileFollower(ctx context.Context, instance *rcvb2.RedisCluster) (ctrl.Result, error) {
+	desiredFollowers := instance.Spec.GetReplicaCounts("follower")
+	if desiredFollowers < 0 {
+		return r.invalidFollowerCount(instance)
+	}
 	if !r.IsStatefulSetReady(ctx, instance.Namespace, instance.Name+"-leader") {
 		return intctrlutil.Reconciled()
 	}
@@ -59,10 +64,34 @@ func (r *Reconciler) reconcileFollower(ctx context.Context, instance *rcvb2.Redi
 	if err := k8sutils.EnsureRedisClusterNodePortServices(ctx, instance, "follower", r.K8sClient); err != nil {
 		return intctrlutil.RequeueE(ctx, err, "")
 	}
+	result, err = r.retireExcessFollowers(ctx, instance, desiredFollowers)
+	if err != nil || !result.IsZero() {
+		return result, err
+	}
+	return r.reconcileFollowerWorkload(ctx, instance, desiredFollowers)
+}
+
+func (r *Reconciler) retireExcessFollowers(ctx context.Context, instance *rcvb2.RedisCluster, desiredFollowers int32) (ctrl.Result, error) {
+	current := r.GetStatefulSetReplicas(ctx, instance.Namespace, instance.Name+"-follower")
+	if current < 0 {
+		return intctrlutil.RequeueE(ctx, fmt.Errorf("could not read follower StatefulSet replicas"), "")
+	}
+	if current > desiredFollowers {
+		retire := r.retireFollowers
+		if retire == nil {
+			retire = k8sutils.DetachAndResetRetiringFollowers
+		}
+		return r.retireBeforeDownscale(ctx, instance, retire, current, desiredFollowers)
+	}
+	return intctrlutil.Reconciled()
+}
+
+func (r *Reconciler) reconcileFollowerWorkload(ctx context.Context, instance *rcvb2.RedisCluster, desiredFollowers int32) (ctrl.Result, error) {
 	if err := k8sutils.CreateRedisFollower(ctx, instance, r.K8sClient); err != nil {
 		return intctrlutil.RequeueE(ctx, err, "")
 	}
-	if instance.Spec.GetReplicaCounts("follower") != 0 {
+	var err error
+	if desiredFollowers != 0 {
 		err = k8sutils.CreateRedisFollowerService(ctx, instance, r.K8sClient)
 	} else {
 		err = k8sutils.ReconcileRedisFollowerMetricsService(ctx, instance, r.K8sClient)

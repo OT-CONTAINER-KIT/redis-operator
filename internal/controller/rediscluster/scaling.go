@@ -34,77 +34,45 @@ import (
 func (r *Reconciler) reconcileClusterSize(ctx context.Context, instance *rcvb2.RedisCluster) (ctrl.Result, error) {
 	leaderReplicas := instance.Spec.GetReplicaCounts("leader")
 	leaderCount := r.GetStatefulSetReplicas(ctx, instance.Namespace, instance.Name+"-leader")
-	if leaderCount <= leaderReplicas {
-		return r.reconcileCluster(ctx, instance)
-	}
-	logger := log.FromContext(ctx)
 	if leaderReplicas < 1 {
 		msg := fmt.Sprintf("Refusing to downscale Redis cluster from %d to %d leaders: at least one leader is required to take over the slots of the removed shards", leaderCount, leaderReplicas)
-		logger.Info("Refusing to downscale Redis cluster without a remaining leader", "Current.LeaderReplicas", leaderCount, "Desired.LeaderReplicas", leaderReplicas)
 		r.Recorder.Event(instance, corev1.EventTypeWarning, events.EventReasonRedisClusterDownscale, msg)
 		return intctrlutil.Reconciled()
 	}
-	if !r.IsStatefulSetReady(ctx, instance.Namespace, instance.Name+"-leader") || !r.IsStatefulSetReady(ctx, instance.Namespace, instance.Name+"-follower") {
-		return intctrlutil.Reconciled()
+	if instance.Spec.GetReplicaCounts("follower") < 0 {
+		return r.invalidFollowerCount(instance)
 	}
-	masterCount, err := k8sutils.CheckRedisNodeCount(ctx, r.K8sClient, instance, "leader")
-	if err != nil {
-		return intctrlutil.RequeueE(ctx, err, "failed to count Redis cluster leaders before downscaling")
+	if leaderCount < 0 {
+		return intctrlutil.RequeueE(ctx, fmt.Errorf("could not read leader StatefulSet replicas"), "")
 	}
-
-	if masterCount == leaderCount {
-		return r.downscale(ctx, instance, leaderCount, leaderReplicas)
+	if leaderCount > leaderReplicas {
+		retire := r.retireLeaders
+		if retire == nil {
+			retire = k8sutils.RetireLeaderShards
+		}
+		result, err := r.retireBeforeDownscale(ctx, instance, retire, leaderCount, leaderReplicas)
+		if err != nil || !result.IsZero() {
+			return result, err
+		}
 	}
-	logger.Info("masterCount is not equal to leader statefulset replicas,skip downscale", "masterCount", masterCount, "leaderReplicas", leaderReplicas)
 	return r.reconcileCluster(ctx, instance)
 }
 
-func (r *Reconciler) downscale(ctx context.Context, instance *rcvb2.RedisCluster, leaderCount, leaderReplicas int32) (ctrl.Result, error) {
-	logger := log.FromContext(ctx)
-	r.Recorder.Event(instance, corev1.EventTypeNormal, events.EventReasonRedisClusterDownscale, "Redis cluster is downscaling...")
-	logger.Info("Redis cluster is downscaling...", "Current.LeaderReplicas", leaderCount, "Desired.LeaderReplicas", leaderReplicas)
-	for i := int32(0); i < leaderReplicas; i++ {
-		if k8sutils.VerifyLeaderPod(ctx, r.K8sClient, instance, i) {
-			continue
-		}
-		logger.Info("Transfer target leader pod is not a master, initiating failover before scale-down", "Pod.Index", i)
-		if err := k8sutils.ClusterFailover(ctx, r.K8sClient, instance, i); err != nil {
-			logger.Error(err, "Failed to initiate cluster failover for transfer target")
-			return intctrlutil.RequeueE(ctx, err, "")
-		}
-		return intctrlutil.RequeueAfter(ctx, 10*time.Second, "Waiting for failover to complete before scale-down")
-	}
-	for shardIdx := leaderCount - 1; shardIdx >= leaderReplicas; shardIdx-- {
-		if err := r.removeShard(ctx, instance, shardIdx, shardIdx%leaderReplicas); err != nil {
-			return intctrlutil.RequeueE(ctx, err, "")
-		}
-	}
-	if leaderReplicas > 1 {
-		logger.Info("Redis cluster is downscaled... Rebalancing the cluster")
-		k8sutils.RebalanceRedisCluster(ctx, r.K8sClient, instance)
-		logger.Info("Redis cluster is downscaled... Rebalancing the cluster is done")
-		monitoring.RedisClusterRebalanceTotal.WithLabelValues(instance.Namespace, instance.Name).Inc()
-	} else {
-		logger.Info("Redis cluster is downscaled... Skipping rebalance for single-node cluster")
-	}
-	return intctrlutil.RequeueAfter(ctx, time.Second*10, "")
+func (r *Reconciler) invalidFollowerCount(instance *rcvb2.RedisCluster) (ctrl.Result, error) {
+	r.Recorder.Event(instance, corev1.EventTypeWarning, events.EventReasonRedisClusterDownscale, "Redis cluster follower replicas must be non-negative")
+	return intctrlutil.Reconciled()
 }
 
-func (r *Reconciler) removeShard(ctx context.Context, instance *rcvb2.RedisCluster, shardIdx, targetIdx int32) error {
-	logger := log.FromContext(ctx)
-	logger.Info("Remove the shard", "Shard.Index", shardIdx)
-	if !k8sutils.VerifyLeaderPod(ctx, r.K8sClient, instance, shardIdx) {
-		logger.Info("Cluster Failover is initiated", "Shard.Index", shardIdx)
-		if err := k8sutils.ClusterFailover(ctx, r.K8sClient, instance, shardIdx); err != nil {
-			logger.Error(err, "Failed to initiate cluster failover")
-			return err
-		}
+func (r *Reconciler) retireBeforeDownscale(ctx context.Context, instance *rcvb2.RedisCluster, retire retireClusterPods, current, desired int32) (ctrl.Result, error) {
+	requeue, err := retire(ctx, r.K8sClient, instance, current, desired)
+	if err != nil {
+		r.Recorder.Event(instance, corev1.EventTypeWarning, events.EventReasonRedisClusterDownscale, err.Error())
+		return intctrlutil.RequeueE(ctx, err, "failed to retire Redis cluster nodes")
 	}
-	k8sutils.RemoveRedisFollowerNodesFromCluster(ctx, r.K8sClient, instance, shardIdx)
-	monitoring.RedisClusterRemoveFollowerAttempt.WithLabelValues(instance.Namespace, instance.Name).Inc()
-	k8sutils.ReshardRedisCluster(ctx, r.K8sClient, instance, shardIdx, targetIdx, true)
-	monitoring.RedisClusterReshardTotal.WithLabelValues(instance.Namespace, instance.Name).Inc()
-	return nil
+	if requeue {
+		return intctrlutil.RequeueAfter(ctx, 10*time.Second, "waiting for Redis cluster retirement to converge")
+	}
+	return intctrlutil.Reconciled()
 }
 
 func (r *Reconciler) bootstrapCluster(ctx context.Context, instance *rcvb2.RedisCluster) (ctrl.Result, error) {
@@ -169,7 +137,7 @@ func (r *Reconciler) reconcileLeaderMembership(ctx context.Context, instance *rc
 		logger.Error(err, "Failed to fix redis cluster slots, proceeding with scale-up")
 	}
 	if err := k8sutils.AddRedisNodeToCluster(ctx, r.K8sClient, instance); err != nil {
-		return intctrlutil.RequeueE(ctx, err, "failed to add Redis cluster node")
+		return r.scaleUpError(ctx, instance, err)
 	}
 	monitoring.RedisClusterAddingNodeAttempt.WithLabelValues(instance.Namespace, instance.Name).Inc()
 	return intctrlutil.RequeueAfter(ctx, 10*time.Second, "added node, waiting for cluster convergence before rebalancing")
@@ -224,9 +192,16 @@ func (r *Reconciler) reconcileFollowerMembership(ctx context.Context, instance *
 
 	if followerReplicas > 0 {
 		logger.Info("All leader are part of the cluster, adding follower/replicas", "Leaders.Count", leaderCount, "Instance.Size", leaderCount, "Follower.Replicas", followerReplicas)
-		k8sutils.ExecuteRedisReplicationCommand(ctx, r.K8sClient, instance)
+		if err := k8sutils.ExecuteRedisReplicationCommand(ctx, r.K8sClient, instance); err != nil {
+			return r.scaleUpError(ctx, instance, err)
+		}
 	} else {
 		logger.Info("no follower/replicas configured, skipping replication configuration", "Leaders.Count", leaderCount, "Leader.Size", leaderCount, "Follower.Replicas", followerReplicas)
 	}
 	return intctrlutil.Reconciled()
+}
+
+func (r *Reconciler) scaleUpError(ctx context.Context, instance *rcvb2.RedisCluster, err error) (ctrl.Result, error) {
+	r.Recorder.Event(instance, corev1.EventTypeWarning, events.EventReasonRedisClusterScaleUp, err.Error())
+	return intctrlutil.RequeueE(ctx, err, "failed to add Redis cluster node")
 }

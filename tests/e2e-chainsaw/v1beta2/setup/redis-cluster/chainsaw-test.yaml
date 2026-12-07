@@ -241,7 +241,7 @@ spec:
 
     - name: Assert data
       try:
-        - script:
+        - script: &assertData
             timeout: 60s
             content: |
               kubectl exec --namespace "${NAMESPACE}" --container redis-cluster-v1beta2-leader redis-cluster-v1beta2-leader-0 -- sh -ec '
@@ -266,20 +266,63 @@ spec:
 
     - name: Assert data
       try:
+        - script: *assertData
+
+    - name: Scale down only followers
+      try:
+        - apply:
+            file: cluster-scale-down-follower.yaml
+        - assert:
+            timeout: 8m
+            resource:
+              apiVersion: redis.redis.opstreelabs.in/v1beta2
+              kind: RedisCluster
+              metadata:
+                name: redis-cluster-v1beta2
+              status:
+                state: Ready
+                readyLeaderReplicas: 3
+                readyFollowerReplicas: 2
         - script:
             timeout: 60s
             content: |
-              kubectl exec --namespace "${NAMESPACE}" --container redis-cluster-v1beta2-leader redis-cluster-v1beta2-leader-0 -- sh -ec '
-                i=0
-                while [ $i -lt 100 ]; do
-                  GOT=$(redis-cli -c --no-auth-warning --tls --cacert /tls/ca.crt get "key-$i")
-                  [ "$GOT" = "value-$i" ] || { echo "key-$i mismatch: got [$GOT]"; exit 1; }
-                  i=$((i + 1))
-                done
-                echo "OK"
-              '
+              set -eu
+              for member in leader-0 leader-1 leader-2 follower-0 follower-1; do
+                role=${member%-*}
+                nodes=$(kubectl exec -n "${NAMESPACE}" "redis-cluster-v1beta2-${member}" \
+                  -c "redis-cluster-v1beta2-${role}" -- redis-cli --tls --cacert /tls/ca.crt cluster nodes)
+                echo "$nodes" | awk '$3 ~ /(^|,)fail[?]?(,|$)/ { failed++ } END { exit !(NR == 5 && failed == 0) }'
+              done
+        - script: *assertData
+
+    - name: Rejoin nodes using retained PVCs
+      try:
+        - script:
+            content: &claimUIDs |
+              set -eu
+              claims=$(kubectl get pvc -n "${NAMESPACE}" -l 'redis_setup_type=cluster,app in (redis-cluster-v1beta2-leader,redis-cluster-v1beta2-follower)' \
+                -o jsonpath='{range .items[*]}{.metadata.uid}{"\n"}{end}')
+              test "$(echo "$claims" | wc -l)" -eq 16
+              echo "$claims" | sort
+            outputs:
+              - name: retainedClaims
+                value: ($stdout)
+        - apply:
+            file: cluster-scale-out.yaml
+        - assert:
+            timeout: 8m
+            file: cluster-scale-out-ready.yaml
+        - script:
+            content: *claimUIDs
             check:
-              (contains($stdout, 'OK')): true
+              ($stdout == $retainedClaims): true
+        - script:
+            content: |
+              set -eu
+              info=$(kubectl exec -n "${NAMESPACE}" redis-cluster-v1beta2-leader-0 \
+                -c redis-cluster-v1beta2-leader -- redis-cli --tls --cacert /tls/ca.crt cluster info)
+              echo "$info" | tr -d '\r' | grep -qx 'cluster_known_nodes:8'
+        - script: *assertData
 
     - name: redis-cluster-uninstall
       try:

@@ -456,9 +456,13 @@ func parseClusterNodeAddress(node clusterNodesResponse) (clusterNodeAddress, err
 }
 
 func clusterPodNames(cr *rcvb2.RedisCluster, role string) []string {
-	names := make([]string, 0, cr.Spec.GetReplicaCounts(role))
-	for i := range cr.Spec.GetReplicaCounts(role) {
-		names = append(names, fmt.Sprintf("%s-%s-%d", cr.Name, role, i))
+	return ordinalPodNames(cr.Name+"-"+role, cr.Spec.GetReplicaCounts(role))
+}
+
+func ordinalPodNames(prefix string, count int32) []string {
+	names := make([]string, 0, count)
+	for i := range count {
+		names = append(names, fmt.Sprintf("%s-%d", prefix, i))
 	}
 	return names
 }
@@ -547,6 +551,14 @@ func (n *clusterPods) nodes(ctx context.Context, name string) ([]clusterNodesRes
 }
 
 func (n *clusterNodePodNamer) resolvePod(ctx context.Context, node clusterNodesResponse) (string, bool, error) {
+	name, fallback, err := n.matchPod(ctx, node)
+	if err == nil && name == "" {
+		return "", false, fmt.Errorf("no pod of redis cluster %s/%s announces address %q or has node ID %s", n.cr.Namespace, n.cr.Name, node[1], node[0])
+	}
+	return name, fallback, err
+}
+
+func (n *clusterNodePodNamer) matchPod(ctx context.Context, node clusterNodesResponse) (string, bool, error) {
 	address, err := parseClusterNodeAddress(node)
 	if err != nil {
 		return "", false, err
@@ -574,7 +586,7 @@ func (n *clusterNodePodNamer) resolvePod(ctx context.Context, node clusterNodesR
 	if name, ok := n.byNodeID[node[0]]; ok {
 		return name, true, nil
 	}
-	return "", false, fmt.Errorf("no pod of redis cluster %s/%s announces address %q or has node ID %s", n.cr.Namespace, n.cr.Name, node[1], node[0])
+	return "", false, nil
 }
 
 func (n *clusterNodePodNamer) buildNodeIDIndex(ctx context.Context) map[string]string {
@@ -735,53 +747,36 @@ func createRedisReplicationCommand(ctx context.Context, client kubernetes.Interf
 	return cmd
 }
 
-// ExecuteRedisReplicationCommand will execute the replication command
-func ExecuteRedisReplicationCommand(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster) {
-	var podIP string
-	followerCounts := cr.Spec.GetReplicaCounts("follower")
-	leaderCounts := cr.Spec.GetReplicaCounts("leader")
-	followerPerLeader := followerCounts / leaderCounts
+// ExecuteRedisReplicationCommand joins each missing follower to the cluster.
+func ExecuteRedisReplicationCommand(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster) error {
+	pods := newClusterNodePodNamer(client, cr)
+	return pods.joinFollowers(ctx, pods.leaders, pods.followers)
+}
 
-	redisClient := configureRedisClient(ctx, client, cr, cr.Name+"-leader-0")
-	defer redisClient.Close()
-
-	nodes, err := redisservice.ClusterNodes(ctx, redisClient)
-	if err != nil {
-		log.FromContext(ctx).Error(err, "failed to get cluster nodes")
+func (pods *clusterNodePodNamer) joinFollowers(ctx context.Context, leaders, followers []string) error {
+	if len(leaders) == 0 {
+		return errors.New("cannot join followers without a leader")
 	}
-	for followerIdx := 0; followerIdx <= int(followerCounts)-1; {
-		for i := 0; i < int(followerPerLeader) && followerIdx <= int(followerCounts)-1; i++ {
-			followerPod := RedisDetails{
-				PodName:   cr.Name + "-follower-" + strconv.Itoa(followerIdx),
-				Namespace: cr.Namespace,
-			}
-			leaderPod := RedisDetails{
-				PodName:   cr.Name + "-leader-" + strconv.Itoa(followerIdx%int(leaderCounts)),
-				Namespace: cr.Namespace,
-			}
-			podIP = getRedisServerIP(ctx, client, followerPod)
-			if !checkRedisNodePresence(ctx, nodes, podIP) {
-				log.FromContext(ctx).V(1).Info("Adding node to cluster.", "Node.IP", podIP, "Follower.Pod", followerPod)
-				cmd := createRedisReplicationCommand(ctx, client, cr, leaderPod, followerPod)
-				redisClient := configureRedisClient(ctx, client, cr, followerPod.PodName)
-				pong, err := redisClient.Ping(ctx).Result()
-				redisClient.Close()
-				if err != nil {
-					log.FromContext(ctx).Error(err, "Failed to ping Redis server", "Follower.Pod", followerPod)
-					continue
-				}
-				if pong == "PONG" {
-					executeCommand(ctx, client, cr, cmd, cr.Name+"-leader-0")
-				} else {
-					log.FromContext(ctx).V(1).Info("Skipping execution of command due to failed Redis ping", "Follower.Pod", followerPod)
-				}
-			} else {
-				log.FromContext(ctx).V(1).Info("Skipping Adding node to cluster, already present.", "Follower.Pod", followerPod)
-			}
-
-			followerIdx++
+	nodes, err := pods.nodes(ctx, leaders[0])
+	if err != nil {
+		return err
+	}
+	for followerIdx, name := range followers {
+		present, err := pods.isPodInClusterNodes(ctx, nodes, name)
+		if err != nil {
+			return err
+		}
+		if present {
+			continue
+		}
+		leader := RedisDetails{PodName: leaders[followerIdx%len(leaders)], Namespace: pods.cr.Namespace}
+		follower := RedisDetails{PodName: name, Namespace: pods.cr.Namespace}
+		cmd := createRedisReplicationCommand(ctx, pods.client, pods.cr, leader, follower)
+		if err := clusterCLIResult(executeCommand1(ctx, pods.client, pods.cr, cmd, leader.PodName)); err != nil {
+			return fmt.Errorf("adding follower %s: %w", name, err)
 		}
 	}
+	return nil
 }
 
 type clusterNodesResponse = []string

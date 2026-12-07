@@ -9,6 +9,7 @@ import (
 	rvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redis/v1beta2"
 	rcvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/rediscluster/v1beta2"
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
+	ctrlcommon "github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -173,4 +174,29 @@ func TestHandleRedisClusterFinalizerKeepAfterDelete(t *testing.T) {
 			assertPVCsState(t, cl, ns, pvcNames, keep)
 		})
 	}
+}
+
+func TestFinalizeClusterDeletesRetainedClaimsByNamespaceAndRole(t *testing.T) {
+	cr := redisCommandTestCluster("cache", 1, nil)
+	cr.Spec.Storage = &rcvb2.ClusterStorage{NodeConfVolume: true}
+	var claims []client.Object
+	for _, role := range []string{"leader", "follower"} {
+		sts := "cache-" + role
+		higher := makePVCs(cr.Namespace, "node-conf-"+sts+"-4", sts+"-"+sts+"-4")
+		for _, pvc := range higher {
+			pvc.SetLabels(ctrlcommon.GetRedisStableLabels(sts, ctrlcommon.SetupTypeCluster, role))
+		}
+		claims = append(claims, higher...)
+	}
+	unrelated := makePVCs(cr.Namespace, "unrelated")
+	unrelated[0].SetLabels(ctrlcommon.GetRedisStableLabels("cache-follower", ctrlcommon.SetupTypeReplication, "follower"))
+	otherNamespace := makePVCs("elsewhere", claims[0].GetName())
+	otherNamespace[0].SetLabels(claims[0].GetLabels())
+	cl := clientfake.NewClientBuilder().WithScheme(newFinalizerTestScheme(t)).WithObjects(claims...).WithObjects(unrelated...).WithObjects(otherNamespace...).Build()
+	require.NoError(t, finalizeRedisClusterPVC(t.Context(), cl, cr))
+	for _, claim := range claims {
+		assertPVCsState(t, cl, cr.Namespace, []string{claim.GetName()}, false)
+	}
+	assertPVCsState(t, cl, cr.Namespace, []string{"unrelated"}, true)
+	assertPVCsState(t, cl, "elsewhere", []string{claims[0].GetName()}, true)
 }
