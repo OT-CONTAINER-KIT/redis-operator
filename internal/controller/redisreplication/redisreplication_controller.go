@@ -38,6 +38,7 @@ type Reconciler struct {
 	client.Client
 	k8sutils.StatefulSet
 	recoveryProbe                  replicationProbe
+	promoter                       masterPromoter
 	Healer                         redishealer.Healer
 	Checker                        redishealer.Checker
 	K8sClient                      kubernetes.Interface
@@ -625,6 +626,9 @@ func (r *Reconciler) reconcileReplicationTopology(ctx context.Context, instance 
 	configure := instance.EnableSentinel()
 	if repair && obs.InitializingHost() == "" {
 		master, configure, err = r.repairReplicationLinks(ctx, instance, topology, master, round, partial)
+		if errors.Is(err, errMasterPromoted) {
+			return intctrlutil.RequeueAfter(ctx, promotedMasterRecheckInterval, err.Error())
+		}
 		if err != nil {
 			log.FromContext(ctx).Error(err, "Failed to configure Redis replication", "master", master)
 			if !round.demotionPending {
@@ -676,6 +680,18 @@ func (r *Reconciler) needsLinkRepair(ctx context.Context, instance *rrvb2.RedisR
 }
 
 func (r *Reconciler) repairReplicationLinks(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, master string, round *replicationRound, partial bool) (string, bool, error) {
+	master, configure, err := r.repairObservedLinks(ctx, instance, topology, master, round, partial)
+	if !needsDetachedDataRecovery(topology, master, err) {
+		return master, configure, err
+	}
+	recovered, recoverErr := r.recoverDetachedData(ctx, instance, topology, round)
+	if recovered == "" && recoverErr == nil {
+		return master, configure, err
+	}
+	return recovered, instance.EnableSentinel(), recoverErr
+}
+
+func (r *Reconciler) repairObservedLinks(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, master string, round *replicationRound, partial bool) (string, bool, error) {
 	if len(topology.Masters) > 1 {
 		master, err := r.reconcileMultipleMasters(ctx, instance, topology, master, round)
 		return master, instance.EnableSentinel(), err
