@@ -1,0 +1,14 @@
+---
+apiVersion: redis.redis.opstreelabs.in/v1alpha1
+kind: RedisBackup
+metadata:
+  name: redis-standalone-backup
+spec:
+  redisClusterName: redis-standalone
+  targetKind: Redis
+  storageType: s3
+  s3:
+    bucket: redis-backups
+    region: us-east-1
+    endpoint: http://minio.minio.svc:9000
+    secretName: s3-credentials

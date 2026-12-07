@@ -37,8 +37,7 @@ type RedisRestoreSpec struct {
 	// +kubebuilder:validation:MinLength=1
 	RedisClusterName string `json:"redisClusterName"`
 
-	// TargetKind is the kind of the referenced Redis resource. Leave it empty
-	// to discover the kind by looking the resource up.
+	// TargetKind is the kind of the referenced resource. Discovered when empty.
 	// +optional
 	// +kubebuilder:validation:Enum=Redis;RedisReplication;RedisCluster
 	TargetKind string `json:"targetKind,omitempty"`
@@ -51,8 +50,8 @@ type RedisRestoreSpec struct {
 	// +optional
 	S3 *S3StorageConfig `json:"s3,omitempty"`
 
-	// BackupLocation is the full path to the backup directory in storage
-	// Example: s3://my-bucket/backups/redis-cluster/2026-06-01T02-00-00Z
+	// BackupLocation is a RedisBackup's status.backupLocation.
+	// Example: s3://my-bucket/backups/redis-cluster/my-backup-<uid>
 	// +kubebuilder:validation:Required
 	BackupLocation string `json:"backupLocation"`
 }
@@ -72,8 +71,7 @@ type RedisRestoreStatus struct {
 	RestoreCompletedTime *metav1.Time `json:"restoreCompletedTime,omitempty"`
 
 	// ObservedGeneration is the spec generation this status refers to. A
-	// restore is destructive, so a failed one is not retried against the same
-	// spec until the user changes it.
+	// failed restore is not retried until the spec changes.
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
@@ -83,9 +81,8 @@ type RedisRestoreStatus struct {
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 
-	// Rollback records what the in-flight restore has changed on the target,
-	// so that if the operator restarts mid-restore the next reconcile can put
-	// the workload back instead of guessing. It is cleared on completion.
+	// Rollback records what an in-flight restore changed on the target, so an
+	// operator restart can undo it. Cleared on completion.
 	// +optional
 	Rollback *RestoreRollbackState `json:"rollback,omitempty"`
 }
@@ -96,21 +93,17 @@ type RestoreRollbackState struct {
 	TargetKind string `json:"targetKind,omitempty"`
 	// Annotated is true once the target's skip-reconcile annotation was set.
 	Annotated bool `json:"annotated,omitempty"`
-	// StatefulSetReplicas holds the original replica count of every
-	// StatefulSet the restore scales, keyed by name.
+	// StatefulSetReplicas holds original replica counts, keyed by StatefulSet.
 	// +optional
 	StatefulSetReplicas map[string]int32 `json:"statefulSetReplicas,omitempty"`
-	// SentinelsAnnotated lists RedisSentinel resources whose skip-reconcile
-	// annotation the restore set.
+	// SentinelsAnnotated lists RedisSentinels the restore suspended.
 	// +optional
 	SentinelsAnnotated []string `json:"sentinelsAnnotated,omitempty"`
-	// SentinelReplicas holds the original replica count of every sentinel
-	// StatefulSet the restore scaled to zero, keyed by name.
+	// SentinelReplicas holds original sentinel replica counts, keyed by StatefulSet.
 	// +optional
 	SentinelReplicas map[string]int32 `json:"sentinelReplicas,omitempty"`
-	// Destructive is true once the target's existing data has been removed.
-	// From then on an interrupted restore must not be rolled back
-	// automatically: the old data is gone and the archive is the only copy.
+	// Destructive is set once the target's data was removed; an interrupted
+	// restore is then left suspended rather than rolled back.
 	Destructive bool `json:"destructive,omitempty"`
 }
 
@@ -121,9 +114,8 @@ type RestoreRollbackState struct {
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`,description="Current restore phase"
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
-// RedisRestore defines a restore operation for a Redis cluster from a backup.
-// When created, the operator downloads the backup from storage, scales down the
-// target Redis, restores dump.rdb and node.conf, and scales it back up.
+// RedisRestore loads a RedisBackup archive into a Redis, RedisReplication or
+// RedisCluster, replacing its data and rebuilding its topology.
 type RedisRestore struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

@@ -19,7 +19,6 @@ package backuputil
 import (
 	"context"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -43,11 +42,8 @@ type S3Params struct {
 	SecretKey string
 }
 
-// ReadS3Credentials reads the access key pair from a Secret through the
-// uncached clientset. Reading it through the manager's client would start a
-// cluster-wide Secret informer in the operator — every Secret in every
-// namespace held in its memory — which is why the rest of the operator also
-// reads Secrets this way.
+// ReadS3Credentials reads the access key pair through the uncached clientset;
+// the manager's cached client would start a cluster-wide Secret informer.
 func ReadS3Credentials(ctx context.Context, cs kubernetes.Interface, namespace, name string) (accessKey, secretKey string, err error) {
 	secret, err := cs.CoreV1().Secrets(namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
@@ -64,14 +60,12 @@ func ReadS3Credentials(ctx context.Context, cs kubernetes.Interface, namespace, 
 	return string(secret.Data["AWS_ACCESS_KEY_ID"]), string(secret.Data["AWS_SECRET_ACCESS_KEY"]), nil
 }
 
-// NewS3Client builds an S3 client, using path-style addressing whenever a
-// custom endpoint is configured so S3-compatible servers such as MinIO work.
+// NewS3Client builds an S3 client; a custom endpoint (MinIO etc.) switches it
+// to path-style addressing.
 func NewS3Client(ctx context.Context, p S3Params) (*s3.Client, error) {
 	cfg, err := awsconfig.LoadDefaultConfig(ctx,
 		awsconfig.WithRegion(p.Region),
-		awsconfig.WithCredentialsProvider(
-			credentials.NewStaticCredentialsProvider(p.AccessKey, p.SecretKey, ""),
-		),
+		awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(p.AccessKey, p.SecretKey, "")),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load AWS config: %w", err)
@@ -84,8 +78,8 @@ func NewS3Client(ctx context.Context, p S3Params) (*s3.Client, error) {
 	}), nil
 }
 
-// ParseS3URI splits "s3://bucket/some/prefix" into its parts. A location with
-// no scheme is treated as a bare prefix in the caller's configured bucket.
+// ParseS3URI splits "s3://bucket/prefix". A location without the scheme is a
+// prefix in defaultBucket.
 func ParseS3URI(location, defaultBucket string) (bucket, prefix string, err error) {
 	trimmed := strings.TrimSpace(location)
 	if trimmed == "" {
@@ -104,92 +98,85 @@ func ParseS3URI(location, defaultBucket string) (bucket, prefix string, err erro
 	return defaultBucket, strings.Trim(trimmed, "/"), nil
 }
 
-// UploadDir uploads every regular file under localDir, preserving the relative
-// directory structure beneath prefix.
-//
-// The transfer manager switches to multipart above its part size, so a single
-// RDB or AOF larger than the 5 GiB PutObject limit is not an EntityTooLarge
-// failure discovered only after the whole snapshot was taken.
-func UploadDir(ctx context.Context, c *s3.Client, bucket, prefix, localDir string) error {
+// UploadDir uploads every file under localDir beneath prefix. commitFile, if
+// set, is uploaded last, so its presence marks a complete upload. The
+// transfer manager goes multipart for objects past the 5 GiB PutObject limit.
+func UploadDir(ctx context.Context, c *s3.Client, bucket, prefix, localDir, commitFile string) error {
+	files, err := listFiles(localDir)
+	if err != nil {
+		return err
+	}
 	uploader := transfermanager.New(c)
-	return filepath.Walk(localDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
+	for rel := range files {
+		if rel == commitFile {
+			continue
+		}
+		if err := uploadFile(ctx, uploader, bucket, prefix, localDir, rel); err != nil {
 			return err
 		}
-		if info.IsDir() || !info.Mode().IsRegular() {
-			return nil
-		}
-		rel, err := filepath.Rel(localDir, path)
-		if err != nil {
-			return err
-		}
-		// #nosec G304,G122 -- path is produced by walking localDir, a directory
-		// this process created under os.MkdirTemp.
-		f, err := os.Open(path)
-		if err != nil {
-			return fmt.Errorf("failed to open %s: %w", path, err)
-		}
-		defer f.Close()
-
-		key := prefix + "/" + filepath.ToSlash(rel)
-		if _, err := uploader.UploadObject(ctx, &transfermanager.UploadObjectInput{
-			Bucket: &bucket,
-			Key:    &key,
-			Body:   f,
-		}); err != nil {
-			return fmt.Errorf("failed to upload s3://%s/%s: %w", bucket, key, err)
-		}
+	}
+	if commitFile == "" {
 		return nil
-	})
+	}
+	return uploadFile(ctx, uploader, bucket, prefix, localDir, commitFile)
 }
 
-// DownloadPrefix pulls every object under prefix into localDir, recreating the
-// relative layout. It returns how many objects were written.
-func DownloadPrefix(ctx context.Context, c *s3.Client, bucket, prefix, localDir string) (int, error) {
-	p := strings.TrimSuffix(prefix, "/") + "/"
-	pager := s3.NewListObjectsV2Paginator(c, &s3.ListObjectsV2Input{
-		Bucket: &bucket,
-		Prefix: &p,
-	})
+func uploadFile(ctx context.Context, u *transfermanager.Client, bucket, prefix, localDir, rel string) error {
+	// #nosec G304 -- rel comes from walking a directory this process created.
+	f, err := os.Open(filepath.Join(localDir, filepath.FromSlash(rel)))
+	if err != nil {
+		return fmt.Errorf("failed to open %s: %w", rel, err)
+	}
+	defer f.Close()
+	key := prefix + "/" + rel
+	if _, err := u.UploadObject(ctx, &transfermanager.UploadObjectInput{Bucket: &bucket, Key: &key, Body: f}); err != nil {
+		return fmt.Errorf("failed to upload s3://%s/%s: %w", bucket, key, err)
+	}
+	return nil
+}
 
-	// Object keys are attacker-influenced input, so every write is scoped to
-	// an *os.Root: the kernel refuses any path resolving outside localDir.
+// DownloadPrefix pulls every object under prefix into localDir and returns
+// how many were written. Keys are untrusted, so writes go through an *os.Root.
+func DownloadPrefix(ctx context.Context, c *s3.Client, bucket, prefix, localDir string) (int, error) {
 	root, err := os.OpenRoot(localDir)
 	if err != nil {
 		return 0, fmt.Errorf("failed to open %s as a root: %w", localDir, err)
 	}
 	defer root.Close()
 
+	p := strings.TrimSuffix(prefix, "/") + "/"
 	count := 0
+	err = eachObject(ctx, c, bucket, p, func(key string) error {
+		rel, err := sanitizeEntryName(strings.TrimPrefix(key, p))
+		if err != nil || rel == "" {
+			return err
+		}
+		if err := downloadObject(ctx, c, root, bucket, key, rel); err != nil {
+			return err
+		}
+		count++
+		return nil
+	})
+	return count, err
+}
+
+func eachObject(ctx context.Context, c *s3.Client, bucket, prefix string, fn func(key string) error) error {
+	pager := s3.NewListObjectsV2Paginator(c, &s3.ListObjectsV2Input{Bucket: &bucket, Prefix: &prefix})
 	for pager.HasMorePages() {
 		page, err := pager.NextPage(ctx)
 		if err != nil {
-			return count, fmt.Errorf("failed to list s3://%s/%s: %w", bucket, p, err)
+			return fmt.Errorf("failed to list s3://%s/%s: %w", bucket, prefix, err)
 		}
 		for _, obj := range page.Contents {
-			key := *obj.Key
-			if strings.HasSuffix(key, "/") {
+			if strings.HasSuffix(*obj.Key, "/") {
 				continue
 			}
-			rel, err := sanitizeEntryName(strings.TrimPrefix(key, p))
-			if err != nil {
-				return count, err
+			if err := fn(*obj.Key); err != nil {
+				return err
 			}
-			if rel == "" {
-				continue
-			}
-			if parent := filepath.Dir(rel); parent != "." {
-				if err := root.MkdirAll(parent, 0o750); err != nil {
-					return count, fmt.Errorf("failed to create %s: %w", parent, err)
-				}
-			}
-			if err := downloadObject(ctx, c, root, bucket, key, rel); err != nil {
-				return count, err
-			}
-			count++
 		}
 	}
-	return count, nil
+	return nil
 }
 
 func downloadObject(ctx context.Context, c *s3.Client, root *os.Root, bucket, key, dest string) error {
@@ -198,51 +185,13 @@ func downloadObject(ctx context.Context, c *s3.Client, root *os.Root, bucket, ke
 		return fmt.Errorf("failed to download s3://%s/%s: %w", bucket, key, err)
 	}
 	defer resp.Body.Close()
-
-	out, err := root.OpenFile(dest, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-	if err != nil {
-		return fmt.Errorf("failed to create %s: %w", dest, err)
-	}
-	if _, err := io.Copy(out, resp.Body); err != nil {
-		_ = out.Close()
-		return fmt.Errorf("failed to write %s: %w", dest, err)
-	}
-	return out.Close()
+	return writeRootFile(root, dest, resp.Body)
 }
 
-// ListPrefixes returns the immediate "sub-directories" under prefix, which the
-// backup layout uses one-per-run for retention decisions.
-func ListPrefixes(ctx context.Context, c *s3.Client, bucket, prefix string) ([]string, error) {
-	p := strings.TrimSuffix(prefix, "/") + "/"
-	delim := "/"
-	pager := s3.NewListObjectsV2Paginator(c, &s3.ListObjectsV2Input{
-		Bucket:    &bucket,
-		Prefix:    &p,
-		Delimiter: &delim,
-	})
-
-	var out []string
-	for pager.HasMorePages() {
-		page, err := pager.NextPage(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("failed to list s3://%s/%s: %w", bucket, p, err)
-		}
-		for _, cp := range page.CommonPrefixes {
-			if cp.Prefix != nil {
-				out = append(out, strings.TrimSuffix(*cp.Prefix, "/"))
-			}
-		}
-	}
-	return out, nil
-}
-
-// DeletePrefix removes every object beneath prefix. It is used both by the
-// retention sweep and by the finalizer, so deleting a RedisBackup no longer
-// leaves its objects behind forever.
+// DeletePrefix removes every object beneath prefix.
 func DeletePrefix(ctx context.Context, c *s3.Client, bucket, prefix string) (int, error) {
 	p := strings.TrimSuffix(prefix, "/") + "/"
 	pager := s3.NewListObjectsV2Paginator(c, &s3.ListObjectsV2Input{Bucket: &bucket, Prefix: &p})
-
 	deleted := 0
 	for pager.HasMorePages() {
 		page, err := pager.NextPage(ctx)

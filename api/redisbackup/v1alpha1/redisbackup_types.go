@@ -68,10 +68,7 @@ type RedisBackupSpec struct {
 	// +kubebuilder:validation:MinLength=1
 	RedisClusterName string `json:"redisClusterName"`
 
-	// TargetKind is the kind of the referenced Redis resource. Each kind lays
-	// its StatefulSets and containers out differently, so the controller has to
-	// know which one it is looking at. Leave it empty to discover the kind by
-	// looking the resource up.
+	// TargetKind is the kind of the referenced resource. Discovered when empty.
 	// +optional
 	// +kubebuilder:validation:Enum=Redis;RedisReplication;RedisCluster
 	TargetKind string `json:"targetKind,omitempty"`
@@ -85,24 +82,19 @@ type RedisBackupSpec struct {
 	// +optional
 	S3 *S3StorageConfig `json:"s3,omitempty"`
 
-	// Schedule is reserved for recurring backups and is NOT implemented yet.
-	// Setting it is rejected rather than ignored, so a backup can never appear
-	// to be scheduled when nothing will run it. Use a CronJob that creates
-	// RedisBackup resources until this is supported.
+	// Schedule is reserved and not implemented; setting it is rejected. Create
+	// RedisBackup resources from a CronJob instead.
 	// +optional
 	Schedule string `json:"schedule,omitempty"`
 
-	// RetentionDays is how many days after completion the controller deletes
-	// this backup's objects from storage. Zero (the default) keeps them
-	// indefinitely. Expiry is recorded on the resource's status and conditions
-	// when it happens.
+	// RetentionDays deletes the stored objects this many days after completion.
+	// Zero (the default) keeps them indefinitely.
 	// +optional
 	// +kubebuilder:validation:Minimum=0
 	RetentionDays int32 `json:"retentionDays,omitempty"`
 
-	// CleanupPolicy decides what happens to the stored objects when this
-	// resource is deleted. "Retain" keeps them, which is the safe default;
-	// "Delete" removes this backup's own prefix from storage.
+	// CleanupPolicy is what happens to the stored objects when this resource is
+	// deleted: Retain (default) keeps them, Delete removes them.
 	// +optional
 	// +kubebuilder:default=Retain
 	// +kubebuilder:validation:Enum=Retain;Delete
@@ -128,8 +120,8 @@ type RedisBackupStatus struct {
 	// +optional
 	Message string `json:"message,omitempty"`
 
-	// BackupLocation is the full path where the backup file was stored
-	// Example: s3://my-bucket/backups/redis-cluster/2026-05-05T02-00-00Z.rdb
+	// BackupLocation is the S3 prefix holding the archive, to pass to a RedisRestore.
+	// Example: s3://my-bucket/backups/redis-cluster/my-backup-<uid>
 	// +optional
 	BackupLocation string `json:"backupLocation,omitempty"`
 
@@ -158,9 +150,8 @@ type RedisBackupStatus struct {
 // +kubebuilder:printcolumn:name="Last Backup",type=string,JSONPath=`.status.lastBackupTime`,description="Timestamp of last successful backup"
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
-// RedisBackup defines a backup operation for a Redis cluster.
-// When created, the operator will snapshot the target Redis cluster
-// and upload the backup file to the configured storage backend.
+// RedisBackup snapshots a Redis, RedisReplication or RedisCluster once and
+// uploads the archive to S3.
 type RedisBackup struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
