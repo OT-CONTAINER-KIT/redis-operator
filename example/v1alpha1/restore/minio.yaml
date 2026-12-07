@@ -1,15 +1,12 @@
 # In-cluster MinIO used as the S3 backend by every example in this directory.
----
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: minio
+# Apply it in the namespace of the Redis workload; the backup and restore
+# examples reach it at minio.default.svc, so change that host if you use
+# another namespace.
 ---
 apiVersion: v1
 kind: Secret
 metadata:
   name: minio-root
-  namespace: minio
 type: Opaque
 stringData:
   MINIO_ROOT_USER: minioadmin
@@ -19,7 +16,6 @@ apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: minio-data
-  namespace: minio
 spec:
   accessModes: ["ReadWriteOnce"]
   resources:
@@ -30,7 +26,6 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: minio
-  namespace: minio
 spec:
   replicas: 1
   selector:
@@ -68,7 +63,6 @@ apiVersion: v1
 kind: Service
 metadata:
   name: minio
-  namespace: minio
 spec:
   selector:
     app: minio
@@ -80,7 +74,6 @@ apiVersion: batch/v1
 kind: Job
 metadata:
   name: create-bucket
-  namespace: minio
 spec:
   backoffLimit: 10
   template:
@@ -94,15 +87,13 @@ spec:
             - name: HOME
               value: /tmp
             - name: MC_HOST_local
-              value: http://minioadmin:minioadmin123@minio.minio.svc:9000
+              value: http://minioadmin:minioadmin123@minio:9000
 ---
-# Credentials the RedisBackup/RedisRestore resources read. Create it in the
-# namespace of the Redis workload.
+# Credentials the RedisBackup/RedisRestore resources read.
 apiVersion: v1
 kind: Secret
 metadata:
   name: s3-credentials
-  namespace: default
 type: Opaque
 stringData:
   AWS_ACCESS_KEY_ID: minioadmin

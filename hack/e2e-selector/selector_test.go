@@ -21,13 +21,13 @@ func TestRepositoryManifests(t *testing.T) {
 	for dir, test := range tests {
 		require.NotEmpty(t, test.Name, dir)
 		scope := test.Labels[scopeLabel]
-		require.Contains(t, []string{"standalone", "cluster", "replication", "sentinel"}, scope, dir)
+		require.Contains(t, []string{"standalone", "cluster", "replication", "sentinel", "backup"}, scope, dir)
 		if sentinel, ok := test.Labels[sentinelLabel]; ok {
 			require.Contains(t, []string{"true", "false"}, sentinel, dir)
 		}
 		counts[scope]++
 	}
-	for _, scope := range []string{"standalone", "cluster", "replication", "sentinel"} {
+	for _, scope := range []string{"standalone", "cluster", "replication", "sentinel", "backup"} {
 		require.Positive(t, counts[scope], scope)
 	}
 	require.Equal(t, "true", tests["sentinel-tls/redis-replication"].Labels[sentinelLabel])
@@ -36,7 +36,7 @@ func TestRepositoryManifests(t *testing.T) {
 func fixtureSuite(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
-	for _, dir := range []string{"standalone", "cluster", "replication", "embedded", "sentinel"} {
+	for _, dir := range []string{"standalone", "cluster", "replication", "embedded", "sentinel", "backup"} {
 		scope := dir
 		extra := ""
 		if dir == "embedded" {
@@ -69,7 +69,9 @@ func TestSelectFiles(t *testing.T) {
 		{"custom test root", []string{path.Join(root, "cluster", manifestName)}, "selected", []string{"cluster"}},
 		{"deleted", []string{suite + "removed/input.yaml", suite + "removed/" + manifestName}, "skip", nil},
 		{"union", []string{suite + "standalone/input.yaml", suite + "cluster/" + manifestName, "api/rediscluster/types.go"}, "selected", []string{"cluster", "standalone"}},
-		{"all scopes covered", []string{"api/redis/types.go", "api/rediscluster/types.go", "api/redisreplication/types.go"}, "all", []string{"."}},
+		{"backup", []string{"internal/controller/redisrestore/restore.go"}, "selected", []string{"backup"}},
+		{"backup shared fixture", []string{suite + "backup-restore/minio.yaml"}, "selected", []string{"backup"}},
+		{"all scopes covered", []string{"api/redis/types.go", "api/rediscluster/types.go", "api/redisreplication/types.go", "api/redisbackup/v1alpha1/types.go"}, "all", []string{"."}},
 		{"outside test", []string{suite + "helper.yaml"}, "all", []string{"."}},
 		{"unknown test subtree", []string{suite + "missing/helper.yaml"}, "all", []string{"."}},
 		{"other suite", []string{"tests/e2e-chainsaw/v1/cluster/" + manifestName}, "all", []string{"."}},
@@ -151,13 +153,13 @@ func TestGitHubOutputs(t *testing.T) {
 	require.True(t, ok)
 	require.NotEqual(t, first, second)
 	require.Equal(t, []string{
-		"mode=selected", "reason=Changed paths match 2 of 5 tests", "test_dirs<<" + first,
+		"mode=selected", "reason=Changed paths match 2 of 6 tests", "test_dirs<<" + first,
 		path.Join(root, "embedded"), path.Join(root, "sentinel"), first,
 		"mode=skip", "reason=No changed paths require E2E tests", "test_dirs<<" + second, second, "",
 	}, lines)
 	data, err = os.ReadFile(summary)
 	require.NoError(t, err)
-	require.Contains(t, string(data), "| selected | Changed paths match 2 of 5 tests |")
+	require.Contains(t, string(data), "| selected | Changed paths match 2 of 6 tests |")
 	require.Contains(t, string(data), path.Join(root, "sentinel"))
 	require.Contains(t, string(data), "| skip | No changed paths require E2E tests | None |")
 	require.Contains(t, log.String(), "Mode: selected")

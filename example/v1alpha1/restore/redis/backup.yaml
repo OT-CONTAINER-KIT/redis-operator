@@ -10,5 +10,5 @@ spec:
   s3:
     bucket: redis-backups
     region: us-east-1
-    endpoint: http://minio.minio.svc:9000
+    endpoint: http://minio.default.svc:9000
     secretName: s3-credentials

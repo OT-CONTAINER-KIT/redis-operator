@@ -1,0 +1,15 @@
+---
+apiVersion: redis.redis.opstreelabs.in/v1alpha1
+kind: RedisRestore
+metadata:
+  name: ($name)
+spec:
+  redisClusterName: redis-standalone
+  targetKind: Redis
+  storageType: s3
+  backupLocation: ($location)
+  s3:
+    bucket: redis-backups
+    region: us-east-1
+    endpoint: (join('', ['http://minio.', $namespace, '.svc:9000']))
+    secretName: s3-credentials

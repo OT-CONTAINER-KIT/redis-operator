@@ -1,0 +1,8 @@
+---
+apiVersion: redis.redis.opstreelabs.in/v1alpha1
+kind: RedisRestore
+metadata:
+  name: restore-corrupt
+status:
+  phase: Failed
+  (contains(message || '','backup is incomplete or corrupt')): true
