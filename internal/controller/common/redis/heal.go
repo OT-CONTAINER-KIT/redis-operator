@@ -335,12 +335,19 @@ func forEachSentinel(ctx context.Context, k8s kubernetes.Interface, client redis
 func (h *healer) SentinelSet(ctx context.Context, rs *rsvb2.RedisSentinel, master string) error {
 	cfg := rs.Spec.RedisSentinelConfig
 	return forEachSentinel(ctx, h.k8s, h.redis, rs, func(sentinel redis.Service) error {
+		// Each SENTINEL SET rewrites and fsyncs sentinel.conf; a slow save puts
+		// Sentinel in TILT mode. Only send the values that changed. When the
+		// current ones cannot be read, send them all.
+		current, err := sentinel.SentinelMaster(ctx, cfg.MasterGroupName)
+		if err != nil {
+			current = nil
+		}
 		for key, value := range map[string]string{
 			"down-after-milliseconds": cfg.DownAfterMilliseconds,
 			"parallel-syncs":          cfg.ParallelSyncs,
 			"failover-timeout":        cfg.FailoverTimeout,
 		} {
-			if value == "" {
+			if value == "" || current[key] == value {
 				continue
 			}
 			if err := sentinel.SentinelSet(ctx, cfg.MasterGroupName, key, value); err != nil {
