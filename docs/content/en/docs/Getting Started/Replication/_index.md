@@ -109,11 +109,21 @@ kubectl apply -f replication.yaml
 
 ## Sentinel Mode
 
-RedisReplication supports an integrated Sentinel mode for automatic failover and high availability. When Sentinel mode is enabled, the operator deploys Redis Sentinel alongside the Redis replication cluster.
+Embedded Sentinel (`RedisReplication.spec.sentinel`) is the recommended way to run Sentinel-backed high availability. When Sentinel mode is enabled, a single controller manages both the Redis replication StatefulSet and the Sentinel StatefulSet alongside it, avoiding coordination races with a standalone `RedisSentinel` controller.
 
 ### Enabling Sentinel Mode
 
-Add the `sentinel` section to your RedisReplication spec:
+Via Helm, enable embedded Sentinel on the `redis-replication` chart:
+
+```shell
+helm install redis-replication ot-helm/redis-replication \
+  --set redisReplication.clusterSize=3 \
+  --set sentinel.enabled=true \
+  --set sentinel.size=3 \
+  --namespace ot-operators
+```
+
+Or add the `sentinel` section to your `RedisReplication` YAML spec:
 
 ```yaml
 ---
