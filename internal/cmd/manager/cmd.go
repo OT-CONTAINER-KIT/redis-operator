@@ -37,6 +37,7 @@ import (
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/k8sutils"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/monitoring"
 	coreWebhook "github.com/OT-CONTAINER-KIT/redis-operator/internal/webhook"
+	rediscli "github.com/redis/go-redis/v9"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	"k8s.io/client-go/kubernetes"
@@ -122,8 +123,9 @@ func addFlags(cmd *cobra.Command, opts *managerOptions) {
 
 // runManager executes the main logic of the manager
 func runManager(opts *managerOptions) error {
-	// Setup logging
-	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts.zapOptions)))
+	logger := zap.New(zap.UseFlagOptions(&opts.zapOptions))
+	ctrl.SetLogger(logger)
+	rediscli.SetLogger(newGoRedisLogger(logger.WithName("go-redis")))
 
 	monitoring.RegisterRedisReplicationMetrics()
 	monitoring.RegisterRedisClusterMetrics()
