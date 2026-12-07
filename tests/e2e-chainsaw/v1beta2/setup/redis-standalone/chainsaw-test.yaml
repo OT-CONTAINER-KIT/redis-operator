@@ -19,6 +19,15 @@ spec:
         - assert:
             file: ready-pvc.yaml
 
+    - name: Verify REDIS_MAX_MEMORY env variable
+      try:
+        - script:
+            timeout: 30s
+            content: >
+              kubectl exec -n ${NAMESPACE} redis-standalone-v1beta2-0 -c redis-standalone-v1beta2 -- env 2>&1
+            check:
+              (contains($stdout, 'REDIS_MAX_MEMORY=107374182')): true
+
     - name: Check maxmemory
       try:
         - script:
@@ -26,10 +35,9 @@ spec:
             content: |
               #!/bin/bash
               set -e
-              # maxmemory should not equal to 0
               MAXMEMORY=$(kubectl exec -n ${NAMESPACE} redis-standalone-v1beta2-0 -c redis-standalone-v1beta2 -- redis-cli --no-auth-warning config get maxmemory | grep -A1 "maxmemory" | tail -n1)
-              if [ "$MAXMEMORY" = "0" ]; then
-                echo "maxmemory value is $MAXMEMORY, expected not 0"
+              if [ "$MAXMEMORY" != "107374182" ]; then
+                echo "maxmemory value is $MAXMEMORY, expected 107374182"
                 exit 1
               fi
               exit 0

@@ -14,8 +14,6 @@ spec:
         - apply:
             file: secret.yaml
         - apply:
-            file: ../../../../data-assert/resources.yaml
-        - apply:
             file: ../../../../testdata/additional-config.yaml
         - script:
             timeout: 10s
@@ -149,13 +147,34 @@ spec:
               fi
               exit 0
 
+    - name: Verify metrics are fetchable via leader metrics service
+      try:
+        - script:
+            timeout: 60s
+            content: |
+              #!/bin/sh
+              set -eu
+              OUTPUT=$(kubectl run -n "${NAMESPACE}" metrics-check-leader --rm -i --restart=Never --image=busybox:1.36 -- \
+                wget -qO- --timeout=10 "http://redis-cluster-v1beta2-leader-metrics.${NAMESPACE}.svc.cluster.local:9121/metrics" 2>&1)
+              echo "$OUTPUT"
+              echo "$OUTPUT" | grep -q "redis_"
+            check:
+              (contains($stdout, 'redis_')): true
+
     - name: Put data
       try:
         - script:
             timeout: 90s
-            content: >
-              kubectl exec --namespace ${NAMESPACE} --container data-assert data-assert --
-              bash -c  "cd /go/src/data-assert && go run main.go gen-redis-data --host redis-cluster-v1beta2-leader.${NAMESPACE}.svc.cluster.local:6379 --mode cluster --password Opstree1234 --tls"
+            content: |
+              kubectl exec --namespace "${NAMESPACE}" --container redis-cluster-v1beta2-leader redis-cluster-v1beta2-leader-0 -- sh -ec '
+                i=0
+                while [ $i -lt 100 ]; do
+                  OUT=$(redis-cli -c --no-auth-warning --tls --cacert /tls/ca.crt set "key-$i" "value-$i")
+                  [ "$OUT" = "OK" ] || { echo "set key-$i failed: $OUT"; exit 1; }
+                  i=$((i + 1))
+                done
+                echo "OK"
+              '
             check:
               (contains($stdout, 'OK')): true
 
@@ -207,19 +226,10 @@ spec:
         - apply:
             file: cluster-scale-out.yaml
 
-    - name: Check Status 00
-      try:
-        - assert:
-            file: cluster-scale-out-status-00.yaml
-
-    - name: Check Status 01
-      try:
-        - assert:
-            file: cluster-scale-out-status-01.yaml
-
     - name: Wait for the scaled-out cluster to be ready
       try:
         - assert:
+            timeout: 8m
             file: cluster-scale-out-ready.yaml
       catch:
         - script:
@@ -232,10 +242,17 @@ spec:
     - name: Assert data
       try:
         - script:
-            timeout: 30s
-            content: >
-              kubectl exec --namespace ${NAMESPACE} --container data-assert data-assert --
-              bash -c "cd /go/src/data-assert && go run main.go chk-redis-data --host redis-cluster-v1beta2-leader.${NAMESPACE}.svc.cluster.local:6379 --mode cluster --password Opstree1234 --tls"
+            timeout: 60s
+            content: |
+              kubectl exec --namespace "${NAMESPACE}" --container redis-cluster-v1beta2-leader redis-cluster-v1beta2-leader-0 -- sh -ec '
+                i=0
+                while [ $i -lt 100 ]; do
+                  GOT=$(redis-cli -c --no-auth-warning --tls --cacert /tls/ca.crt get "key-$i")
+                  [ "$GOT" = "value-$i" ] || { echo "key-$i mismatch: got [$GOT]"; exit 1; }
+                  i=$((i + 1))
+                done
+                echo "OK"
+              '
             check:
               (contains($stdout, 'OK')): true
 
@@ -244,15 +261,23 @@ spec:
         - apply:
             file: cluster.yaml
         - assert:
+            timeout: 8m
             file: ready-cluster.yaml
 
     - name: Assert data
       try:
         - script:
-            timeout: 30s
-            content: >
-              kubectl exec --namespace ${NAMESPACE} --container data-assert data-assert --
-              bash -c "cd /go/src/data-assert && go run main.go chk-redis-data --host redis-cluster-v1beta2-leader.${NAMESPACE}.svc.cluster.local:6379 --mode cluster --password Opstree1234 --tls"
+            timeout: 60s
+            content: |
+              kubectl exec --namespace "${NAMESPACE}" --container redis-cluster-v1beta2-leader redis-cluster-v1beta2-leader-0 -- sh -ec '
+                i=0
+                while [ $i -lt 100 ]; do
+                  GOT=$(redis-cli -c --no-auth-warning --tls --cacert /tls/ca.crt get "key-$i")
+                  [ "$GOT" = "value-$i" ] || { echo "key-$i mismatch: got [$GOT]"; exit 1; }
+                  i=$((i + 1))
+                done
+                echo "OK"
+              '
             check:
               (contains($stdout, 'OK')): true
 

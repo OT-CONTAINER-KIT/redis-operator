@@ -17,8 +17,6 @@ spec:
     - try:
         - apply:
             file: ha.yaml
-        - apply:
-            file: ../../../../data-assert/resources.yaml
         # create certificate secret use script, because the namespace name is unknown in the yaml file
         - script:
             timeout: 10s
@@ -154,18 +152,32 @@ spec:
                   redis_setup_type: replication
               (metadata.name != $master): true
 
+    - name: Reject unauthenticated Sentinel client
+      try:
+        - script:
+            timeout: 10s
+            content: |
+              kubectl exec -n "${NAMESPACE}" redis-sentinel-sentinel-0 -c redis-sentinel-sentinel -- \
+                env -u REDISCLI_AUTH redis-cli --tls --cacert /tls/ca.crt -p 26379 ping 2>&1 || true
+            check:
+              (contains($stdout, 'NOAUTH')): true
+
     - name: Put data
       try:
         - script:
-            timeout: 90s
-            content: >
-              kubectl exec --namespace ${NAMESPACE} --container data-assert data-assert --
-              bash -c  "cd /go/src/data-assert && go run main.go gen-redis-data \
-                        --host redis-sentinel-sentinel.${NAMESPACE}.svc.cluster.local:26379 \
-                        --mode sentinel \
-                        --tls \
-                        --password-sentinel Opstree@1234sentinel \
-                        --password Opstree@1234replication"
+            timeout: 60s
+            content: |
+              kubectl exec --namespace "${NAMESPACE}" -c redis-sentinel-sentinel redis-sentinel-sentinel-0 -- sh -ec '
+                ADDR=$(redis-cli --no-auth-warning --tls --cacert /tls/ca.crt -a Opstree@1234sentinel -p 26379 --raw sentinel get-master-addr-by-name myMaster)
+                HOST=$(printf "%s\n" "$ADDR" | sed -n "1p")
+                PORT=$(printf "%s\n" "$ADDR" | sed -n "2p")
+                [ -n "$HOST" ] && [ -n "$PORT" ]
+                i=0
+                (while [ $i -lt 100 ]; do printf "SET key-%d value-%d\n" "$i" "$i"; i=$((i + 1)); done) \
+                  | redis-cli --no-auth-warning --tls --cacert /tls/ca.crt -a Opstree@1234replication -h "$HOST" -p "$PORT" \
+                  | grep -c "^OK$" | grep -qx 100
+                echo "OK"
+              '
             check:
               (contains($stdout, 'OK')): true
 
@@ -287,13 +299,17 @@ spec:
       try:
         - script:
             timeout: 30s
-            content: >
-              kubectl exec --namespace ${NAMESPACE} --container data-assert data-assert --
-              bash -c "cd /go/src/data-assert && go run main.go chk-redis-data \
-                       --host redis-sentinel-sentinel.${NAMESPACE}.svc.cluster.local:26379 \
-                       --mode sentinel \
-                       --tls \
-                       --password-sentinel Opstree@1234sentinel \
-                       --password Opstree@1234replication"
+            content: |
+              kubectl exec --namespace "${NAMESPACE}" -c redis-sentinel-sentinel redis-sentinel-sentinel-0 -- sh -ec '
+                ADDR=$(redis-cli --no-auth-warning --tls --cacert /tls/ca.crt -a Opstree@1234sentinel -p 26379 --raw sentinel get-master-addr-by-name myMaster)
+                HOST=$(printf "%s\n" "$ADDR" | sed -n "1p")
+                PORT=$(printf "%s\n" "$ADDR" | sed -n "2p")
+                [ -n "$HOST" ] && [ -n "$PORT" ]
+                i=0
+                (while [ $i -lt 100 ]; do printf "GET key-%d\n" "$i"; i=$((i + 1)); done) \
+                  | redis-cli --no-auth-warning --tls --cacert /tls/ca.crt -a Opstree@1234replication -h "$HOST" -p "$PORT" --raw \
+                  | awk '\''BEGIN{n=0} $0 == "value-" n {n++} END{exit (n==100 ? 0 : 1)}'\''
+                echo "OK"
+              '
             check:
               (contains($stdout, 'OK')): true

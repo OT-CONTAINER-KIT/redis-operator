@@ -94,3 +94,46 @@ spec:
               redis-cli -p 6379 --user standaloneuser --pass standalone@pass ACL LIST 2>&1
             check:
               (contains($stdout, 'standaloneuser')): true
+
+    # Step 9: Test readonly user permissions
+    - name: Test readonly user permissions
+      try:
+        - script:
+            timeout: 30s
+            content: >
+              kubectl exec --namespace ${NAMESPACE} redis-standalone-acl-pvc-0 --
+              redis-cli -p 6379 --user readonlyuser --pass readonly@pass set forbidden-key value 2>&1 || true
+            check:
+              (contains($stdout, 'NOPERM') || contains($stderr, 'NOPERM')): true
+        - script:
+            timeout: 30s
+            content: >
+              kubectl exec --namespace ${NAMESPACE} redis-standalone-acl-pvc-0 --
+              redis-cli -p 6379 --user readonlyuser --pass readonly@pass get standalone-key 2>&1
+            check:
+              (contains($stdout, 'ACL PVC standalone test')): true
+
+    # Step 10: Test ACL SAVE persists to PVC
+    - name: Verify ACL SAVE writes to PVC
+      try:
+        - script:
+            timeout: 30s
+            content: >
+              kubectl exec --namespace ${NAMESPACE} redis-standalone-acl-pvc-0 --
+              redis-cli -p 6379 --user admin --pass admin@secure456 ACL SETUSER saveduser on ~* &* +@all >saved@secure789 2>&1
+            check:
+              (contains($stdout, 'OK')): true
+        - script:
+            timeout: 30s
+            content: >
+              kubectl exec --namespace ${NAMESPACE} redis-standalone-acl-pvc-0 --
+              redis-cli -p 6379 --user admin --pass admin@secure456 ACL SAVE 2>&1
+            check:
+              (contains($stdout, 'OK')): true
+        - script:
+            timeout: 30s
+            content: >
+              kubectl exec --namespace ${NAMESPACE} redis-standalone-acl-pvc-0 --
+              cat /data/redis/user.acl 2>&1
+            check:
+              (contains($stdout, 'user saveduser')): true

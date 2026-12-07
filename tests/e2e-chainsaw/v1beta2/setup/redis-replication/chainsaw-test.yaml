@@ -14,8 +14,6 @@ spec:
             file: replication.yaml
         - apply:
             file: secret.yaml
-        - apply:
-            file: ../../../../data-assert/resources.yaml
         - assert:
             file: ready-sts.yaml
         - assert:
@@ -116,14 +114,19 @@ spec:
     - name: Put data
       try:
         - script:
-            timeout: 90s
-            content: >
-              kubectl exec --namespace ${NAMESPACE} --container data-assert data-assert --
-              bash -c  "cd /go/src/data-assert && go run main.go gen-redis-data \
-                        --host redis-replication-s-0.redis-replication-s-hl.${NAMESPACE}.svc.cluster.local:26379 \
-                        --mode sentinel \
-                        --master-name mymaster \
-                        --password Opstree1234"
+            timeout: 60s
+            content: |
+              kubectl exec --namespace "${NAMESPACE}" -c sentinel redis-replication-s-0 -- sh -ec '
+                ADDR=$(redis-cli -p 26379 --raw sentinel get-master-addr-by-name mymaster)
+                HOST=$(printf "%s\n" "$ADDR" | sed -n "1p")
+                PORT=$(printf "%s\n" "$ADDR" | sed -n "2p")
+                [ -n "$HOST" ] && [ -n "$PORT" ]
+                i=0
+                (while [ $i -lt 100 ]; do printf "SET key-%d value-%d\n" "$i" "$i"; i=$((i + 1)); done) \
+                  | redis-cli -h "$HOST" -p "$PORT" -a Opstree1234 --no-auth-warning \
+                  | grep -c "^OK$" | grep -qx 100
+                echo "OK"
+              '
             check:
               (contains($stdout, 'OK')): true
 
@@ -149,13 +152,18 @@ spec:
       try:
         - script:
             timeout: 30s
-            content: >
-              kubectl exec --namespace ${NAMESPACE} --container data-assert data-assert --
-              bash -c "cd /go/src/data-assert && go run main.go chk-redis-data \
-                       --host redis-replication-s-0.redis-replication-s-hl.${NAMESPACE}.svc.cluster.local:26379 \
-                       --mode sentinel \
-                       --master-name mymaster \
-                       --password Opstree1234"
+            content: |
+              kubectl exec --namespace "${NAMESPACE}" -c sentinel redis-replication-s-0 -- sh -ec '
+                ADDR=$(redis-cli -p 26379 --raw sentinel get-master-addr-by-name mymaster)
+                HOST=$(printf "%s\n" "$ADDR" | sed -n "1p")
+                PORT=$(printf "%s\n" "$ADDR" | sed -n "2p")
+                [ -n "$HOST" ] && [ -n "$PORT" ]
+                i=0
+                (while [ $i -lt 100 ]; do printf "GET key-%d\n" "$i"; i=$((i + 1)); done) \
+                  | redis-cli -h "$HOST" -p "$PORT" -a Opstree1234 --no-auth-warning --raw \
+                  | awk '\''BEGIN{n=0} $0 == "value-" n {n++} END{exit (n==100 ? 0 : 1)}'\''
+                echo "OK"
+              '
             check:
               (contains($stdout, 'OK')): true
 

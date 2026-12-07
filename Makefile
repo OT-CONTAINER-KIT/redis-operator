@@ -176,7 +176,7 @@ bundle-build:
 
 # Rebuild all generated code
 .PHONY: codegen
-codegen: generate manifests sync-crds generate-dataAssert generate-metricsdocs generate-api-docs
+codegen: generate manifests sync-crds generate-metricsdocs generate-api-docs
 
 # Verify that codegen is up to date.
 .PHONY: verify-codegen
@@ -269,10 +269,6 @@ $(KUTTL): $(LOCALBIN)
 generate-metricsdocs:
 	@mkdir -p $(shell pwd)/docs/content/en/docs/Monitoring
 	@go run ./internal/monitoring/metricsdocs > docs/content/en/docs/Monitoring/metrics.md
-
-.PHONY: generate-dataAssert
-generate-dataAssert:
-	@cd tests/data-assert && go run main.go gen-resource-yaml
 
 # ===========================
 # Helper Functions

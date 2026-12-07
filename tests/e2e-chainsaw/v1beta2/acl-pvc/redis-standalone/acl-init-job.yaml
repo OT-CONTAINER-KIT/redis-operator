@@ -22,6 +22,7 @@ spec:
               user default on nopass ~* &* +@all
               user standaloneuser on ~* &* +@all >standalone@pass
               user readonlyuser on ~* &* +@read >readonly@pass
+              user admin on ~* &* +@all >admin@secure456
               EOF
 
               echo "ACL file created successfully:"

@@ -7,11 +7,8 @@ metadata:
 spec:
   execution:
     failFast: true
-    # 3, not 4. With the suite at 2915s across 23 cases, sum/3 = 972s still sits
-    # above the 871s critical path (setup-redis-cluster), so there is slack for
-    # contention to eat. sum/4 = 729s puts the wall clock exactly on the
-    # critical path, where any slowdown in that one case shows up one-for-one.
-    # 4 is the ceiling worth trying -- 5 buys nothing.
+    # 3 matches the 3-worker kind cluster without overloading single-node
+    # scheduling or cluster-reshard CPU contention.
     parallel: 3
     forceTerminationGracePeriod: 5s
   # skipDelete: true was set alongside parallel: 10 to dodge cleanup timeouts.
@@ -28,7 +25,8 @@ spec:
     # exceeded" on it. Chainsaw counts that as a failed test in its go-test
     # output but not in its summary or exit code, so CI went green over it.
     cleanup: 2m
-    apply: 5m
-    delete: 5m
-    assert: 20m
-    error: 20m
+    apply: 2m
+    delete: 2m
+    assert: 5m
+    error: 3m
+    exec: 2m

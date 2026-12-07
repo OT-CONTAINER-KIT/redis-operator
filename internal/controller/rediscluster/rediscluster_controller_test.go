@@ -17,10 +17,14 @@ import (
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
 var _ = Describe("Redis Cluster Controller", func() {
@@ -130,6 +134,33 @@ var _ = Describe("Redis Cluster Controller", func() {
 			Expect(exporterContainer.Image).To(Equal(redisCluster.Spec.RedisExporter.Image))
 			Expect(exporterContainer.ImagePullPolicy).To(Equal(redisCluster.Spec.RedisExporter.ImagePullPolicy))
 			Expect(exporterContainer.Resources).To(Equal(*redisCluster.Spec.RedisExporter.Resources))
+
+			By("marking leader StatefulSet ready and verifying leader and follower metrics Services")
+			Eventually(func() error {
+				sts := &appsv1.StatefulSet{}
+				if err := k8sClient.Get(ctx, types.NamespacedName{Name: redisCluster.Name + "-leader", Namespace: ns}, sts); err != nil {
+					return err
+				}
+				sts.Status.Replicas = *sts.Spec.Replicas
+				sts.Status.ReadyReplicas = *sts.Spec.Replicas
+				sts.Status.AvailableReplicas = *sts.Spec.Replicas
+				sts.Status.CurrentReplicas = *sts.Spec.Replicas
+				sts.Status.UpdatedReplicas = *sts.Spec.Replicas
+				sts.Status.ObservedGeneration = sts.Generation
+				return k8sClient.Status().Update(ctx, sts)
+			}, timeout, interval).Should(Succeed())
+
+			for _, role := range []string{"leader", "follower"} {
+				metricsSvc := &corev1.Service{}
+				Eventually(func() error {
+					return k8sClient.Get(ctx, types.NamespacedName{Name: redisCluster.Name + "-" + role + "-metrics", Namespace: ns}, metricsSvc)
+				}, timeout, interval).Should(Succeed())
+				Expect(metricsSvc.Labels).To(HaveKeyWithValue("app.kubernetes.io/component", "metrics"))
+				Expect(metricsSvc.Spec.Ports).To(HaveLen(1))
+				Expect(metricsSvc.Spec.Ports[0].Port).To(Equal(int32(controllercommon.RedisExporterPort)))
+				Expect(metricsSvc.GetOwnerReferences()).To(HaveLen(1))
+				Expect(metricsSvc.GetOwnerReferences()[0].Name).To(Equal(redisCluster.Name))
+			}
 		})
 	})
 
@@ -387,5 +418,216 @@ var _ = Describe("Redis Cluster Controller", func() {
 				Expect(name).NotTo(ContainSubstring("_leader_"))
 			}
 		})
+	})
+
+	It("ignores PodManagementPolicy changes unless recreate-statefulset is set", func() {
+		const name = "cluster-pod-mgmt-policy"
+		policy := string(appsv1.ParallelPodManagement)
+		rc := &rcvb2.RedisCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+			Spec: rcvb2.RedisClusterSpec{
+				ClusterSize:         ptr.To(int32(3)),
+				PodManagementPolicy: &policy,
+				KubernetesConfig:    common.KubernetesConfig{Image: testutil.DefaultRedisImage},
+			},
+		}
+		Expect(k8sClient.Create(ctx, rc)).To(Succeed())
+		DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, rc)) })
+
+		markReady := func(stsName string) {
+			Eventually(func() error {
+				sts := &appsv1.StatefulSet{}
+				if err := k8sClient.Get(ctx, types.NamespacedName{Name: stsName, Namespace: ns}, sts); err != nil {
+					return err
+				}
+				sts.Status.Replicas = *sts.Spec.Replicas
+				sts.Status.ReadyReplicas = *sts.Spec.Replicas
+				sts.Status.AvailableReplicas = *sts.Spec.Replicas
+				sts.Status.CurrentReplicas = *sts.Spec.Replicas
+				sts.Status.UpdatedReplicas = *sts.Spec.Replicas
+				sts.Status.ObservedGeneration = sts.Generation
+				return k8sClient.Status().Update(ctx, sts)
+			}, timeout, interval).Should(Succeed())
+		}
+
+		leaderSts := &appsv1.StatefulSet{}
+		Eventually(func() error {
+			return k8sClient.Get(ctx, types.NamespacedName{Name: name + "-leader", Namespace: ns}, leaderSts)
+		}, timeout, interval).Should(Succeed())
+		Expect(leaderSts.Spec.PodManagementPolicy).To(Equal(appsv1.ParallelPodManagement))
+		markReady(name + "-leader")
+
+		followerSts := &appsv1.StatefulSet{}
+		Eventually(func() error {
+			return k8sClient.Get(ctx, types.NamespacedName{Name: name + "-follower", Namespace: ns}, followerSts)
+		}, timeout, interval).Should(Succeed())
+		Expect(followerSts.Spec.PodManagementPolicy).To(Equal(appsv1.ParallelPodManagement))
+		leaderUID, followerUID := leaderSts.UID, followerSts.UID
+
+		Eventually(func() error {
+			cur := &rcvb2.RedisCluster{}
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(rc), cur); err != nil {
+				return err
+			}
+			base := cur.DeepCopy()
+			ordered := string(appsv1.OrderedReadyPodManagement)
+			cur.Spec.PodManagementPolicy = &ordered
+			return k8sClient.Patch(ctx, cur, client.MergeFrom(base))
+		}, timeout, interval).Should(Succeed())
+
+		Consistently(func() appsv1.PodManagementPolicyType {
+			l := &appsv1.StatefulSet{}
+			f := &appsv1.StatefulSet{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name + "-leader", Namespace: ns}, l)).To(Succeed())
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name + "-follower", Namespace: ns}, f)).To(Succeed())
+			Expect(l.UID).To(Equal(leaderUID))
+			Expect(f.UID).To(Equal(followerUID))
+			Expect(f.Spec.PodManagementPolicy).To(Equal(appsv1.ParallelPodManagement))
+			return l.Spec.PodManagementPolicy
+		}, time.Second, interval).Should(Equal(appsv1.ParallelPodManagement))
+
+		Eventually(func() error {
+			cur := &rcvb2.RedisCluster{}
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(rc), cur); err != nil {
+				return err
+			}
+			base := cur.DeepCopy()
+			if cur.Annotations == nil {
+				cur.Annotations = map[string]string{}
+			}
+			cur.Annotations[controllercommon.AnnotationKeyRecreateStatefulset] = "true"
+			return k8sClient.Patch(ctx, cur, client.MergeFrom(base))
+		}, timeout, interval).Should(Succeed())
+
+		Eventually(func() (appsv1.PodManagementPolicyType, error) {
+			l := &appsv1.StatefulSet{}
+			if err := k8sClient.Get(ctx, types.NamespacedName{Name: name + "-leader", Namespace: ns}, l); err != nil {
+				return "", err
+			}
+			if l.UID == leaderUID {
+				return "", nil
+			}
+			return l.Spec.PodManagementPolicy, nil
+		}, timeout, interval).Should(Equal(appsv1.OrderedReadyPodManagement))
+		markReady(name + "-leader")
+
+		Eventually(func() (appsv1.PodManagementPolicyType, error) {
+			f := &appsv1.StatefulSet{}
+			if err := k8sClient.Get(ctx, types.NamespacedName{Name: name + "-follower", Namespace: ns}, f); err != nil {
+				return "", err
+			}
+			if f.UID == followerUID {
+				return "", nil
+			}
+			return f.Spec.PodManagementPolicy, nil
+		}, timeout, interval).Should(Equal(appsv1.OrderedReadyPodManagement))
+	})
+
+	It("respects storage.keepAfterDelete and wires ACL PVC mounts", func() {
+		for _, tc := range []struct {
+			name string
+			keep bool
+		}{
+			{name: "cluster-keep-pvc-true", keep: true},
+			{name: "cluster-keep-pvc-false", keep: false},
+		} {
+			pvcNames := []string{
+				tc.name + "-leader-" + tc.name + "-leader-0",
+				tc.name + "-follower-" + tc.name + "-follower-0",
+				"node-conf-" + tc.name + "-leader-0",
+				"node-conf-" + tc.name + "-follower-0",
+			}
+			for _, pName := range pvcNames {
+				pvc := &corev1.PersistentVolumeClaim{
+					ObjectMeta: metav1.ObjectMeta{Name: pName, Namespace: ns},
+					Spec: corev1.PersistentVolumeClaimSpec{
+						AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+						Resources: corev1.VolumeResourceRequirements{
+							Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
+						},
+					},
+				}
+				Expect(k8sClient.Create(ctx, pvc)).To(Succeed())
+				DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(ctx, pvc)) })
+			}
+
+			rc := &rcvb2.RedisCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: tc.name, Namespace: ns},
+				Spec: rcvb2.RedisClusterSpec{
+					ClusterSize:      ptr.To(int32(1)),
+					KubernetesConfig: common.KubernetesConfig{Image: testutil.DefaultRedisImage},
+					ACL:              &common.ACLConfig{PersistentVolumeClaim: ptr.To("acl-pvc")},
+					Storage: &rcvb2.ClusterStorage{
+						NodeConfVolume: true,
+						Storage: common.Storage{
+							KeepAfterDelete: tc.keep,
+							VolumeClaimTemplate: corev1.PersistentVolumeClaim{
+								Spec: corev1.PersistentVolumeClaimSpec{
+									AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+									Resources: corev1.VolumeResourceRequirements{
+										Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
+									},
+								},
+							},
+						},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, rc)).To(Succeed())
+
+			leaderSts := &appsv1.StatefulSet{}
+			Eventually(func() error {
+				return k8sClient.Get(ctx, types.NamespacedName{Name: tc.name + "-leader", Namespace: ns}, leaderSts)
+			}, timeout, interval).Should(Succeed())
+			Expect(leaderSts.Spec.Template.Spec.Volumes).To(ContainElement(HaveField("PersistentVolumeClaim.ClaimName", "acl-pvc")))
+			Expect(leaderSts.Spec.Template.Spec.Containers[0].VolumeMounts).To(ContainElement(corev1.VolumeMount{Name: "acl-pvc", MountPath: "/data/redis"}))
+			Expect(leaderSts.Spec.Template.Spec.Containers[0].Env).To(ContainElement(corev1.EnvVar{Name: "ACL_FILE_PATH", Value: "/data/redis/user.acl"}))
+
+			Eventually(func() error {
+				sts := &appsv1.StatefulSet{}
+				if err := k8sClient.Get(ctx, types.NamespacedName{Name: tc.name + "-leader", Namespace: ns}, sts); err != nil {
+					return err
+				}
+				sts.Status.Replicas = *sts.Spec.Replicas
+				sts.Status.ReadyReplicas = *sts.Spec.Replicas
+				sts.Status.AvailableReplicas = *sts.Spec.Replicas
+				sts.Status.CurrentReplicas = *sts.Spec.Replicas
+				sts.Status.UpdatedReplicas = *sts.Spec.Replicas
+				sts.Status.ObservedGeneration = sts.Generation
+				return k8sClient.Status().Update(ctx, sts)
+			}, timeout, interval).Should(Succeed())
+
+			followerSts := &appsv1.StatefulSet{}
+			Eventually(func() error {
+				return k8sClient.Get(ctx, types.NamespacedName{Name: tc.name + "-follower", Namespace: ns}, followerSts)
+			}, timeout, interval).Should(Succeed())
+			Expect(followerSts.Spec.Template.Spec.Volumes).To(ContainElement(HaveField("PersistentVolumeClaim.ClaimName", "acl-pvc")))
+			Expect(followerSts.Spec.Template.Spec.Containers[0].VolumeMounts).To(ContainElement(corev1.VolumeMount{Name: "acl-pvc", MountPath: "/data/redis"}))
+			Expect(followerSts.Spec.Template.Spec.Containers[0].Env).To(ContainElement(corev1.EnvVar{Name: "ACL_FILE_PATH", Value: "/data/redis/user.acl"}))
+
+			Eventually(func() bool {
+				cur := &rcvb2.RedisCluster{}
+				if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(rc), cur); err != nil {
+					return false
+				}
+				return controllerutil.ContainsFinalizer(cur, RedisClusterFinalizer)
+			}, timeout, interval).Should(BeTrue())
+
+			Expect(k8sClient.Delete(ctx, rc)).To(Succeed())
+			Eventually(func() bool {
+				return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(rc), &rcvb2.RedisCluster{}))
+			}, timeout, interval).Should(BeTrue())
+
+			for _, pName := range pvcNames {
+				gotPVC := &corev1.PersistentVolumeClaim{}
+				err := k8sClient.Get(ctx, types.NamespacedName{Name: pName, Namespace: ns}, gotPVC)
+				if tc.keep {
+					Expect(err).NotTo(HaveOccurred())
+					Expect(gotPVC.DeletionTimestamp.IsZero()).To(BeTrue())
+				} else {
+					Expect(apierrors.IsNotFound(err) || !gotPVC.DeletionTimestamp.IsZero()).To(BeTrue())
+				}
+			}
+		}
 	})
 })

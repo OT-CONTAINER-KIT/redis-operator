@@ -13,6 +13,10 @@ spec:
   podSecurityContext:
     runAsUser: 1000
     fsGroup: 1000
+  redisLeader:
+    replicas: 3
+  redisFollower:
+    replicas: 0
   kubernetesConfig:
     # ClusterIP (the default) is used deliberately: the NodePort service type
     # makes getEndpoint take the HostIP branch and bypass FQDN endpoints, which
