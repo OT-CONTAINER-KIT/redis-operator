@@ -1,0 +1,18 @@
+---
+# The target must have the same number of leaders as the backup.
+# Set backupLocation from the completed backup:
+#   kubectl get redisbackup redis-cluster-backup -o jsonpath='{.status.backupLocation}'
+apiVersion: redis.redis.opstreelabs.in/v1alpha1
+kind: RedisRestore
+metadata:
+  name: redis-cluster-restore
+spec:
+  redisClusterName: redis-cluster
+  targetKind: RedisCluster
+  storageType: s3
+  backupLocation: s3://redis-backups/backups/redis-cluster/redis-cluster-backup-<uid>
+  s3:
+    bucket: redis-backups
+    region: us-east-1
+    endpoint: http://minio.default.svc:9000
+    secretName: s3-credentials

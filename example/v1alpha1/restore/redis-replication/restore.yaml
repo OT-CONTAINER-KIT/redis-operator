@@ -1,0 +1,18 @@
+---
+# Restores into pod-0 as the new master; the other pods are emptied and re-synced from it.
+# Set backupLocation from the completed backup:
+#   kubectl get redisbackup redis-replication-backup -o jsonpath='{.status.backupLocation}'
+apiVersion: redis.redis.opstreelabs.in/v1alpha1
+kind: RedisRestore
+metadata:
+  name: redis-replication-restore
+spec:
+  redisClusterName: redis-replication
+  targetKind: RedisReplication
+  storageType: s3
+  backupLocation: s3://redis-backups/backups/redis-replication/redis-replication-backup-<uid>
+  s3:
+    bucket: redis-backups
+    region: us-east-1
+    endpoint: http://minio.default.svc:9000
+    secretName: s3-credentials

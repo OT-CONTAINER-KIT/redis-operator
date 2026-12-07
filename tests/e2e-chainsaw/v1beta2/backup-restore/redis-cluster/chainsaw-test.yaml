@@ -1,0 +1,220 @@
+---
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+# Back up a 3-leader/3-follower cluster to MinIO (one archive per leader plus
+# its slot ranges), destroy it with every volume including nodes.conf,
+# recreate it empty and restore. Each leader must get exactly its shard back,
+# every slot must be served, and every follower must replicate its leader.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: backup-restore-redis-cluster
+  labels:
+    e2e.redis.opstreelabs.in/scope: backup
+spec:
+  steps:
+    - name: Start MinIO
+      try:
+        - apply:
+            file: ../secrets.yaml
+        - apply:
+            file: ../minio.yaml
+        - assert:
+            file: ../ready-minio.yaml
+
+    - name: Install the cluster
+      try:
+        - apply:
+            file: cluster.yaml
+        - assert:
+            timeout: 8m
+            file: ready-cluster.yaml
+        - script:
+            shell: bash
+            timeout: 5m
+            content: &formed |
+              for _ in $(seq 1 100); do
+                info=$(kubectl -n "$NAMESPACE" exec redis-cluster-leader-0 -c redis-cluster-leader -- redis-cli CLUSTER INFO | tr -d '\r')
+                grep -q '^cluster_state:ok' <<<"$info" && grep -q '^cluster_known_nodes:6' <<<"$info" && break
+                sleep 3
+              done
+              grep -E '^cluster_(state|slots_ok|known_nodes):' <<<"$info"
+            check:
+              (contains($stdout, 'cluster_state:ok')): true
+              (contains($stdout, 'cluster_slots_ok:16384')): true
+              (contains($stdout, 'cluster_known_nodes:6')): true
+
+    - name: Seed data across all shards
+      try:
+        - script:
+            shell: bash
+            timeout: 3m
+            content: |
+              set -euo pipefail
+              kubectl -n "$NAMESPACE" exec redis-cluster-leader-0 -c redis-cluster-leader -- \
+                sh -c 'for i in $(seq 1 600); do redis-cli -c SET "k:$i" "v-$i" >/dev/null; done'
+              total=0
+              for i in 0 1 2; do
+                n=$(kubectl -n "$NAMESPACE" exec redis-cluster-leader-$i -c redis-cluster-leader -- redis-cli DBSIZE | tr -d '\r')
+                echo "leader-$i keys=$n"
+                [ "$n" -gt 0 ] || echo "leader-$i is empty"
+                total=$((total + n))
+              done
+              echo "total=$total"
+            check:
+              (contains($stdout, 'total=600')): true
+              (contains($stdout, 'is empty')): false
+
+    - name: Back up
+      try:
+        - apply:
+            file: backup.yaml
+        - assert:
+            timeout: 8m
+            file: backup-completed.yaml
+
+    - name: Validate the archive in MinIO
+      try:
+        - script:
+            shell: bash
+            timeout: 1m
+            content: |
+              set -euo pipefail
+              ../check-archive.sh cluster-backup RedisCluster 3
+              location=$(kubectl -n "$NAMESPACE" get redisbackup cluster-backup -o jsonpath='{.status.backupLocation}')
+              manifest=$(kubectl -n "$NAMESPACE" exec mc -- mc cat "local/${location#s3://}/manifest.json")
+              for i in 0 1 2; do
+                live=$(kubectl -n "$NAMESPACE" exec redis-cluster-leader-$i -c redis-cluster-leader -- redis-cli DBSIZE | tr -d '\r')
+                [ "$live" = "$(jq ".perShard[$i].dbSize" <<<"$manifest")" ] && echo "shard-$i matches leader-$i"
+              done
+            check:
+              (contains($stdout, 'archive ok')): true
+              (contains($stdout, 'slots=0-5460')): true
+              (contains($stdout, 'slots=5461-10922')): true
+              (contains($stdout, 'slots=10923-16383')): true
+              (contains($stdout, 'exact=false')): false
+              (contains($stdout, 'shard-0 matches leader-0')): true
+              (contains($stdout, 'shard-1 matches leader-1')): true
+              (contains($stdout, 'shard-2 matches leader-2')): true
+
+    - name: Destroy the cluster and every volume
+      try:
+        - delete:
+            ref:
+              apiVersion: redis.redis.opstreelabs.in/v1beta2
+              kind: RedisCluster
+              name: redis-cluster
+        - delete:
+            timeout: 4m
+            ref:
+              apiVersion: v1
+              kind: PersistentVolumeClaim
+              labels:
+                redis_setup_type: cluster
+
+    - name: Recreate it empty
+      try:
+        - apply:
+            file: cluster.yaml
+        - assert:
+            timeout: 8m
+            file: ready-cluster.yaml
+        - script:
+            shell: bash
+            timeout: 5m
+            content: *formed
+            check:
+              (contains($stdout, 'cluster_state:ok')): true
+              (contains($stdout, 'cluster_known_nodes:6')): true
+        - script:
+            shell: bash
+            timeout: 1m
+            content: |
+              for i in 0 1 2; do
+                echo "leader-$i keys=$(kubectl -n "$NAMESPACE" exec redis-cluster-leader-$i -c redis-cluster-leader -- redis-cli DBSIZE | tr -d '\r')"
+              done
+            check:
+              (contains($stdout, 'leader-0 keys=0')): true
+              (contains($stdout, 'leader-1 keys=0')): true
+              (contains($stdout, 'leader-2 keys=0')): true
+
+    - name: Restore
+      try:
+        - script:
+            shell: bash
+            timeout: 30s
+            content: kubectl -n "$NAMESPACE" get redisbackup cluster-backup -o jsonpath='{.status.backupLocation}'
+            outputs:
+              - name: location
+                value: ($stdout)
+        - apply:
+            file: restore.yaml
+        - assert:
+            timeout: 15m
+            resource:
+              apiVersion: redis.redis.opstreelabs.in/v1alpha1
+              kind: RedisRestore
+              metadata:
+                name: restore
+              status:
+                phase: Completed
+
+    - name: Verify shards, slots, followers and every key
+      try:
+        - script:
+            shell: bash
+            timeout: 5m
+            content: |
+              set -euo pipefail
+              cli() { kubectl -n "$NAMESPACE" exec "$1" -c "${1%-[0-9]}" -- redis-cli "${@:2}" | tr -d '\r'; }
+              location=$(kubectl -n "$NAMESPACE" get redisbackup cluster-backup -o jsonpath='{.status.backupLocation}')
+              manifest=$(kubectl -n "$NAMESPACE" exec mc -- mc cat "local/${location#s3://}/manifest.json")
+              grep -E '^cluster_(state|slots_ok|known_nodes):' <<<"$(cli redis-cluster-leader-0 CLUSTER INFO)"
+              for i in 0 1 2; do
+                keys=$(cli redis-cluster-leader-$i DBSIZE)
+                [ "$keys" = "$(jq ".perShard[$i].dbSize" <<<"$manifest")" ] && echo "leader-$i holds shard-$i"
+                f=redis-cluster-follower-$i
+                info=$(cli "$f" INFO replication)
+                if grep -q '^role:slave' <<<"$info" && grep -q '^master_link_status:up' <<<"$info" &&
+                  [ "$(cli "$f" DBSIZE)" = "$keys" ]; then
+                  echo "follower-$i synced"
+                fi
+              done
+              wrong=$(kubectl -n "$NAMESPACE" exec redis-cluster-follower-0 -c redis-cluster-follower -- \
+                sh -c 'for i in $(seq 1 600); do v=$(redis-cli -c GET "k:$i"); [ "$v" = "v-$i" ] || echo "k:$i=$v"; done' | wc -l)
+              echo "wrong=$wrong"
+              echo "annotations=$(kubectl -n "$NAMESPACE" get rediscluster redis-cluster -o jsonpath='{.metadata.annotations}')"
+            check:
+              (contains($stdout, 'cluster_state:ok')): true
+              (contains($stdout, 'cluster_slots_ok:16384')): true
+              (contains($stdout, 'cluster_known_nodes:6')): true
+              (contains($stdout, 'leader-0 holds shard-0')): true
+              (contains($stdout, 'leader-1 holds shard-1')): true
+              (contains($stdout, 'leader-2 holds shard-2')): true
+              (contains($stdout, 'follower-0 synced')): true
+              (contains($stdout, 'follower-1 synced')): true
+              (contains($stdout, 'follower-2 synced')): true
+              (contains($stdout, 'wrong=0')): true
+              (contains($stdout, 'skip-reconcile')): false
+
+    - name: Stable after the controller resumes
+      try:
+        - sleep:
+            duration: 60s
+        - assert:
+            file: ready-cluster.yaml
+        - script:
+            shell: bash
+            timeout: 1m
+            content: |
+              total=0
+              for i in 0 1 2; do
+                n=$(kubectl -n "$NAMESPACE" exec redis-cluster-leader-$i -c redis-cluster-leader -- redis-cli DBSIZE | tr -d '\r')
+                total=$((total + n))
+              done
+              echo "total=$total"
+              kubectl -n "$NAMESPACE" exec redis-cluster-leader-0 -c redis-cluster-leader -- redis-cli CLUSTER INFO | tr -d '\r' |
+                grep -E '^cluster_(state|slots_ok):'
+            check:
+              (contains($stdout, 'total=600')): true
+              (contains($stdout, 'cluster_state:ok')): true
+              (contains($stdout, 'cluster_slots_ok:16384')): true
