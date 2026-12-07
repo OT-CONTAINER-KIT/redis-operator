@@ -17,6 +17,7 @@ spec:
     redisConfig:
       additionalRedisConfig: redis-external-config
   redisFollower:
+    replicas: 3
     redisConfig:
       additionalRedisConfig: redis-external-config
   redisConfig:

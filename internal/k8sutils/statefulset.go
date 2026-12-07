@@ -85,15 +85,25 @@ func (s *StatefulSetService) IsStatefulSetReady(ctx context.Context, namespace, 
 	return true
 }
 
-func (s *StatefulSetService) GetStatefulSetReplicas(ctx context.Context, namespace, name string) int32 {
-	sts, err := s.kubeClient.AppsV1().StatefulSets(namespace).Get(ctx, name, metav1.GetOptions{})
+func statefulSetReplicas(ctx context.Context, client kubernetes.Interface, namespace, name string) (int32, error) {
+	sts, err := client.AppsV1().StatefulSets(namespace).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return 0, nil
+	}
 	if err != nil {
-		return 0
+		return 0, err
 	}
-	if sts.Spec.Replicas == nil {
-		return 0
+	return ptr.Deref(sts.Spec.Replicas, 1), nil
+}
+
+// GetStatefulSetReplicas returns zero for a missing workload and -1 when its size could not be read.
+func (s *StatefulSetService) GetStatefulSetReplicas(ctx context.Context, namespace, name string) int32 {
+	count, err := statefulSetReplicas(ctx, s.kubeClient, namespace, name)
+	if err != nil {
+		log.FromContext(ctx).Error(err, "Failed to read StatefulSet replicas", "name", name)
+		return -1
 	}
-	return *sts.Spec.Replicas
+	return count
 }
 
 const (
