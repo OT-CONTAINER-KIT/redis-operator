@@ -1,9 +1,4 @@
 ---
-# Kept byte-identical to cluster.yaml apart from clusterSize so that "scale out"
-# means only that. It previously omitted TLS, redisConfig and the service block;
-# chainsaw applies with a merge patch so those fields survived and the test still
-# passed, but the file read as though the scale-out dropped them.
-
 apiVersion: redis.redis.opstreelabs.in/v1beta2
 kind: RedisCluster
 metadata:
@@ -22,6 +17,7 @@ spec:
     redisConfig:
       additionalRedisConfig: redis-external-config
   redisFollower:
+    replicas: 4
     redisConfig:
       additionalRedisConfig: redis-external-config
   redisConfig:

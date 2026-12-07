@@ -1,6 +1,7 @@
 package events
 
 const (
+	EventReasonRedisClusterScaleUp   = "RedisClusterScaleUp"
 	EventReasonRedisClusterDownscale = "RedisClusterDownscale"
 )
 

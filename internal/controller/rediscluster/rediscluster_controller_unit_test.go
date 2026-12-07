@@ -334,3 +334,57 @@ func TestLeaderMembershipProbesBeforeBootstrap(t *testing.T) {
 		})
 	}
 }
+
+func TestReconcileKeepsWorkloadUntilRetirementCompletes(t *testing.T) {
+	stop := errors.New("retained peer rejected CLUSTER FORGET")
+	for _, tt := range []struct {
+		role, outcome string
+		pending       bool
+		err           error
+	}{
+		{"leader", "waiting", true, nil}, {"leader", "error", false, stop}, {"follower", "waiting", true, nil}, {"follower", "error", false, stop},
+	} {
+		t.Run(tt.role+"/"+tt.outcome, func(t *testing.T) {
+			cr := &rcvb2.RedisCluster{ObjectMeta: metav1.ObjectMeta{Name: "cache", Namespace: "default"}, Spec: rcvb2.RedisClusterSpec{ClusterSize: ptr.To(int32(3))}}
+			cr.Spec.RedisFollower.Replicas = ptr.To(int32(2))
+			cr.Status.ReadyLeaderReplicas, cr.Status.ReadyFollowerReplicas = 3, 2
+			replicas := int32(3)
+			if tt.role == "leader" {
+				replicas = 4
+			}
+			scheme := runtime.NewScheme()
+			require.NoError(t, rcvb2.AddToScheme(scheme))
+			recorder := record.NewFakeRecorder(2)
+			kube := k8sfake.NewSimpleClientset()
+			r := &Reconciler{
+				Client:    clientfake.NewClientBuilder().WithScheme(scheme).WithObjects(cr).Build(),
+				K8sClient: kube, StatefulSet: &fakeStatefulSet{ready: true, replicas: replicas}, Recorder: recorder,
+			}
+			called := false
+			retire := func(_ context.Context, _ kubernetes.Interface, _ *rcvb2.RedisCluster, current, desired int32) (bool, error) {
+				called = true
+				require.Equal(t, replicas, current)
+				require.Equal(t, replicas-1, desired)
+				return tt.pending, tt.err
+			}
+			if tt.role == "leader" {
+				r.retireLeaders = retire
+			} else {
+				r.retireFollowers = retire
+			}
+			result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{Name: cr.Name, Namespace: cr.Namespace}})
+			require.True(t, called)
+			require.ErrorIs(t, err, tt.err)
+			if tt.pending {
+				require.Equal(t, 10*time.Second, result.RequeueAfter)
+			} else {
+				require.Len(t, recorder.Events, 1)
+				require.Contains(t, <-recorder.Events, "Warning RedisClusterDownscale "+stop.Error())
+			}
+			for _, action := range kube.Actions() {
+				require.False(t, action.Matches("update", "statefulsets"))
+				require.False(t, action.Matches("patch", "statefulsets"))
+			}
+		})
+	}
+}
