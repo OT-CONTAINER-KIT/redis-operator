@@ -2,6 +2,8 @@
 
 Redis is a key-value based distributed database, this helm chart is for redis cluster setup. This helm chart needs [Redis Operator](../redis-operator) inside Kubernetes cluster. The redis cluster definition can be modified or changed by [values.yaml](./values.yaml).
 
+> **Note:** For new deployments, prefer the [`redis-replication`](../redis-replication) chart with `sentinel.enabled=true` (`RedisReplication.spec.sentinel`), where a single controller coordinates both Redis and Sentinel. This chart remains supported for existing standalone `RedisSentinel` deployments.
+
 **Homepage:** <https://github.com/ot-container-kit/redis-operator>
 
 ## Maintainers

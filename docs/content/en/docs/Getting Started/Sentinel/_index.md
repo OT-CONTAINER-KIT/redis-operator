@@ -7,6 +7,8 @@ description: >
   Instructions for setting up Redis sentinel
 ---
 
+> **Note:** For new high-availability deployments, embedded Sentinel (`RedisReplication.spec.sentinel`) is recommended because a single controller coordinates both Redis and Sentinel, avoiding cross-controller reconciliation races. See [Replication Sentinel Mode](../replication/#sentinel-mode) for setup instructions. Standalone `RedisSentinel` remains supported for existing deployments and setups that need Sentinel managed separately.
+
 ## Architecture
 
 Redis Sentinel is a tool that provides automatic failover and monitoring for Redis nodes. It works by running separate processes that communicate with each other and with Redis nodes to detect failures, elect a new master node, and configure the other nodes to replicate from the new master. Sentinel can also perform additional tasks such as sending notifications and managing configuration changes. Redis Sentinel is a flexible and robust solution for implementing high availability in Redis.
