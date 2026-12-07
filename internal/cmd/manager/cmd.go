@@ -289,11 +289,16 @@ func setupControllers(mgr ctrl.Manager, k8sClient kubernetes.Interface, restConf
 		setupLog.Error(err, "unable to create controller", "controller", "RedisSentinel")
 		return err
 	}
+	return setupBackupControllers(mgr, k8sClient, restConfig, controller.Options{MaxConcurrentReconciles: maxConcurrentReconciles})
+}
+
+// setupBackupControllers sets up the RedisBackup and RedisRestore controllers
+func setupBackupControllers(mgr ctrl.Manager, k8sClient kubernetes.Interface, restConfig *rest.Config, opts controller.Options) error {
 	if err := (&redisbackupcontroller.Reconciler{
 		Client:     mgr.GetClient(),
 		K8sClient:  k8sClient,
 		RESTConfig: restConfig,
-	}).SetupWithManager(mgr, controller.Options{MaxConcurrentReconciles: maxConcurrentReconciles}); err != nil {
+	}).SetupWithManager(mgr, opts); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "RedisBackup")
 		return err
 	}
@@ -301,11 +306,10 @@ func setupControllers(mgr ctrl.Manager, k8sClient kubernetes.Interface, restConf
 		Client:     mgr.GetClient(),
 		K8sClient:  k8sClient,
 		RESTConfig: restConfig,
-	}).SetupWithManager(mgr, controller.Options{MaxConcurrentReconciles: maxConcurrentReconciles}); err != nil {
+	}).SetupWithManager(mgr, opts); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "RedisRestore")
 		return err
 	}
-
 	return nil
 }
 

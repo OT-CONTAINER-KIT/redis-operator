@@ -1,0 +1,17 @@
+---
+# Set backupLocation from the completed backup:
+#   kubectl get redisbackup redis-standalone-backup -o jsonpath='{.status.backupLocation}'
+apiVersion: redis.redis.opstreelabs.in/v1alpha1
+kind: RedisRestore
+metadata:
+  name: redis-standalone-restore
+spec:
+  redisClusterName: redis-standalone
+  targetKind: Redis
+  storageType: s3
+  backupLocation: s3://redis-backups/backups/redis-standalone/redis-standalone-backup-<uid>
+  s3:
+    bucket: redis-backups
+    region: us-east-1
+    endpoint: http://minio.minio.svc:9000
+    secretName: s3-credentials
