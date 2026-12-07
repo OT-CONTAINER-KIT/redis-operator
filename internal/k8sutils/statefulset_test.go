@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	common "github.com/OT-CONTAINER-KIT/redis-operator/api/common/v1beta2"
 	rvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redis/v1beta2"
@@ -197,7 +198,8 @@ func TestGenerateReplicationPreStopContent(t *testing.T) {
 
 	// Failover targets the injected service, port and master group rather than
 	// values derived in shell, so they stay correct across names/topologies.
-	assert.Contains(t, script, `sentinel_cli -h "my-replication-s-hl" -p 26379 SENTINEL FAILOVER customMaster`)
+	assert.Contains(t, script, `for SENTINEL_HOST in "my-replication-s-hl"; do`)
+	assert.Contains(t, script, `sentinel_cli -h "$SENTINEL_HOST" -p 26379 SENTINEL FAILOVER customMaster`)
 	// The demotion wait is bounded by WaitSeconds, not a hardcoded 30, and by a
 	// wall-clock deadline rather than an iteration count.
 	assert.Contains(t, script, "DEADLINE=$(( $(date +%s) + 20 ))")
@@ -287,7 +289,7 @@ func TestGenerateReplicationPreStopTLS(t *testing.T) {
 		{
 			name:         "without TLS",
 			enableTLS:    false,
-			wantFailover: `FAILOVER_RESULT=$(sentinel_cli -h "my-replication-s-hl" -p 26379 SENTINEL FAILOVER mymaster 2>&1)`,
+			wantFailover: `FAILOVER_RESULT=$(sentinel_cli -h "$SENTINEL_HOST" -p 26379 SENTINEL FAILOVER mymaster 2>&1)`,
 		},
 		{
 			// The embedded Sentinel only listens on TLS and requires a client
@@ -295,7 +297,7 @@ func TestGenerateReplicationPreStopTLS(t *testing.T) {
 			// local calls or the hook never fails over.
 			name:         "with TLS",
 			enableTLS:    true,
-			wantFailover: `FAILOVER_RESULT=$(sentinel_cli -h "my-replication-s-hl" -p 26379` + GenerateTLSArgs(true) + ` SENTINEL FAILOVER mymaster 2>&1)`,
+			wantFailover: `FAILOVER_RESULT=$(sentinel_cli -h "$SENTINEL_HOST" -p 26379` + GenerateTLSArgs(true) + ` SENTINEL FAILOVER mymaster 2>&1)`,
 			wantTLSCalls: 3,
 		},
 	}
@@ -438,6 +440,43 @@ echo "outer=[${REDISCLI_AUTH:-}]"`
 			assert.Equal(t, wantOuter, lines[2])
 		})
 	}
+}
+
+// TestReplicationPreStopSkipsAnUnreachableSentinel runs the replication hook
+// in a real shell. The first Sentinel never answers, as when DNS still returns
+// the IP of a Sentinel pod that was replaced: redis-cli has no connect timeout,
+// so without a bound the hook blocks until the kubelet kills it at the end of
+// the grace period and no failover happens.
+func TestReplicationPreStopSkipsAnUnreachableSentinel(t *testing.T) {
+	if _, err := exec.LookPath("timeout"); err != nil {
+		t.Skip("timeout not available")
+	}
+	binDir, state := t.TempDir(), t.TempDir()
+	fakeCLI := `#!/bin/sh
+case "$*" in
+  *"info replication"*) if [ -f "$STATE/demoted" ]; then echo role:slave; else echo role:master; fi ;;
+  *"-h dead-sentinel "*) sleep 30 ;;
+  *"-h live-sentinel "*"SENTINEL FAILOVER mymaster"*) touch "$STATE/demoted"; echo OK ;;
+esac
+`
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "redis-cli"), []byte(fakeCLI), 0o755))
+	script := GeneratePreStopCommand(PreStopConfig{
+		Role:               "replication",
+		SentinelService:    "my-replication-s-hl",
+		SentinelHosts:      []string{"dead-sentinel", "live-sentinel"},
+		SentinelMasterName: "mymaster",
+		SentinelPort:       26379,
+		WaitSeconds:        20,
+	})
+
+	cmd := exec.CommandContext(t.Context(), "sh", "-c", script)
+	cmd.Env = []string{"PATH=" + binDir + string(os.PathListSeparator) + os.Getenv("PATH"), "STATE=" + state, "REDIS_PORT=6379"}
+	start := time.Now()
+	out, err := cmd.CombinedOutput()
+
+	require.NoError(t, err, string(out))
+	assert.FileExists(t, filepath.Join(state, "demoted"), "the failover must go through the Sentinel that answers")
+	assert.Less(t, time.Since(start), 10*time.Second, "an unreachable Sentinel must not hold the hook")
 }
 
 func TestGenerateClusterPreStopClampsZeroWait(t *testing.T) {

@@ -173,6 +173,8 @@ type containerParameters struct {
 	SentinelService    string
 	SentinelMasterName string
 	SentinelPort       int
+	// SentinelHosts are the per-pod addresses of the embedded Sentinels.
+	SentinelHosts []string
 	// SentinelPasswordSecret is the embedded Sentinel's own password
 	// (spec.sentinel.redisSecret). The preStop hook authenticates its
 	// SENTINEL FAILOVER call with it, not with the Redis password.
@@ -587,6 +589,7 @@ func setPreStopHook(container *corev1.Container, containerParams containerParame
 		SentinelService:    containerParams.SentinelService,
 		SentinelMasterName: containerParams.SentinelMasterName,
 		SentinelPort:       containerParams.SentinelPort,
+		SentinelHosts:      containerParams.SentinelHosts,
 		WaitSeconds:        containerParams.PreStopWaitSeconds,
 	}
 	preStopCmd := GeneratePreStopCommand(preStopCfg)
@@ -647,8 +650,20 @@ const sentinelCLIFunc = `sentinel_cli() (
         REDISCLI_AUTH="$(printf %s "$` + sentinelCLIAuthEnv + `" | tr -d '\r\n')"
         export REDISCLI_AUTH
     fi
-    exec redis-cli "$@"
+    exec ${SENTINEL_CLI_TIMEOUT:-} redis-cli "$@"
 )`
+
+// sentinelCallTimeoutSeconds bounds each Sentinel call of the replication
+// preStop hook. redis-cli has no connect timeout of its own before Redis 7.4,
+// so a SYN to an address that no longer answers would otherwise block until
+// the kubelet kills the hook.
+const sentinelCallTimeoutSeconds = 2
+
+// sentinelCLITimeoutProbe sets SENTINEL_CLI_TIMEOUT only when a timeout(1)
+// that takes the duration as its first argument works in the image (coreutils
+// and busybox >= 1.30); otherwise the calls stay unbounded, as before.
+var sentinelCLITimeoutProbe = fmt.Sprintf(`SENTINEL_CLI_TIMEOUT=""
+if timeout 1 true >/dev/null 2>&1; then SENTINEL_CLI_TIMEOUT="timeout %d"; fi`, sentinelCallTimeoutSeconds)
 
 // PreStopConfig holds the inputs needed to render a container preStop hook.
 type PreStopConfig struct {
@@ -663,6 +678,11 @@ type PreStopConfig struct {
 	SentinelService    string
 	SentinelMasterName string
 	SentinelPort       int
+	// SentinelHosts are the addresses of the individual Sentinel pods. The hook
+	// asks them one by one, each call bounded by a timeout, so that a single
+	// unreachable address (a replaced pod still in a DNS cache, a dead node)
+	// cannot hold it until the kubelet kills it. SentinelService is tried last.
+	SentinelHosts []string
 	// WaitSeconds bounds how long a hook waits for the local node to be demoted
 	// to a slave -- both the cluster and the replication hook honour it. It is
 	// kept below terminationGracePeriodSeconds so the hook returns before the
@@ -857,10 +877,20 @@ func generateReplicationPreStop(tlsArgs string, cfg PreStopConfig) string {
 	return fmt.Sprintf(`#!/bin/sh
 %s
 %s
+%s
 ROLE=$(redis-cli -h $(hostname) -p ${REDIS_PORT} %s info replication | awk -F: '/role:master/ {print "master"}')
 
 if [ "$ROLE" = "master" ]; then
-    FAILOVER_RESULT=$(sentinel_cli -h "%s" -p %d%s SENTINEL FAILOVER %s 2>&1)
+    # Ask the Sentinels one by one: a single address that does not answer
+    # (a replaced pod still cached by DNS, a dead node) must not stop the
+    # failover.
+    FAILOVER_RESULT=""
+    for SENTINEL_HOST in %s; do
+        FAILOVER_RESULT=$(sentinel_cli -h "$SENTINEL_HOST" -p %d%s SENTINEL FAILOVER %s 2>&1)
+        case "$FAILOVER_RESULT" in
+            OK*) break ;;
+        esac
+    done
     case "$FAILOVER_RESULT" in
         OK*) ;;
         *)
@@ -871,7 +901,19 @@ if [ "$ROLE" = "master" ]; then
     esac
 
     %s
-fi`, redisCLIAuthSanitizer, sentinelCLIFunc, tlsArgs, cfg.SentinelService, sentinelPort, tlsArgs, cfg.SentinelMasterName, demotionWaitLoop(tlsArgs, waitSeconds, "    "))
+fi`, redisCLIAuthSanitizer, sentinelCLIFunc, sentinelCLITimeoutProbe, tlsArgs, sentinelHostList(cfg), sentinelPort, tlsArgs, cfg.SentinelMasterName, demotionWaitLoop(tlsArgs, waitSeconds, "    "))
+}
+
+// sentinelHostList renders the Sentinel addresses the replication hook tries,
+// in order: each Sentinel pod, then the Sentinel Service.
+func sentinelHostList(cfg PreStopConfig) string {
+	hosts := make([]string, 0, len(cfg.SentinelHosts)+1)
+	for _, host := range append(slices.Clone(cfg.SentinelHosts), cfg.SentinelService) {
+		if host != "" && !slices.Contains(hosts, `"`+host+`"`) {
+			hosts = append(hosts, `"`+host+`"`)
+		}
+	}
+	return strings.Join(hosts, " ")
 }
 
 func generateInitContainerDef(role, name string, initcontainerParams initContainerParameters, externalConfig *string, mountpath []corev1.VolumeMount, containerParams containerParameters, clusterVersion *string) []corev1.Container {
