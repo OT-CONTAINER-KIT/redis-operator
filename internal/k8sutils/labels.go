@@ -27,11 +27,7 @@ func getRedisLabels(name string, st setupType, role string, labels map[string]st
 
 // getRedisStableLabels is a wrapper for internal use in this package
 func getRedisStableLabels(name, st, role string) map[string]string {
-	return map[string]string{
-		"app":              name,
-		"redis_setup_type": st,
-		"role":             role,
-	}
+	return common.GetRedisStableLabels(name, common.SetupType(st), role)
 }
 
 // generateMetaInformation generates the meta information

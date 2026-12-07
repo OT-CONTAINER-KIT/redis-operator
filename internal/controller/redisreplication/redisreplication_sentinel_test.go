@@ -21,6 +21,7 @@ import (
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/k8sutils"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
+	"github.com/OT-CONTAINER-KIT/redis-operator/internal/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
@@ -29,7 +30,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	clientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 // TestSentinelExistingPasswordSecretResolvesToEmbeddedRedisSecret guards against the
@@ -1031,4 +1035,33 @@ func TestUnreadyStatefulSetOnDeleteSentinel(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Empty(t, r.unreadyStatefulSet(context.Background(), inst, nil))
+}
+
+func TestReconcileEmbeddedSentinelLabelChanges(t *testing.T) {
+	require.NoError(t, rrvb2.AddToScheme(scheme.Scheme))
+	rr := newSentinelReplicationInstanceForTest()
+	rr.UID = "owner"
+	rr.Labels = map[string]string{"app": "user", "role": "user", "redis_setup_type": "user", "team": "cache"}
+	stable := map[string]string{"app": rr.SentinelStatefulSet(), "role": "sentinel", "redis_setup_type": "sentinel"}
+	sts := newSentinelStatefulSet(rr, rr.SentinelHLService())
+	require.Equal(t, stable, sts.Spec.Selector.MatchLabels)
+	cl := clientfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(rr.DeepCopy()).WithInterceptorFuncs(testutil.StatefulSetUpdateInterceptor()).Build()
+	r := &Reconciler{Client: cl, K8sClient: fake.NewSimpleClientset()}
+	for _, env := range []string{"", "prod", "staging", ""} {
+		if env == "" {
+			delete(rr.Labels, "env")
+		} else {
+			rr.Labels["env"] = env
+		}
+		require.NoError(t, r.reconcileSentinelResources(t.Context(), rr))
+		var live appsv1.StatefulSet
+		require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(&sts), &live))
+		require.Equal(t, stable, live.Spec.Selector.MatchLabels)
+		want := maps.Clone(stable)
+		want["team"] = "cache"
+		if env != "" {
+			want["env"] = env
+		}
+		require.Equal(t, want, live.Spec.Template.Labels)
+	}
 }

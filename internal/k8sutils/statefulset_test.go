@@ -3,6 +3,7 @@ package k8sutils
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path"
@@ -12,8 +13,12 @@ import (
 	"testing"
 
 	common "github.com/OT-CONTAINER-KIT/redis-operator/api/common/v1beta2"
+	rvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redis/v1beta2"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/consts"
+	controllercommon "github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/features"
+	"github.com/OT-CONTAINER-KIT/redis-operator/internal/testutil"
+	"github.com/banzaicloud/k8s-objectmatcher/patch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
@@ -1791,4 +1796,116 @@ func TestIsStatefulSetReadyHandlesUpdateStrategies(t *testing.T) {
 			assert.Equal(t, tt.want, svc.IsStatefulSetReady(t.Context(), sts.Namespace, sts.Name))
 		})
 	}
+}
+
+func validatingStatefulSetClient(t *testing.T) *k8sClientFake.Clientset {
+	t.Helper()
+	cl := k8sClientFake.NewSimpleClientset()
+	cl.PrependReactor("update", "statefulsets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		updated := action.(k8stesting.UpdateAction).GetObject().(*appsv1.StatefulSet)
+		stored, err := cl.Tracker().Get(action.GetResource(), action.GetNamespace(), updated.Name)
+		require.NoError(t, err)
+		err = testutil.ValidateStatefulSetUpdate(stored.(*appsv1.StatefulSet), updated)
+		return err != nil, nil, err
+	})
+	return cl
+}
+
+func standaloneRedisForUpdate() *rvb2.Redis {
+	return &rvb2.Redis{
+		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "test-ns", UID: "12345", Labels: map[string]string{"env": "prod", "app.kubernetes.io/managed-by": "Helm"}},
+		Spec:       rvb2.RedisSpec{KubernetesConfig: common.KubernetesConfig{Image: "redis:7"}},
+	}
+}
+
+func TestLegacyStatefulSetSelector(t *testing.T) {
+	for _, breaking := range []bool{false, true} {
+		t.Run(fmt.Sprintf("breaking=%t", breaking), func(t *testing.T) {
+			cr := standaloneRedisForUpdate()
+			cl := validatingStatefulSetClient(t)
+			reconcile := func() error { return CreateStandaloneRedis(t.Context(), cr, cl) }
+			require.NoError(t, reconcile())
+			live := getLive(t, cl, statefulSetResource, cr.Name).(*appsv1.StatefulSet)
+			stableLabels := maps.Clone(live.Spec.Selector.MatchLabels)
+			live.Spec.Selector.MatchLabels = maps.Clone(live.Spec.Template.Labels)
+			require.NoError(t, patch.DefaultAnnotator.SetLastAppliedAnnotation(live))
+			require.NoError(t, cl.Tracker().Update(statefulSetResource, live, cr.Namespace))
+			cr.Spec.KubernetesConfig.Image = "redis:8"
+			if !breaking {
+				require.Equal(t, []string{cr.Name}, updatesDuring(t, cl, reconcile))
+				updated := getLive(t, cl, statefulSetResource, cr.Name).(*appsv1.StatefulSet)
+				require.Equal(t, live.Spec.Selector, updated.Spec.Selector)
+				require.Equal(t, "redis:8", updated.Spec.Template.Spec.Containers[0].Image)
+				require.Empty(t, updatesDuring(t, cl, reconcile))
+				return
+			}
+			cr.Labels["env"] = "staging"
+			cl.ClearActions()
+			err := reconcile()
+			require.True(t, kerrors.IsInvalid(err), "%v", err)
+			for _, action := range cl.Actions() {
+				require.NotEqual(t, "delete", action.GetVerb())
+			}
+			cr.Annotations = map[string]string{controllercommon.AnnotationKeyRecreateStatefulset: "true", controllercommon.AnnotationKeyRecreateStatefulsetStrategy: "orphan"}
+			require.NoError(t, reconcile())
+			_, err = cl.Tracker().Get(statefulSetResource, cr.Namespace, cr.Name)
+			require.True(t, kerrors.IsNotFound(err))
+			actions := cl.Actions()
+			deletion := actions[len(actions)-1].(k8stesting.DeleteAction)
+			require.Equal(t, ptr.To(metav1.DeletePropagationOrphan), deletion.GetDeleteOptions().PropagationPolicy)
+			require.NoError(t, reconcile())
+			created := getLive(t, cl, statefulSetResource, cr.Name).(*appsv1.StatefulSet)
+			require.Len(t, stableLabels, 3)
+			require.Equal(t, stableLabels, created.Spec.Selector.MatchLabels)
+			require.Equal(t, "staging", created.Spec.Template.Labels["env"])
+		})
+	}
+}
+
+func TestStatefulSetPreservesRevisionHistoryLimit(t *testing.T) {
+	for _, recreate := range []bool{false, true} {
+		t.Run(fmt.Sprintf("recreate=%t", recreate), func(t *testing.T) {
+			cr := standaloneRedisForUpdate()
+			cr.Annotations = map[string]string{controllercommon.AnnotationKeyRecreateStatefulset: strconv.FormatBool(recreate)}
+			cl := validatingStatefulSetClient(t)
+			reconcile := func() error { return CreateStandaloneRedis(t.Context(), cr, cl) }
+			require.NoError(t, reconcile())
+			live := getLive(t, cl, statefulSetResource, cr.Name).(*appsv1.StatefulSet)
+			live.Spec.RevisionHistoryLimit = ptr.To[int32](5)
+			if !recreate {
+				live.Spec.ServiceName = "legacy-headless"
+			}
+			require.NoError(t, cl.Tracker().Update(statefulSetResource, live, cr.Namespace))
+			cr.Spec.KubernetesConfig.Image = "redis:8"
+			require.Equal(t, []string{cr.Name}, updatesDuring(t, cl, reconcile))
+			updated := getLive(t, cl, statefulSetResource, cr.Name).(*appsv1.StatefulSet)
+			require.Equal(t, live.Spec.RevisionHistoryLimit, updated.Spec.RevisionHistoryLimit)
+			require.Equal(t, live.Spec.ServiceName, updated.Spec.ServiceName)
+			require.Empty(t, updatesDuring(t, cl, reconcile))
+		})
+	}
+}
+
+func TestStatefulSetPreservesClaimTemplateMetadata(t *testing.T) {
+	cr := standaloneRedisForUpdate()
+	cr.Annotations = map[string]string{"team": "storage", controllercommon.AnnotationKeyRecreateStatefulset: "false", controllercommon.AnnotationKeyRecreateStatefulsetStrategy: "foreground"}
+	cr.Spec.Storage = &common.Storage{VolumeClaimTemplate: resizeTestClaim("data", "2Gi")}
+	cl := validatingStatefulSetClient(t)
+	reconcile := func() error { return CreateStandaloneRedis(t.Context(), cr, cl) }
+	require.NoError(t, reconcile())
+	templates := getLive(t, cl, statefulSetResource, cr.Name).(*appsv1.StatefulSet).Spec.VolumeClaimTemplates
+	require.Len(t, templates, 1)
+	require.NotContains(t, templates[0].Annotations, controllercommon.AnnotationKeyRecreateStatefulset)
+	require.NotContains(t, templates[0].Annotations, controllercommon.AnnotationKeyRecreateStatefulsetStrategy)
+	cr.Labels["env"] = "staging"
+	cr.Labels["tier"] = "cache"
+	cr.Annotations["team"] = "platform"
+	cr.Annotations[controllercommon.AnnotationKeyRecreateStatefulset] = "true"
+	cr.Annotations[controllercommon.AnnotationKeyRecreateStatefulsetStrategy] = "orphan"
+	require.Equal(t, []string{cr.Name}, updatesDuring(t, cl, reconcile))
+	updated := getLive(t, cl, statefulSetResource, cr.Name).(*appsv1.StatefulSet)
+	require.Equal(t, templates, updated.Spec.VolumeClaimTemplates)
+	require.Equal(t, "staging", updated.Spec.Template.Labels["env"])
+	require.Equal(t, "platform", updated.Spec.Template.Annotations["team"])
+	require.Empty(t, updatesDuring(t, cl, reconcile))
 }

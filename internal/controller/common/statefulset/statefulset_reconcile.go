@@ -23,6 +23,7 @@ type Params struct {
 	Annotations     map[string]string
 	Replicas        int32
 	MinReadySeconds int32
+	SelectorLabels  map[string]string
 	ServiceName     string
 	PodTemplateSpec corev1.PodTemplateSpec
 	UpdateStrategy  appsv1.StatefulSetUpdateStrategy
@@ -37,6 +38,10 @@ const (
 )
 
 func New(params Params) appsv1.StatefulSet {
+	selectorLabels := params.SelectorLabels
+	if len(selectorLabels) == 0 {
+		selectorLabels = params.PodTemplateSpec.Labels
+	}
 	return appsv1.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        params.Name,
@@ -48,7 +53,7 @@ func New(params Params) appsv1.StatefulSet {
 			Replicas:        ptr.To(params.Replicas),
 			MinReadySeconds: params.MinReadySeconds,
 			Selector: &metav1.LabelSelector{
-				MatchLabels: params.PodTemplateSpec.Labels,
+				MatchLabels: maps.Copy(selectorLabels),
 			},
 			Template:       params.PodTemplateSpec,
 			UpdateStrategy: params.UpdateStrategy,
@@ -144,10 +149,26 @@ func warnIfMaxUnavailableDropped(ctx context.Context, expected, persisted *appsv
 	}
 }
 
+func cloneInt32Ptr(p *int32) *int32 {
+	if p == nil {
+		return nil
+	}
+	return ptr.To(*p)
+}
+
+func mutableSpec(spec appsv1.StatefulSetSpec) appsv1.StatefulSetSpec {
+	return appsv1.StatefulSetSpec{
+		Replicas:        cloneInt32Ptr(spec.Replicas),
+		MinReadySeconds: spec.MinReadySeconds,
+		Template:        *spec.Template.DeepCopy(),
+		UpdateStrategy:  *spec.UpdateStrategy.DeepCopy(),
+	}
+}
+
 // recordAppliedSpec stores the spec of expected in its last-applied
 // annotation, so creating and updating the StatefulSet records it as well.
 func recordAppliedSpec(expected *appsv1.StatefulSet) error {
-	applied := &appsv1.StatefulSet{Spec: *expected.Spec.DeepCopy()}
+	applied := &appsv1.StatefulSet{Spec: mutableSpec(expected.Spec)}
 	if err := patch.DefaultAnnotator.SetLastAppliedAnnotation(applied); err != nil {
 		return err
 	}
@@ -197,8 +218,8 @@ func classifyChangedDesiredSpec(expected, existed *appsv1.StatefulSet, applied [
 	if err := json.Unmarshal(applied, &appliedObj); err != nil {
 		return specUpdateFull, nil
 	}
-	expectedNoStrategy := &appsv1.StatefulSet{Spec: withoutUpdateStrategy(*expected.Spec.DeepCopy())}
-	appliedNoStrategy := &appsv1.StatefulSet{Spec: withoutUpdateStrategy(appliedObj.Spec)}
+	expectedNoStrategy := &appsv1.StatefulSet{Spec: withoutUpdateStrategy(mutableSpec(expected.Spec))}
+	appliedNoStrategy := &appsv1.StatefulSet{Spec: withoutUpdateStrategy(mutableSpec(appliedObj.Spec))}
 	if err := recordAppliedSpec(expectedNoStrategy); err != nil {
 		return specUpdateFull, nil
 	}
@@ -212,7 +233,7 @@ func classifyChangedDesiredSpec(expected, existed *appsv1.StatefulSet, applied [
 		ObjectMeta: metav1.ObjectMeta{
 			Annotations: map[string]string{patch.LastAppliedConfig: appliedNoStrategy.Annotations[patch.LastAppliedConfig]},
 		},
-		Spec: withoutUpdateStrategy(*existed.Spec.DeepCopy()),
+		Spec: withoutUpdateStrategy(mutableSpec(existed.Spec)),
 	}
 	result, err := calculateSpecPatch(liveNoStrategy, expectedNoStrategy.Spec)
 	if err != nil || !result.IsEmpty() {
@@ -222,10 +243,10 @@ func classifyChangedDesiredSpec(expected, existed *appsv1.StatefulSet, applied [
 }
 
 func classifyLiveSpecDrift(expected, existed *appsv1.StatefulSet) (specUpdateMode, error) {
-	compareSpec := expected.Spec
+	compareSpec := mutableSpec(expected.Spec)
 	lastApplied := existed.Annotations[patch.LastAppliedConfig]
 	if maxUnavailableRequested(expected) && !maxUnavailableRequested(existed) {
-		compareSpec = withoutMaxUnavailable(*expected.Spec.DeepCopy())
+		compareSpec = withoutMaxUnavailable(compareSpec)
 		stripped := &appsv1.StatefulSet{Spec: compareSpec}
 		if err := recordAppliedSpec(stripped); err != nil {
 			return specUpdateFull, fmt.Errorf("strip maxUnavailable from applied spec: %w", err)
@@ -234,7 +255,7 @@ func classifyLiveSpecDrift(expected, existed *appsv1.StatefulSet) (specUpdateMod
 	}
 	live := &appsv1.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{patch.LastAppliedConfig: lastApplied}},
-		Spec:       existed.Spec,
+		Spec:       mutableSpec(existed.Spec),
 	}
 	result, err := calculateSpecPatch(live, compareSpec)
 	if err != nil {
@@ -295,6 +316,9 @@ func applyUpdate(expected, existed *appsv1.StatefulSet, mode specUpdateMode) {
 	case specUpdateStrategyOnly:
 		existed.Spec.UpdateStrategy = *expected.Spec.UpdateStrategy.DeepCopy()
 	case specUpdateFull:
-		existed.Spec = expected.Spec
+		existed.Spec.Replicas = cloneInt32Ptr(expected.Spec.Replicas)
+		existed.Spec.MinReadySeconds = expected.Spec.MinReadySeconds
+		existed.Spec.Template = *expected.Spec.Template.DeepCopy()
+		existed.Spec.UpdateStrategy = *expected.Spec.UpdateStrategy.DeepCopy()
 	}
 }
