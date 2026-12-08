@@ -16,6 +16,7 @@ import (
 	rvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redis/v1beta2"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/consts"
 	controllercommon "github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common"
+	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/podtemplate"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/features"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/testutil"
 	"github.com/banzaicloud/k8s-objectmatcher/patch"
@@ -1908,4 +1909,41 @@ func TestStatefulSetPreservesClaimTemplateMetadata(t *testing.T) {
 	require.Equal(t, "staging", updated.Spec.Template.Labels["env"])
 	require.Equal(t, "platform", updated.Spec.Template.Annotations["team"])
 	require.Empty(t, updatesDuring(t, cl, reconcile))
+}
+
+// DeferPodTemplateUpdates compares the generated template with the one read
+// back from the last applied annotation; both must hash the same.
+func TestGeneratedPodTemplateLastAppliedRoundTrip(t *testing.T) {
+	meta, owner := statefulSetTestMetadata()
+	tolerations := []corev1.Toleration{{Key: "k", Operator: corev1.TolerationOpExists}}
+	cases := map[string]struct {
+		params    statefulSetParameters
+		container containerParameters
+	}{
+		"minimal": {
+			params:    statefulSetParameters{Replicas: ptr.To[int32](1)},
+			container: containerParameters{Image: "redis:latest"},
+		},
+		"cluster with TLS, ACL and external config": {
+			params: statefulSetParameters{
+				Replicas: ptr.To[int32](3), ClusterMode: true, NodeConfVolume: true, ExternalConfig: ptr.To("cfg"),
+				Tolerations: &tolerations, ServiceAccountName: ptr.To("redis"),
+			},
+			container: containerParameters{
+				Image: "redis:latest", EnvVars: &[]corev1.EnvVar{{Name: "REDIS_MAJOR_VERSION", Value: "1.0"}},
+				TLSConfig: &common.TLSConfig{Secret: corev1.SecretVolumeSource{SecretName: "sts-secret"}},
+				ACLConfig: &common.ACLConfig{Secret: &corev1.SecretVolumeSource{SecretName: "sts-acl"}},
+			},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			stsDef := generateStatefulSetsDef(meta, tc.params, owner, initContainerParameters{}, tc.container, nil)
+			stored := stsDef.DeepCopy()
+			require.NoError(t, patch.DefaultAnnotator.SetLastAppliedAnnotation(stored))
+			applied := lastAppliedPodTemplate(stored)
+			require.NotNil(t, applied)
+			assert.Equal(t, podtemplate.Hash(&stsDef.Spec.Template), podtemplate.Hash(applied))
+		})
+	}
 }
