@@ -516,17 +516,12 @@ func (r *Reconciler) configureSentinelPod(
 		return err
 	}
 
-	for k, v := range map[string]string{
+	if err := redis.SentinelSetChanged(ctx, sentinelService, masterGroupName, map[string]string{
 		"down-after-milliseconds": inst.Spec.Sentinel.DownAfterMilliseconds,
 		"parallel-syncs":          inst.Spec.Sentinel.ParallelSyncs,
 		"failover-timeout":        inst.Spec.Sentinel.FailoverTimeout,
-	} {
-		if v == "" {
-			continue
-		}
-		if err := sentinelService.SentinelSet(ctx, masterGroupName, k, v); err != nil {
-			return err
-		}
+	}); err != nil {
+		return err
 	}
 
 	if err := r.sentinelResetIfNeed(ctx, inst, sentinelService); err != nil {
