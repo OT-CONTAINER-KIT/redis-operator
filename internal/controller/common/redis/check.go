@@ -111,9 +111,35 @@ func (c *checker) selectMasterPod(ctx context.Context, rr *rr.RedisReplication, 
 		soleMaster = pod
 	}
 	if allProbed && masterCount == 1 {
-		return soleMaster, nil
+		return c.soleMasterUnlessEmptied(ctx, rr, pods, soleMaster)
 	}
 	return corev1.Pod{}, nil
+}
+
+// soleMasterUnlessEmptied withholds a lone master that holds no keys while
+// another pod holds data or cannot be read. Such a master restarted without
+// its dataset, and pointing the Sentinels at it would make them forget the
+// replicas they could still fail over to.
+func (c *checker) soleMasterUnlessEmptied(ctx context.Context, rr *rr.RedisReplication, pods []corev1.Pod, master corev1.Pod) (corev1.Pod, error) {
+	names := make([]string, 0, len(pods))
+	for _, pod := range pods {
+		names = append(names, pod.Name)
+	}
+	keyCounts, err := c.GetReplicationKeyCounts(ctx, rr, names)
+	if err != nil {
+		return corev1.Pod{}, err
+	}
+	if keys, ok := keyCounts[master.Name]; !ok || keys > 0 {
+		return master, nil
+	}
+	for _, name := range names {
+		if keys, ok := keyCounts[name]; !ok || keys > 0 {
+			log.FromContext(ctx).Info("The only master holds no keys while another pod holds data or cannot be read, not monitoring it",
+				"master", master.Name, "pod", name)
+			return corev1.Pod{}, nil
+		}
+	}
+	return master, nil
 }
 
 func (c *checker) probePodMasterStatus(ctx context.Context, rr *rr.RedisReplication, pod corev1.Pod, password string) (bool, int, bool, error) {
