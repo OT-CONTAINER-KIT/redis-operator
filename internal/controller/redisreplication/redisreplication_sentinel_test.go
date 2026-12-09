@@ -838,6 +838,10 @@ type fakeSentinelRedisService struct {
 	sentinels       int
 	monitoredMaster *redis.ConnectionInfo
 	resets          int
+	// current is what SENTINEL MASTER reports besides flags.
+	current map[string]string
+	// sets records each SENTINEL SET as "key=value".
+	sets []string
 }
 
 func (f *fakeSentinelRedisService) IsMaster(context.Context) (bool, error) { return false, nil }
@@ -855,7 +859,8 @@ func (f *fakeSentinelRedisService) SentinelMonitor(_ context.Context, master *re
 	return nil
 }
 
-func (f *fakeSentinelRedisService) SentinelSet(context.Context, string, string, string) error {
+func (f *fakeSentinelRedisService) SentinelSet(_ context.Context, _, key, value string) error {
+	f.sets = append(f.sets, key+"="+value)
 	return nil
 }
 
@@ -877,11 +882,39 @@ func (f *fakeSentinelRedisService) SentinelReplicas(context.Context, string) ([]
 }
 
 func (f *fakeSentinelRedisService) SentinelMaster(context.Context, string) (map[string]string, error) {
-	return map[string]string{"flags": f.flags}, nil
+	fields := map[string]string{"flags": f.flags}
+	for k, v := range f.current {
+		fields[k] = v
+	}
+	return fields, nil
 }
 
 func (f *fakeSentinelRedisService) GetClusterInfo(context.Context) (*redis.ClusterStatus, error) {
 	return &redis.ClusterStatus{}, nil
+}
+
+// Every SENTINEL SET makes Sentinel rewrite and fsync sentinel.conf; sent on
+// each reconcile, a slow save puts Sentinel in TILT mode.
+func TestConfigureSentinelPodOnlySetsTheValuesThatDiffer(t *testing.T) {
+	inst := &rrvb2.RedisReplication{
+		ObjectMeta: metav1.ObjectMeta{Name: "example-replication", Namespace: "default"},
+		Spec: rrvb2.RedisReplicationSpec{
+			Size: ptr.To(int32(3)),
+			Sentinel: &rrvb2.Sentinel{Size: 3, SentinelConfig: commonapi.SentinelConfig{
+				DownAfterMilliseconds: "5000", ParallelSyncs: "1", FailoverTimeout: "10000",
+			}},
+		},
+	}
+	r := &Reconciler{K8sClient: fake.NewSimpleClientset()}
+	svc := &fakeSentinelRedisService{slaves: 2, sentinels: 3, current: map[string]string{
+		"down-after-milliseconds": "30000", "parallel-syncs": "1", "failover-timeout": "10000",
+	}}
+	pod := corev1.Pod{Status: corev1.PodStatus{PodIP: "10.0.0.10"}}
+
+	err := r.configureSentinelPod(context.Background(), &fakeSentinelRedisClient{svc: svc}, inst, pod, &redis.ConnectionInfo{Host: "10.0.0.20", Port: "6379"})
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{"down-after-milliseconds=5000"}, svc.sets)
 }
 
 // TestNewSentinelStatefulSetMinReadySeconds guards spec.sentinel.minReadySeconds,

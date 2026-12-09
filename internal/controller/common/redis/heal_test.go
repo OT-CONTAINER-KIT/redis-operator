@@ -825,6 +825,46 @@ func TestSentinelMonitorConfiguresUnreadySentinelsAndReportsUnreachableOnes(t *t
 	assert.ElementsMatch(t, []string{"10.0.0.10", "fd00::10", hostname}, redisClient.monitoredMaster.Aliases)
 }
 
+// Every SENTINEL SET makes Sentinel rewrite and fsync sentinel.conf. Sent on
+// each reconcile, a slow fsync blocks Sentinel for more than 2 s and puts it in
+// TILT mode, where it does not fail over for 30 s.
+func TestSentinelSetOnlySendsTheValuesThatDiffer(t *testing.T) {
+	rs, _, objects := newSentinelFixture("10.0.1.10", "10.0.1.11", "10.0.1.12")
+	cfg := rs.Spec.RedisSentinelConfig
+	cfg.DownAfterMilliseconds = "5000"
+	cfg.ParallelSyncs = "1"
+	cfg.FailoverTimeout = "180000"
+	upToDate := map[string]string{"down-after-milliseconds": "5000", "parallel-syncs": "1", "failover-timeout": "180000"}
+	redisClient := &fakeRedisClient{sentinelMasterByHost: map[string]map[string]string{
+		"10.0.1.10": upToDate,
+		"10.0.1.11": {"down-after-milliseconds": "30000", "parallel-syncs": "1", "failover-timeout": "180000"},
+	}}
+	h := &healer{redis: redisClient, k8s: k8sfake.NewSimpleClientset(objects...)}
+
+	require.NoError(t, h.SentinelSet(context.Background(), rs, "10.0.0.10"))
+
+	assert.ElementsMatch(t, []string{
+		"10.0.1.11 down-after-milliseconds=5000",
+		// 10.0.1.12 does not report the group: everything is sent, as before.
+		"10.0.1.12 down-after-milliseconds=5000",
+		"10.0.1.12 parallel-syncs=1",
+		"10.0.1.12 failover-timeout=180000",
+	}, redisClient.setCommands)
+}
+
+func TestSentinelSetSendsEveryValueWhenTheCurrentOnesCannotBeRead(t *testing.T) {
+	rs, _, objects := newSentinelFixture("10.0.1.10")
+	cfg := rs.Spec.RedisSentinelConfig
+	cfg.DownAfterMilliseconds = "5000"
+	cfg.ParallelSyncs = "1"
+	redisClient := &fakeRedisClient{sentinelMasterErrByHost: map[string]error{"10.0.1.10": errors.New("read timeout")}}
+	h := &healer{redis: redisClient, k8s: k8sfake.NewSimpleClientset(objects...)}
+
+	require.NoError(t, h.SentinelSet(context.Background(), rs, "10.0.0.10"))
+
+	assert.ElementsMatch(t, []string{"10.0.1.10 down-after-milliseconds=5000", "10.0.1.10 parallel-syncs=1"}, redisClient.setCommands)
+}
+
 func TestIsConnectivityError(t *testing.T) {
 	tests := []struct {
 		name string
@@ -881,10 +921,14 @@ type fakeRedisClient struct {
 	sentinelInfoByHost map[string]*redisservice.InfoSentinelResult
 	// sentinelFlagsByHost holds the flags of SENTINEL MASTER per sentinel host.
 	sentinelMasterByHost map[string]map[string]string
-	sentinelFlagsByHost  map[string]string
-	monitorHosts         []string
-	setHosts             []string
-	resetHosts           []string
+	// sentinelMasterErrByHost fails SENTINEL MASTER only.
+	sentinelMasterErrByHost map[string]error
+	sentinelFlagsByHost     map[string]string
+	monitorHosts            []string
+	setHosts                []string
+	// setCommands records each SENTINEL SET as "host key=value".
+	setCommands []string
+	resetHosts  []string
 }
 
 func (f *fakeRedisClient) Connect(info *redisservice.ConnectionInfo) redisservice.Service {
@@ -929,11 +973,14 @@ func (f *fakeRedisService) SentinelMonitor(_ context.Context, master *redisservi
 	return nil
 }
 
-func (f *fakeRedisService) SentinelSet(context.Context, string, string, string) error {
+func (f *fakeRedisService) SentinelSet(_ context.Context, _, key, value string) error {
 	if err := f.client.errByHost[f.host]; err != nil {
 		return err
 	}
-	f.client.setHosts = append(f.client.setHosts, f.host)
+	if len(f.client.setHosts) == 0 || f.client.setHosts[len(f.client.setHosts)-1] != f.host {
+		f.client.setHosts = append(f.client.setHosts, f.host)
+	}
+	f.client.setCommands = append(f.client.setCommands, f.host+" "+key+"="+value)
 	return nil
 }
 
@@ -961,6 +1008,9 @@ func (f *fakeRedisService) SentinelReplicas(context.Context, string) ([]string, 
 
 func (f *fakeRedisService) SentinelMaster(context.Context, string) (map[string]string, error) {
 	if err := f.client.errByHost[f.host]; err != nil {
+		return nil, err
+	}
+	if err := f.client.sentinelMasterErrByHost[f.host]; err != nil {
 		return nil, err
 	}
 	if flags, ok := f.client.sentinelFlagsByHost[f.host]; ok {

@@ -335,19 +335,11 @@ func forEachSentinel(ctx context.Context, k8s kubernetes.Interface, client redis
 func (h *healer) SentinelSet(ctx context.Context, rs *rsvb2.RedisSentinel, master string) error {
 	cfg := rs.Spec.RedisSentinelConfig
 	return forEachSentinel(ctx, h.k8s, h.redis, rs, func(sentinel redis.Service) error {
-		for key, value := range map[string]string{
+		return redis.SentinelSetChanged(ctx, sentinel, cfg.MasterGroupName, map[string]string{
 			"down-after-milliseconds": cfg.DownAfterMilliseconds,
 			"parallel-syncs":          cfg.ParallelSyncs,
 			"failover-timeout":        cfg.FailoverTimeout,
-		} {
-			if value == "" {
-				continue
-			}
-			if err := sentinel.SentinelSet(ctx, cfg.MasterGroupName, key, value); err != nil {
-				return fmt.Errorf("sentinel set %s: %w", key, err)
-			}
-		}
-		return nil
+		})
 	})
 }
 
