@@ -61,6 +61,48 @@ func (c *Config) Commit() error {
 	return os.WriteFile(c.path, []byte(c.content), 0o644)
 }
 
+// CommitRewritable writes the config like Commit, but as a new file that
+// replaces the one at the path and that every user may write to.
+//
+// Sentinel exits at startup unless it can write to its config file, and the
+// init container that renders the file does not have to run as the Sentinel
+// user: without a runAsUser each image runs as its own default user. Once
+// Sentinel has rewritten the file it belongs to the Sentinel user, so an init
+// container that runs again in the same pod, after a node restart for
+// example, could not write into it either. Replacing the file only needs
+// write access to the directory.
+//
+// The file can hold passwords (requirepass, masterauth). The mode gives no
+// user access that was not there: the directory is the pod's config emptyDir,
+// which only the containers of that pod mount and which every user in them
+// can already write to. The mode also does not last. Sentinel saves its
+// generated ID as soon as it starts, and it does that by replacing the file
+// with one of its own: mode 0644, owned by the Sentinel user.
+func (c *Config) CommitRewritable() error {
+	dir := filepath.Dir(c.path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("failed to create directory %s: %v", dir, err)
+	}
+	tmp, err := os.CreateTemp(dir, filepath.Base(c.path)+".*")
+	if err != nil {
+		return err
+	}
+	_, err = tmp.WriteString(c.content)
+	if err == nil {
+		err = tmp.Chmod(0o666)
+	}
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), c.path)
+	}
+	if err != nil {
+		os.Remove(tmp.Name())
+	}
+	return err
+}
+
 func (c *Config) AppendExternalConfig(externalConfigFile string, expand bool) *Config {
 	if _, err := os.Stat(externalConfigFile); err != nil {
 		return c

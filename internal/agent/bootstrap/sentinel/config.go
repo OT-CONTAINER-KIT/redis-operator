@@ -73,7 +73,7 @@ func GenerateConfig() error {
 	expandExternal, _ := util.CoalesceEnv(consts.ENV_KEY_EXPAND_EXTERNAL_CONFIG, "false")
 	cfg.AppendExternalConfig(externalConfigFile, expandExternal == "true")
 
-	if err := cfg.Commit(); err != nil {
+	if err := cfg.CommitRewritable(); err != nil {
 		return err
 	}
 

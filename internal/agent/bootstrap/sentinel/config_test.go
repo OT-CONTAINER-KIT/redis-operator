@@ -255,3 +255,23 @@ func assertMasterMonitorLines(t *testing.T, conf, ip string, wantMonitor bool) {
 	assert.Contains(t, conf, "sentinel failover-timeout mymaster 180000")
 	assert.Contains(t, conf, "sentinel auth-pass mymaster secret")
 }
+
+// Sentinel refuses to start when it cannot write to sentinel.conf, and it may
+// run as another user than the init container that renders the file.
+func Test_GenerateConfig_WritableByTheSentinelUser(t *testing.T) {
+	confPath := filepath.Join(t.TempDir(), "sentinel.conf")
+	t.Setenv("SENTINEL_CONFIG_FILE", confPath)
+	// What Sentinel leaves behind after its first rewrite: a file only its
+	// own user can write to, with the master it was told to monitor.
+	require.NoError(t, os.WriteFile(confPath, []byte("sentinel monitor mymaster 10.0.0.1 6379 2\n"), 0o400))
+
+	require.NoError(t, GenerateConfig())
+
+	info, err := os.Stat(confPath)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o666), info.Mode().Perm())
+	raw, err := os.ReadFile(confPath)
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), "10.0.0.1",
+		"a second run must start from a fresh config, not keep or append to the old one")
+}
