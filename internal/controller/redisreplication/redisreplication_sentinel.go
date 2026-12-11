@@ -14,6 +14,7 @@ import (
 	redishealer "github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/redis"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/statefulset"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/envs"
+	"github.com/OT-CONTAINER-KIT/redis-operator/internal/features"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/k8sutils"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/util/maps"
@@ -240,6 +241,10 @@ func buildSentinelPodTemplate(rr *rrvb2.RedisReplication, labels map[string]stri
 			},
 		)
 	}
+	if features.Enabled(features.GenerateConfigInInitContainer) {
+		spec.InitContainers = []corev1.Container{buildSentinelConfigInitContainer(rr)}
+		spec.Volumes = append(spec.Volumes, k8sutils.SentinelInitConfig().Volume)
+	}
 
 	return corev1.PodTemplateSpec{
 		ObjectMeta: metav1.ObjectMeta{
@@ -248,6 +253,29 @@ func buildSentinelPodTemplate(rr *rrvb2.RedisReplication, labels map[string]stri
 		},
 		Spec: spec,
 	}
+}
+
+// buildSentinelConfigInitContainer returns the init container that renders
+// sentinel.conf into the config volume, from the same environment the image
+// entrypoint reads. It writes no "sentinel monitor" line: the controller
+// registers the master with SENTINEL MONITOR once the Sentinel answers.
+//
+// It runs under the security context and resources of the Sentinel container,
+// so that it passes the same admission policies and quotas.
+func buildSentinelConfigInitContainer(rr *rrvb2.RedisReplication) corev1.Container {
+	container := k8sutils.SentinelInitConfig().InitContainer
+	container.Env = buildSentinelEnv(rr)
+	container.SecurityContext = rr.Spec.Sentinel.SecurityContext
+	if rr.Spec.Sentinel.Resources != nil {
+		container.Resources = *rr.Spec.Sentinel.Resources
+	}
+	if rr.Spec.TLS != nil {
+		// Only a file that exists is included in sentinel.conf.
+		container.VolumeMounts = append(container.VolumeMounts,
+			corev1.VolumeMount{Name: sentinelTLSConfigVolume, MountPath: sentinelExternalConfigPath, ReadOnly: true},
+		)
+	}
+	return container
 }
 
 func buildSentinelContainer(rr *rrvb2.RedisReplication) corev1.Container {
@@ -283,6 +311,17 @@ func buildSentinelContainer(rr *rrvb2.RedisReplication) corev1.Container {
 			{Name: sentinelTLSVolumeName, MountPath: sentinelTLSMountPath, ReadOnly: true},
 			{Name: sentinelTLSConfigVolume, MountPath: sentinelExternalConfigPath, ReadOnly: true},
 		}
+	}
+	if features.Enabled(features.GenerateConfigInInitContainer) {
+		// Sentinel starts from the sentinel.conf the init container rendered
+		// and keeps rewriting that file in the config volume, so nothing is
+		// written to the image's /etc/redis and the root filesystem can be
+		// read-only. The image entrypoint must not run here: on a container
+		// restart it would append a second "sentinel monitor" line to the
+		// file that survived, and Sentinel exits on "Duplicate master name".
+		cfg := k8sutils.SentinelInitConfig()
+		container.Command, container.Args = cfg.Command, cfg.Args
+		container.VolumeMounts = append(container.VolumeMounts, cfg.VolumeMount)
 	}
 	return container
 }
