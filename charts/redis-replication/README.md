@@ -115,7 +115,7 @@ helm delete <my-release> --namespace <namespace>
 | sentinel.securityContext | object | `{}` | Container-level security context for the Sentinel container. |
 | sentinel.serviceAccountName | string | `""` | ServiceAccount name for Sentinel pods. |
 | sentinel.terminationGracePeriodSeconds | string | `nil` | Termination grace period (in seconds) for Sentinel pods. |
-| sentinel.tlsAuthClients | string | `""` | Whether Sentinel requires a client certificate when TLS is enabled: "yes" (the default when empty), "optional" or "no". Quote the value: an unquoted yes or no is a YAML boolean, which the chart refuses. With "optional" or "no", set sentinel.redisSecret: without a Sentinel password every client that can reach port 26379 can run Sentinel commands such as SENTINEL FAILOVER. The Sentinel password is a single shared credential: every application given it for discovery can also run SENTINEL FAILOVER, SET, REMOVE and MONITOR. With "optional" or "no", any client that can reach the port can attempt AUTH, so the password must be strong. |
+| sentinel.tlsAuthClients | string | `""` | Sentinel tls-auth-clients when TLS is enabled: "yes" (the default when empty), "optional" or "no". Quote the value. With "optional" or "no", set sentinel.redisSecret. |
 | sentinel.tolerations | list | `[]` | Tolerations for Sentinel pods. |
 | sentinel.topologySpreadConstraints | list | `[]` | Topology spread constraints for Sentinel pods. |
 | serviceAccountName | string | `""` |  |
