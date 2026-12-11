@@ -158,3 +158,4 @@ spec:
 | `parallelSyncs` | "1" | Number of replicas that can sync with master in parallel during failover |
 | `failoverTimeout` | "10000" | Failover timeout in milliseconds |
 | `downAfterMilliseconds` | "5000" | Time in ms before a master is considered down |
+| `tlsAuthClients` | "yes" | With `spec.TLS`, whether Sentinel requires a client certificate: "yes", "optional" or "no". Set a Sentinel password (`redisSecret`) when relaxing it. See [Embedded Sentinel TLS]({{< relref "../../Configuration/RedisReplication/_index.md#embedded-sentinel-tls" >}}) |

@@ -1557,25 +1557,25 @@ func TestGenerateInitContainerDefMountsACLFile(t *testing.T) {
 
 func TestComputeConfigMapChecksum(t *testing.T) {
 	// nil ConfigMap yields an empty checksum.
-	assert.Empty(t, computeConfigMapChecksum(nil))
+	assert.Empty(t, ComputeConfigMapChecksum(nil))
 
 	base := &corev1.ConfigMap{Data: map[string]string{"redis.conf": "maxmemory 100mb", "extra.conf": "appendonly yes"}}
 	// Reordered keys must produce an identical checksum (map iteration order
 	// must not affect the digest).
 	reordered := &corev1.ConfigMap{Data: map[string]string{"extra.conf": "appendonly yes", "redis.conf": "maxmemory 100mb"}}
-	assert.Equal(t, computeConfigMapChecksum(base), computeConfigMapChecksum(reordered))
-	assert.NotEmpty(t, computeConfigMapChecksum(base))
+	assert.Equal(t, ComputeConfigMapChecksum(base), ComputeConfigMapChecksum(reordered))
+	assert.NotEmpty(t, ComputeConfigMapChecksum(base))
 
 	// Changing a value changes the checksum.
 	changed := &corev1.ConfigMap{Data: map[string]string{"redis.conf": "maxmemory 200mb", "extra.conf": "appendonly yes"}}
-	assert.NotEqual(t, computeConfigMapChecksum(base), computeConfigMapChecksum(changed))
+	assert.NotEqual(t, ComputeConfigMapChecksum(base), ComputeConfigMapChecksum(changed))
 
 	// BinaryData is included in the checksum.
 	withBinary := &corev1.ConfigMap{
 		Data:       map[string]string{"redis.conf": "maxmemory 100mb", "extra.conf": "appendonly yes"},
 		BinaryData: map[string][]byte{"blob": []byte("payload")},
 	}
-	assert.NotEqual(t, computeConfigMapChecksum(base), computeConfigMapChecksum(withBinary))
+	assert.NotEqual(t, ComputeConfigMapChecksum(base), ComputeConfigMapChecksum(withBinary))
 }
 
 func TestCreateOrUpdateStateFulKeepsTemplateWhenConfigIsUnavailable(t *testing.T) {

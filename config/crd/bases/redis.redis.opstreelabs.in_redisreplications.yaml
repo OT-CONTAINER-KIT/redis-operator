@@ -4284,6 +4284,31 @@ spec:
                   terminationGracePeriodSeconds:
                     format: int64
                     type: integer
+                  tlsAuthClients:
+                    description: |-
+                      TLSAuthClients sets the tls-auth-clients directive of the Sentinel pods:
+                      whether a client that connects to the Sentinel port (26379) over TLS must
+                      present a certificate signed by the CA of spec.TLS. It has no effect
+                      without spec.TLS.
+                      "yes", the default, requires a client certificate. "optional" accepts
+                      clients without one and still verifies a certificate that is presented.
+                      "no" does not ask for a certificate.
+                      With "optional" or "no", every client that can reach the Sentinel port
+                      can run Sentinel commands, including SENTINEL FAILOVER, SET and REMOVE,
+                      unless spec.sentinel.redisSecret sets a Sentinel password. Set one when
+                      relaxing this.
+                      The Sentinel password is a single shared credential: every application
+                      that is given it to discover the master can also run SENTINEL FAILOVER,
+                      SET, REMOVE and MONITOR. With "optional" or "no", any client that can
+                      reach the port can also attempt AUTH, so the password must be strong.
+                      Changing the value rewrites the Sentinel configuration at once and
+                      replaces the Sentinel pods following spec.sentinel.updateStrategy. A
+                      Sentinel applies the new value the next time its process starts.
+                    enum:
+                    - "yes"
+                    - optional
+                    - "no"
+                    type: string
                   tolerations:
                     items:
                       description: |-
