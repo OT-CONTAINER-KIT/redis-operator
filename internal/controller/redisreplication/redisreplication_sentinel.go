@@ -102,13 +102,10 @@ func sentinelTLSAuthClients(rr *rrvb2.RedisReplication) string {
 }
 
 // sentinelPodAnnotations returns the annotations of the Sentinel pod template.
-// Sentinel reads tls-auth-clients only when it starts, so a relaxed value is
-// recorded as the checksum of the TLS ConfigMap, computed the way the Redis
-// pods record their external config under the same key: changing
-// spec.sentinel.tlsAuthClients then replaces the Sentinel pods like any other
-// template change. The default is deliberately not recorded: recording it
-// would change the pod template of every TLS embedded Sentinel, and so restart
-// them all, when the operator is upgraded.
+// Sentinel reads tls-auth-clients only at start, so a non-default value is
+// recorded as the checksum of the TLS ConfigMap and a change replaces the
+// pods. The default is not recorded: that would restart every TLS embedded
+// Sentinel on operator upgrade.
 func sentinelPodAnnotations(rr *rrvb2.RedisReplication) map[string]string {
 	annotations := sentinelAnnotations(rr)
 	if rr.Spec.TLS != nil && sentinelTLSAuthClients(rr) != sentinelTLSAuthClientsDefault {
