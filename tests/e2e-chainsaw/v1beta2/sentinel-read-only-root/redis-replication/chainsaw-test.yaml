@@ -1,0 +1,143 @@
+---
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: sentinel-read-only-root-redis-replication
+  labels:
+    e2e.redis.opstreelabs.in/scope: replication
+    e2e.redis.opstreelabs.in/sentinel: "true"
+spec:
+  steps:
+    - name: Deploy a RedisReplication whose embedded Sentinel has a read-only root filesystem
+      description: >
+        Needs the GenerateConfigInInitContainer feature gate: the init
+        container renders sentinel.conf into the config volume. Without it
+        Sentinel exits with "Sentinel config file /etc/redis/sentinel.conf is
+        not writable: Read-only file system" and the pods never become ready.
+      try:
+        - apply:
+            file: secret.yaml
+        - apply:
+            file: replication.yaml
+        - assert:
+            file: ready-sts.yaml
+
+    - name: Assert every Sentinel monitors the master
+      description: >
+        The rendered sentinel.conf has no monitor line, so a master with two
+        replicas and two peers on every Sentinel means the operator registered
+        it with SENTINEL MONITOR, authenticated with the Sentinel password.
+      try:
+        - script:
+            timeout: 180s
+            content: |
+              #!/bin/bash
+              set -u
+              for i in $(seq 1 60); do
+                ALL_OK=true
+                for S in 0 1 2; do
+                  INFO=$(kubectl exec -n ${NAMESPACE} redis-replication-ro-s-${S} -c sentinel -- \
+                    redis-cli -p 26379 sentinel master mymaster 2>&1 | paste -sd' ' -)
+                  FLAGS=$(echo "${INFO}" | grep -oE 'flags [^ ]+' | cut -d' ' -f2)
+                  SLAVES=$(echo "${INFO}" | grep -oE 'num-slaves [0-9]+' | cut -d' ' -f2)
+                  PEERS=$(echo "${INFO}" | grep -oE 'num-other-sentinels [0-9]+' | cut -d' ' -f2)
+                  if [ "${FLAGS}" != "master" ] || [ "${SLAVES}" != "2" ] || [ "${PEERS}" != "2" ]; then
+                    echo "attempt ${i}: sentinel-${S} flags=${FLAGS} num-slaves=${SLAVES} num-other-sentinels=${PEERS}"
+                    ALL_OK=false
+                  fi
+                done
+                if [ "${ALL_OK}" = "true" ]; then
+                  echo "every sentinel monitors the master"
+                  exit 0
+                fi
+                sleep 3
+              done
+              exit 1
+            check:
+              (contains($stdout, 'every sentinel monitors the master')): true
+
+    - name: Assert Sentinel keeps its state in the config volume, not in the image
+      try:
+        - script:
+            timeout: 60s
+            content: |
+              #!/bin/bash
+              set -u
+              ROOT=$(kubectl exec -n ${NAMESPACE} redis-replication-ro-s-0 -c sentinel -- \
+                sh -c 'touch /usr/bin/write-probe 2>&1 || true')
+              echo "write to the root filesystem: ${ROOT}"
+              CONF=$(kubectl exec -n ${NAMESPACE} redis-replication-ro-s-0 -c sentinel -- \
+                sh -c 'grep -c "^sentinel monitor mymaster " /etc/redis/sentinel.conf')
+              echo "monitor lines Sentinel wrote to sentinel.conf: ${CONF}"
+              if echo "${ROOT}" | grep -q "Read-only file system" && [ "${CONF}" = "1" ]; then
+                echo "sentinel persists its config with a read-only root"
+              fi
+            check:
+              (contains($stdout, 'sentinel persists its config with a read-only root')): true
+
+    - name: Restart the Sentinel container in place twice
+      description: >
+        A restart in the same pod keeps the config volume. Sentinel must come
+        back from the sentinel.conf it rewrote, with the same ID, and monitor
+        the same master again. Rendering the config a second time on top of
+        that file would end in "Duplicate master name" and a crash loop. The
+        second restart starts from a file that was already restarted from.
+      try:
+        - script:
+            timeout: 180s
+            content: |
+              #!/bin/bash
+              set -u
+              POD=redis-replication-ro-s-0
+              restarts() {
+                kubectl get pod -n ${NAMESPACE} ${POD} -o jsonpath='{.status.containerStatuses[?(@.name=="sentinel")].restartCount}'
+              }
+              ready() {
+                kubectl get pod -n ${NAMESPACE} ${POD} -o jsonpath='{.status.containerStatuses[?(@.name=="sentinel")].ready}'
+              }
+              MASTER=$(kubectl exec -n ${NAMESPACE} ${POD} -c sentinel -- \
+                redis-cli -p 26379 sentinel get-master-addr-by-name mymaster | head -1)
+              MYID=$(kubectl exec -n ${NAMESPACE} ${POD} -c sentinel -- redis-cli -p 26379 sentinel myid)
+              if [ "${#MYID}" != "40" ]; then
+                echo "unexpected sentinel myid before the restarts: ${MYID}"
+                exit 1
+              fi
+              for N in 1 2; do
+                BEFORE=$(restarts)
+                kubectl exec -n ${NAMESPACE} ${POD} -c sentinel -- sh -c 'kill 1'
+                BACK=false
+                for i in $(seq 1 60); do
+                  if [ "$(restarts)" = "$((BEFORE + 1))" ] && [ "$(ready)" = "true" ]; then
+                    BACK=true
+                    break
+                  fi
+                  sleep 2
+                done
+                if [ "${BACK}" != "true" ]; then
+                  echo "restart ${N}: sentinel did not come back, restartCount=$(restarts) ready=$(ready)"
+                  kubectl logs -n ${NAMESPACE} ${POD} -c sentinel --tail=20
+                  exit 1
+                fi
+                if kubectl logs -n ${NAMESPACE} ${POD} -c sentinel | grep -q "Duplicate master name"; then
+                  echo "restart ${N}: Duplicate master name"
+                  exit 1
+                fi
+                ID=$(kubectl exec -n ${NAMESPACE} ${POD} -c sentinel -- redis-cli -p 26379 sentinel myid)
+                INFO=$(kubectl exec -n ${NAMESPACE} ${POD} -c sentinel -- \
+                  redis-cli -p 26379 sentinel master mymaster 2>&1 | paste -sd' ' -)
+                FLAGS=$(echo "${INFO}" | grep -oE 'flags [^ ]+' | cut -d' ' -f2)
+                IP=$(echo "${INFO}" | grep -oE '(^| )ip [^ ]+' | awk '{print $2}')
+                echo "restart ${N}: restartCount=$(restarts) myid=${ID} monitors ${IP} flags=${FLAGS}"
+                if [ "${ID}" != "${MYID}" ]; then
+                  echo "restart ${N}: sentinel myid changed, was ${MYID}"
+                  exit 1
+                fi
+                if [ "${FLAGS}" != "master" ] || [ "${IP}" != "${MASTER}" ]; then
+                  echo "restart ${N}: expected master ${MASTER}"
+                  exit 1
+                fi
+              done
+              echo "sentinel kept its ID and its master over two in-place restarts"
+            check:
+              (contains($stdout, 'sentinel kept its ID and its master over two in-place restarts')): true
