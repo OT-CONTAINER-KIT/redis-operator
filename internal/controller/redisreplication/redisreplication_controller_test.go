@@ -454,6 +454,69 @@ var _ = Describe("Redis Replication Controller", func() {
 			Expect(podSpec.Volumes).To(BeEmpty())
 			Expect(podSpec.Containers[0].VolumeMounts).To(BeEmpty())
 		})
+
+		It("should follow sentinel.tlsAuthClients in the TLS sentinel config and the pod template", func() {
+			secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "sentinel-auth-clients-tls", Namespace: ns}}
+			Expect(k8sClient.Create(ctx, secret)).To(Succeed())
+			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, secret)).To(Succeed()) })
+			tlsConfig := &common.TLSConfig{Secret: corev1.SecretVolumeSource{SecretName: secret.Name}}
+
+			By("rejecting a value Sentinel does not know")
+			invalid := newSentinelReplication("redis-replication-sentinel-auth-clients-invalid", tlsConfig)
+			invalid.Spec.Sentinel.TLSAuthClients = "sometimes"
+			Expect(apierrors.IsInvalid(k8sClient.Create(ctx, invalid))).To(BeTrue())
+
+			rr := newSentinelReplication("redis-replication-sentinel-auth-clients", tlsConfig)
+			Expect(k8sClient.Create(ctx, rr)).To(Succeed())
+			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, rr)).To(Succeed()) })
+			key := client.ObjectKeyFromObject(rr)
+
+			// The checksum on the pod template is what replaces the Sentinel
+			// pods; without the field, or with the default, there is none.
+			rendered := func() (string, error) {
+				var cm corev1.ConfigMap
+				if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: rr.SentinelStatefulSet() + "-tls"}, &cm); err != nil {
+					return "", err
+				}
+				var sts appsv1.StatefulSet
+				if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: rr.SentinelStatefulSet()}, &sts); err != nil {
+					return "", err
+				}
+				checksum := sts.Spec.Template.Annotations[controllercommon.AnnotationKeyExternalConfigChecksum]
+				return cm.Data["redis-sentinel-additional.conf"] + "checksum=" + checksum, nil
+			}
+			requireCertificate := "tls-replication yes\ntls-auth-clients yes\nchecksum="
+			Eventually(rendered, timeout, interval).Should(Equal(requireCertificate))
+
+			var seen []string
+			for _, value := range []string{"optional", "no"} {
+				Eventually(func() error {
+					if err := k8sClient.Get(ctx, key, rr); err != nil {
+						return err
+					}
+					rr.Spec.Sentinel.TLSAuthClients = value
+					return k8sClient.Update(ctx, rr)
+				}, timeout, interval).Should(Succeed())
+				var got string
+				Eventually(func() (string, error) {
+					var err error
+					got, err = rendered()
+					return got, err
+				}, timeout, interval).Should(MatchRegexp(`^tls-replication yes\ntls-auth-clients %s\nchecksum=[0-9a-f]{64}$`, value))
+				Expect(seen).NotTo(ContainElement(got))
+				seen = append(seen, got)
+			}
+
+			By("requiring a certificate again once the field is back to the default")
+			Eventually(func() error {
+				if err := k8sClient.Get(ctx, key, rr); err != nil {
+					return err
+				}
+				rr.Spec.Sentinel.TLSAuthClients = "yes"
+				return k8sClient.Update(ctx, rr)
+			}, timeout, interval).Should(Succeed())
+			Eventually(rendered, timeout, interval).Should(Equal(requireCertificate))
+		})
 	})
 
 	Context("When testing skip-reconcile annotation behavior", func() {

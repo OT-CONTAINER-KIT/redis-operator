@@ -4284,6 +4284,19 @@ spec:
                   terminationGracePeriodSeconds:
                     format: int64
                     type: integer
+                  tlsAuthClients:
+                    description: |-
+                      TLSAuthClients sets tls-auth-clients on the Sentinel pods: whether a TLS
+                      client must present a certificate. "yes" (the default) requires one,
+                      "optional" verifies one if presented, "no" does not ask. Ignored without
+                      spec.TLS. With "optional" or "no", set spec.sentinel.redisSecret:
+                      otherwise any client that can reach the port can run Sentinel commands.
+                      Changing the value replaces the Sentinel pods.
+                    enum:
+                    - "yes"
+                    - optional
+                    - "no"
+                    type: string
                   tolerations:
                     items:
                       description: |-

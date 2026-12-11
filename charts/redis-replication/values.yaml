@@ -261,6 +261,8 @@ sentinel:
   resolveHostnames: "no"
   # -- Whether Sentinel announces hostnames instead of IPs to clients
   announceHostnames: "no"
+  # -- Sentinel tls-auth-clients when TLS is enabled: "yes" (the default when empty), "optional" or "no". Quote the value. With "optional" or "no", set sentinel.redisSecret.
+  tlsAuthClients: ""
   # Additional raw sentinel.conf lines
   # additionalSentinelConfig: |
   #   sentinel auth-pass mymaster password123

@@ -75,14 +75,45 @@ const (
 	sentinelTLSVolumeName      = "tls-certs"
 	sentinelTLSMountPath       = "/tls"
 	sentinelTLSConfigVolume    = "external-config"
+	// sentinelTLSAuthClientsDefault applies when spec.sentinel.tlsAuthClients
+	// is not set.
+	sentinelTLSAuthClientsDefault = "yes"
 )
 
 // sentinelTLSConfigLines completes the TLS listener the entrypoint configures.
 // Without tls-replication Sentinel talks to Redis and to the other Sentinels in
 // plain text, so a TLS-only master shows up as disconnected; and the
 // entrypoint's "tls-auth-clients optional" would let any TLS client without a
-// certificate run SENTINEL FAILOVER, SET or REMOVE.
-const sentinelTLSConfigLines = "tls-replication yes\ntls-auth-clients yes\n"
+// certificate run SENTINEL FAILOVER, SET or REMOVE, so a client certificate is
+// required unless spec.sentinel.tlsAuthClients relaxes it.
+func sentinelTLSConfigLines(rr *rrvb2.RedisReplication) string {
+	return "tls-replication yes\ntls-auth-clients " + sentinelTLSAuthClients(rr) + "\n"
+}
+
+// sentinelTLSAuthClients returns the tls-auth-clients value of the Sentinel
+// pods. Anything but an explicit "optional" or "no" requires a certificate.
+func sentinelTLSAuthClients(rr *rrvb2.RedisReplication) string {
+	switch v := rr.Spec.Sentinel.TLSAuthClients; v {
+	case "optional", "no":
+		return v
+	default:
+		return sentinelTLSAuthClientsDefault
+	}
+}
+
+// sentinelPodAnnotations returns the annotations of the Sentinel pod template.
+// Sentinel reads tls-auth-clients only at start, so a non-default value is
+// recorded as the checksum of the TLS ConfigMap and a change replaces the
+// pods. The default is not recorded: that would restart every TLS embedded
+// Sentinel on operator upgrade.
+func sentinelPodAnnotations(rr *rrvb2.RedisReplication) map[string]string {
+	annotations := sentinelAnnotations(rr)
+	if rr.Spec.TLS != nil && sentinelTLSAuthClients(rr) != sentinelTLSAuthClientsDefault {
+		cm := newSentinelTLSConfigMap(rr)
+		annotations[common.AnnotationKeyExternalConfigChecksum] = k8sutils.ComputeConfigMapChecksum(&cm)
+	}
+	return annotations
+}
 
 func sentinelTLSConfigMapName(rr *rrvb2.RedisReplication) string {
 	return rr.SentinelStatefulSet() + "-tls"
@@ -103,7 +134,7 @@ func newSentinelTLSConfigMap(rr *rrvb2.RedisReplication) corev1.ConfigMap {
 			),
 		},
 		Data: map[string]string{
-			sentinelExternalConfigKey: sentinelTLSConfigLines,
+			sentinelExternalConfigKey: sentinelTLSConfigLines(rr),
 		},
 	}
 }
@@ -244,7 +275,7 @@ func buildSentinelPodTemplate(rr *rrvb2.RedisReplication, labels map[string]stri
 	return corev1.PodTemplateSpec{
 		ObjectMeta: metav1.ObjectMeta{
 			Labels:      labels,
-			Annotations: sentinelAnnotations(rr),
+			Annotations: sentinelPodAnnotations(rr),
 		},
 		Spec: spec,
 	}

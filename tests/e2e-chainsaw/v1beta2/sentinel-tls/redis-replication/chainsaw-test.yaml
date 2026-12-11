@@ -217,3 +217,72 @@ spec:
               exit 1
             check:
               (contains($stdout, 'replication recovered under the sentinel master')): true
+
+    - name: Relax the client certificate requirement on the running Sentinels
+      description: >
+        tlsAuthClients optional is rendered into the TLS ConfigMap and replaces
+        the Sentinel pods, which read it only at startup. Every Sentinel then
+        answers a client that verifies the server and sends the Sentinel
+        password but presents no certificate, and still monitors the master
+        with both replicas and both peers. The password is all that protects
+        the port now: the same client without it is refused, and so is a plain
+        connection.
+      try:
+        - script:
+            timeout: 10s
+            content: |
+              kubectl patch redisreplication redis-replication-tls -n ${NAMESPACE} --type=merge \
+                -p '{"spec":{"sentinel":{"tlsAuthClients":"optional"}}}'
+        - assert:
+            file: relaxed-configmap.yaml
+        - script:
+            timeout: 300s
+            content: |
+              #!/bin/bash
+              set -u
+              # redis-cli without a client certificate. REDISCLI_AUTH in the
+              # pod holds the Sentinel password; $2 can unset it first.
+              nocert() {
+                kubectl exec -n ${NAMESPACE} "redis-replication-tls-s-$1" -c sentinel -- sh -c \
+                  "$2 redis-cli -p 26379 --tls --cacert \"\$REDIS_TLS_CA_KEY\" $3" 2>&1
+              }
+              for i in $(seq 1 90); do
+                ALL_OK=true
+                MASTER_NODE=$(kubectl get redisreplication redis-replication-tls -n ${NAMESPACE} -o jsonpath='{.status.masterNode}')
+                MASTER_IP=$(kubectl get pod -n ${NAMESPACE} "${MASTER_NODE}" -o jsonpath='{.status.podIP}' 2>/dev/null)
+                for S in 0 1 2; do
+                  INFO=$(nocert ${S} "" "sentinel master mymaster" | paste -sd' ' -)
+                  IP=$(echo "${INFO}" | grep -oE '(^| )ip [^ ]+' | awk '{print $2}')
+                  FLAGS=$(echo "${INFO}" | grep -oE 'flags [^ ]+' | cut -d' ' -f2)
+                  SLAVES=$(echo "${INFO}" | grep -oE 'num-slaves [0-9]+' | cut -d' ' -f2)
+                  PEERS=$(echo "${INFO}" | grep -oE 'num-other-sentinels [0-9]+' | cut -d' ' -f2)
+                  NOPASSWORD=$(nocert ${S} "unset REDISCLI_AUTH;" "sentinel get-master-addr-by-name mymaster" | paste -sd' ' -)
+                  PLAIN=$(kubectl exec -n ${NAMESPACE} redis-replication-tls-s-${S} -c sentinel -- \
+                    redis-cli -p 26379 ping 2>&1 || true)
+                  if [ -z "${MASTER_IP}" ] || [ "${IP}" != "${MASTER_IP}" ] || [ "${FLAGS}" != "master" ] || [ "${SLAVES}" != "2" ] || [ "${PEERS}" != "2" ]; then
+                    echo "attempt ${i}: sentinel-${S} without a certificate: ip=${IP} (want ${MASTER_IP}) flags=${FLAGS} num-slaves=${SLAVES} num-other-sentinels=${PEERS}"
+                    ALL_OK=false
+                  fi
+                  case "${NOPASSWORD}" in
+                    *NOAUTH*) ;;
+                    *)
+                      echo "attempt ${i}: sentinel-${S} without a certificate or password: ${NOPASSWORD}"
+                      ALL_OK=false
+                      ;;
+                  esac
+                  if [ "${PLAIN}" = "PONG" ]; then
+                    echo "attempt ${i}: sentinel-${S} answers a plain connection"
+                    ALL_OK=false
+                  fi
+                done
+                if [ "${ALL_OK}" = "true" ]; then
+                  echo "every sentinel answers an authenticated client without a certificate"
+                  exit 0
+                fi
+                sleep 3
+              done
+              exit 1
+            check:
+              (contains($stdout, 'every sentinel answers an authenticated client without a certificate')): true
+        - assert:
+            file: ready-sts.yaml
