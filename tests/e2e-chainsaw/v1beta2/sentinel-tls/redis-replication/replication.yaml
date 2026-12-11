@@ -30,3 +30,9 @@ spec:
     redisSecret:
       name: redis-sentinel-secret
       key: password
+    # The exporter is one more Sentinel client: it has to present the client
+    # certificate and authenticate with the Sentinel password.
+    redisExporter:
+      enabled: true
+      image: quay.io/opstree/redis-exporter:v1.44.0
+      imagePullPolicy: IfNotPresent
