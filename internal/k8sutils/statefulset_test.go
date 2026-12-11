@@ -1145,6 +1145,50 @@ func Test_getExporterEnvironmentVariables(t *testing.T) {
 	}
 }
 
+func TestGenerateExporterEnvironmentVariables(t *testing.T) {
+	tlsConfig := &common.TLSConfig{Secret: corev1.SecretVolumeSource{SecretName: "tls-secret"}}
+	password := &common.ExistingPasswordSecret{Name: ptr.To("sentinel-secret"), Key: ptr.To("password")}
+	tests := []struct {
+		name     string
+		exporter *common.RedisExporter
+		tls      *common.TLSConfig
+		password *common.ExistingPasswordSecret
+		want     []corev1.EnvVar
+	}{
+		{
+			name:     "plain server on the given port",
+			exporter: &common.RedisExporter{},
+			want:     []corev1.EnvVar{{Name: "REDIS_ADDR", Value: "redis://localhost:26379"}},
+		},
+		{
+			name:     "TLS, password, custom exporter port and extra env",
+			exporter: &common.RedisExporter{Port: ptr.To(9200), EnvVars: &[]corev1.EnvVar{{Name: "TEST_ENV", Value: "test-value"}}},
+			tls:      tlsConfig,
+			password: password,
+			want: []corev1.EnvVar{
+				{Name: "REDIS_ADDR", Value: "rediss://localhost:26379"},
+				{Name: "REDIS_EXPORTER_SKIP_TLS_VERIFICATION", Value: "true"},
+				{Name: "REDIS_EXPORTER_TLS_CLIENT_CERT_FILE", Value: "/tls/tls.crt"},
+				{Name: "REDIS_EXPORTER_TLS_CLIENT_KEY_FILE", Value: "/tls/tls.key"},
+				{Name: "REDIS_EXPORTER_WEB_LISTEN_ADDRESS", Value: ":9200"},
+				secretEnvVar("REDIS_PASSWORD", "sentinel-secret", "password"),
+				{Name: "TEST_ENV", Value: "test-value"},
+			},
+		},
+		{
+			name:     "incomplete password reference is ignored",
+			exporter: &common.RedisExporter{},
+			password: &common.ExistingPasswordSecret{Name: ptr.To("sentinel-secret")},
+			want:     []corev1.EnvVar{{Name: "REDIS_ADDR", Value: "redis://localhost:26379"}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, GenerateExporterEnvironmentVariables(tt.exporter, 26379, tt.tls, tt.password))
+		})
+	}
+}
+
 func statefulSetTestMetadata() (metav1.ObjectMeta, metav1.OwnerReference) {
 	meta := metav1.ObjectMeta{
 		Name: "test-sts", Namespace: "test-sts",

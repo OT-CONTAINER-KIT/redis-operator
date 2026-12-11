@@ -5,10 +5,12 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/reconciler"
 	"github.com/banzaicloud/k8s-objectmatcher/patch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -17,6 +19,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	clientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
 func newExpected(t *testing.T) *corev1.Service {
@@ -218,4 +221,97 @@ func TestReconcileReturnsErrorWithoutPanicking(t *testing.T) {
 	got, err := Reconcile(ctx, cli, desired, nil)
 	require.ErrorIs(t, err, boom)
 	assert.Equal(t, types.NamespacedName{Namespace: "default", Name: "redis"}, types.NamespacedName{Namespace: got.Namespace, Name: got.Name})
+}
+
+// ReconcileControlled creates and updates like Reconcile, but never touches a
+// Service the owner does not control.
+func TestReconcileControlled(t *testing.T) {
+	owner := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "redis", Namespace: "default", UID: "owner-uid"}}
+	other := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "redis", Namespace: "default", UID: "other-uid"}}
+	stored := func(controller *corev1.Secret) *corev1.Service {
+		svc := asStored(newExpected(t))
+		svc.Spec.Selector = map[string]string{"app": "something-else"}
+		if controller != nil {
+			require.NoError(t, controllerutil.SetControllerReference(controller, svc, scheme.Scheme))
+		}
+		return svc
+	}
+	tests := []struct {
+		name        string
+		existing    *corev1.Service
+		wantRefused bool
+	}{
+		{name: "missing service is created"},
+		{name: "service controlled by the owner is updated", existing: stored(owner)},
+		{name: "unowned service is refused", existing: stored(nil), wantRefused: true},
+		{name: "service controlled by another object is refused", existing: stored(other), wantRefused: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			builder := clientfake.NewClientBuilder().WithScheme(scheme.Scheme)
+			if tt.existing != nil {
+				builder = builder.WithObjects(tt.existing.DeepCopy())
+			}
+			cli := builder.Build()
+			desired := *newExpected(t)
+			delete(desired.Annotations, patch.LastAppliedConfig)
+
+			_, err := ReconcileControlled(context.Background(), cli, desired, owner)
+
+			got := &corev1.Service{}
+			require.NoError(t, cli.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "redis"}, got))
+			if tt.wantRefused {
+				require.ErrorIs(t, err, reconciler.ErrNotControlledByOwner)
+				assert.Equal(t, tt.existing.Spec, got.Spec)
+				assert.Equal(t, tt.existing.OwnerReferences, got.OwnerReferences)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, map[string]string{"app": "redis"}, got.Spec.Selector)
+			require.NotNil(t, metav1.GetControllerOf(got))
+			assert.Equal(t, owner.UID, metav1.GetControllerOf(got).UID)
+		})
+	}
+}
+
+func TestDelete(t *testing.T) {
+	// Any namespaced kind registered in the client-go scheme can stand in for
+	// the owning resource: only its UID decides control.
+	owner := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "redis", Namespace: "default", UID: "owner-uid"}}
+	other := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "redis", Namespace: "default", UID: "other-uid"}}
+	controlledBy := func(controller *corev1.Secret) *corev1.Service {
+		svc := newExpected(t)
+		if controller != nil {
+			require.NoError(t, controllerutil.SetControllerReference(controller, svc, scheme.Scheme))
+		}
+		return svc
+	}
+	tests := []struct {
+		name        string
+		existing    *corev1.Service
+		wantDeleted bool
+	}{
+		{name: "missing service is not an error"},
+		{name: "service controlled by the owner is deleted", existing: controlledBy(owner), wantDeleted: true},
+		{name: "unowned service is kept", existing: controlledBy(nil)},
+		{name: "service controlled by another object is kept", existing: controlledBy(other)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			builder := clientfake.NewClientBuilder().WithScheme(scheme.Scheme)
+			if tt.existing != nil {
+				builder = builder.WithObjects(tt.existing)
+			}
+			cli := builder.Build()
+
+			require.NoError(t, Delete(context.Background(), cli, "default", "redis", owner))
+
+			err := cli.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "redis"}, &corev1.Service{})
+			if tt.existing == nil || tt.wantDeleted {
+				assert.True(t, apierrors.IsNotFound(err), "expected the service to be absent, got %v", err)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
 }
