@@ -256,12 +256,9 @@ func buildSentinelPodTemplate(rr *rrvb2.RedisReplication, labels map[string]stri
 }
 
 // buildSentinelConfigInitContainer returns the init container that renders
-// sentinel.conf into the config volume, from the same environment the image
-// entrypoint reads. It writes no "sentinel monitor" line: the controller
-// registers the master with SENTINEL MONITOR once the Sentinel answers.
-//
-// It runs under the security context and resources of the Sentinel container,
-// so that it passes the same admission policies and quotas.
+// sentinel.conf into the config volume. It writes no "sentinel monitor" line:
+// the controller registers the master. It reuses the security context and
+// resources of the Sentinel container.
 func buildSentinelConfigInitContainer(rr *rrvb2.RedisReplication) corev1.Container {
 	container := k8sutils.SentinelInitConfig().InitContainer
 	container.Env = buildSentinelEnv(rr)
@@ -313,12 +310,10 @@ func buildSentinelContainer(rr *rrvb2.RedisReplication) corev1.Container {
 		}
 	}
 	if features.Enabled(features.GenerateConfigInInitContainer) {
-		// Sentinel starts from the sentinel.conf the init container rendered
-		// and keeps rewriting that file in the config volume, so nothing is
-		// written to the image's /etc/redis and the root filesystem can be
-		// read-only. The image entrypoint must not run here: on a container
-		// restart it would append a second "sentinel monitor" line to the
-		// file that survived, and Sentinel exits on "Duplicate master name".
+		// Start from the sentinel.conf the init container rendered. The image
+		// entrypoint must not run: on a container restart it would append a
+		// second "sentinel monitor" line and Sentinel would exit with
+		// "Duplicate master name".
 		cfg := k8sutils.SentinelInitConfig()
 		container.Command, container.Args = cfg.Command, cfg.Args
 		container.VolumeMounts = append(container.VolumeMounts, cfg.VolumeMount)
