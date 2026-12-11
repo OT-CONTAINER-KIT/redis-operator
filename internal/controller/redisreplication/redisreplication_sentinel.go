@@ -230,11 +230,9 @@ func sentinelExporterPort(exporter *commonapi.RedisExporter) int {
 	return ptr.Deref(exporter.Port, common.RedisExporterPort)
 }
 
-// newSentinelMetricsService returns the Service that exposes only the exporter
-// port of the Sentinel pods, the counterpart of the <name>-metrics Service of
-// the Redis pods and of the same shape. Its selector is that of the Sentinel
-// StatefulSet, so it never picks up the Redis pods of the same
-// RedisReplication.
+// newSentinelMetricsService returns the Service for the exporter port of the
+// Sentinel pods. It uses the selector of the Sentinel StatefulSet, so it never
+// selects the Redis pods.
 func newSentinelMetricsService(rr *rrvb2.RedisReplication, exporter *commonapi.RedisExporter) corev1.Service {
 	return *k8sutils.GenerateMetricsService(
 		rr.Namespace,
@@ -245,10 +243,8 @@ func newSentinelMetricsService(rr *rrvb2.RedisReplication, exporter *commonapi.R
 }
 
 // reconcileSentinelMetricsService creates the Sentinel metrics Service while
-// the Sentinel exporter is enabled and removes it once the exporter is
-// disabled or Sentinel is turned off. A Service of that name that the
-// RedisReplication does not control is neither adopted nor deleted: with the
-// exporter enabled it is an error wrapping reconciler.ErrNotControlledByOwner.
+// the exporter is enabled and deletes it otherwise. A Service of that name
+// that the RedisReplication does not control is left alone.
 func (r *Reconciler) reconcileSentinelMetricsService(ctx context.Context, rr *rrvb2.RedisReplication) error {
 	if rr.EnableSentinel() {
 		if exporter := sentinelExporter(rr); exporter != nil {
@@ -259,12 +255,9 @@ func (r *Reconciler) reconcileSentinelMetricsService(ctx context.Context, rr *rr
 	return service.Delete(ctx, r.Client, rr.Namespace, sentinelMetricsServiceName(rr), rr)
 }
 
-// reconcileSentinelMetricsServiceBestEffort reconciles the Sentinel metrics
-// Service without failing the reconcile. The Service only serves scrapes, so
-// an error on it, such as a Service of that name that the RedisReplication
-// does not control or a quota with no room for one more Service, is logged
-// and must not keep the operator from managing Sentinel and replication. A
-// RedisReplication is requeued after every reconcile, so it is tried again.
+// reconcileSentinelMetricsServiceBestEffort logs a failure instead of
+// returning it: the Service only serves scrapes and must not block Sentinel
+// and replication management. It is retried on the next reconcile.
 func (r *Reconciler) reconcileSentinelMetricsServiceBestEffort(ctx context.Context, rr *rrvb2.RedisReplication) {
 	if err := r.reconcileSentinelMetricsService(ctx, rr); err != nil {
 		log.FromContext(ctx).Error(err, "Could not reconcile the Sentinel metrics Service, continuing without it",
@@ -354,14 +347,10 @@ func buildSentinelContainer(rr *rrvb2.RedisReplication) corev1.Container {
 	return container
 }
 
-// buildSentinelExporterContainer returns the redis-exporter sidecar of the
-// Sentinel pods. It scrapes the Sentinel of its own pod, with the Sentinel
-// password and, under TLS, the certificate Sentinel requires from its clients.
-// It has no probes, and the exporter keeps serving when it cannot reach
-// Sentinel, so a running exporter never makes the pod unready. A container
-// that is not running does, as for the exporter of the other kinds: while its
-// image cannot be pulled or it crash-loops the pod is not Ready, and the
-// StatefulSet does not move on to the next pod.
+// buildSentinelExporterContainer returns the redis-exporter sidecar. It
+// scrapes the Sentinel of its own pod, with the Sentinel password and, under
+// TLS, a client certificate. It has no probes; the pod is still not Ready
+// while the container cannot start.
 func buildSentinelExporterContainer(rr *rrvb2.RedisReplication, exporter *commonapi.RedisExporter) corev1.Container {
 	container := corev1.Container{
 		Name:            sentinelExporterContainerName,
