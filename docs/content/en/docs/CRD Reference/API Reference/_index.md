@@ -272,6 +272,7 @@ _Appears in:_
 - [RedisReplicationSpec](#redisreplicationspec)
 - [RedisSentinelSpec](#redissentinelspec)
 - [RedisSpec](#redisspec)
+- [Sentinel](#sentinel)
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
@@ -578,6 +579,7 @@ _Appears in:_
 | `terminationGracePeriodSeconds` _integer_ |  |  |  |
 | `serviceAccountName` _string_ |  |  |  |
 | `pdb` _[RedisPodDisruptionBudget](#redispoddisruptionbudget)_ | PodDisruptionBudget configures a PodDisruptionBudget for the Sentinel pods.<br />The top-level spec.pdb covers only the Redis pods. |  |  |
+| `redisExporter` _[RedisExporter](#redisexporter)_ | RedisExporter adds a redis-exporter container to the Sentinel pods and a<br />metrics Service for it. The top-level spec.redisExporter covers only the<br />Redis pods. |  |  |
 
 
 #### SentinelConfig

@@ -83,6 +83,13 @@ Redis replication configuration can be customized by [values.yaml](https://githu
 | sentinel.pdb.enabled | bool | `false` | Creates a PodDisruptionBudget for the Sentinel pods, named after the Sentinel StatefulSet. The top-level `pdb` covers only the Redis pods |
 | sentinel.pdb.minAvailable | int | `null` | Minimum number of Sentinel pods that must stay available. With neither this nor `maxUnavailable` set, a majority of the Sentinels |
 | sentinel.pdb.maxUnavailable | int | `null` | Maximum number of Sentinel pods that can be unavailable. Takes precedence over `minAvailable` |
+| sentinel.redisExporter.enabled | bool | `false` | Adds a redis-exporter container to the Sentinel pods and creates the `<name>-s-metrics` Service. The top-level `redisExporter` covers only the Redis pods |
+| sentinel.redisExporter.image | string | `"quay.io/opstree/redis-exporter"` | Exporter image for the Sentinel pods |
+| sentinel.redisExporter.tag | string | `"v1.44.0"` | Exporter image tag for the Sentinel pods |
+| sentinel.redisExporter.imagePullPolicy | string | `"IfNotPresent"` | Image pull policy for the Sentinel exporter |
+| sentinel.redisExporter.resources | object | `{}` | Resource requests and limits for the Sentinel exporter |
+| sentinel.redisExporter.env | list | `[]` | Additional environment variables for the Sentinel exporter |
+| sentinel.redisExporter.securityContext | object | `{}` | Container security context for the Sentinel exporter |
 
 ## RedisReplication Instance Configuration
 
@@ -168,6 +175,33 @@ spec:
 ## Embedded Sentinel Probes
 
 The Sentinel container has readiness and liveness probes that run `redis-cli PING` against port 26379 and expect `PONG`, authenticating with `spec.sentinel.redisSecret` when it is set and using TLS when `spec.TLS` is set. A Sentinel pod is ready only once it answers. The operator waits for all Sentinel pods to be ready before configuring replication and asks only ready Sentinels which master they monitor.
+
+## Embedded Sentinel Metrics
+
+`spec.redisExporter` adds the exporter to the Redis pods only. To scrape Sentinel metrics such as `redis_sentinel_master_status`, `redis_sentinel_master_sentinels` and `redis_sentinel_master_slaves`, set `spec.sentinel.redisExporter`. It takes the same fields as `spec.redisExporter`:
+
+```yaml
+apiVersion: redis.redis.opstreelabs.in/v1beta2
+kind: RedisReplication
+metadata:
+  name: redis-replication
+spec:
+  clusterSize: 3
+  kubernetesConfig:
+    image: quay.io/opstree/redis:latest
+  sentinel:
+    size: 3
+    image: quay.io/opstree/redis-sentinel:latest
+    redisExporter:
+      enabled: true
+      image: quay.io/opstree/redis-exporter:v1.44.0
+```
+
+- Each Sentinel pod gets a `redis-exporter` container that scrapes the Sentinel of its own pod on port 26379. It authenticates with `spec.sentinel.redisSecret` when it is set and, when `spec.TLS` is set, connects over TLS with the certificate from the TLS secret, which Sentinel requires from its clients.
+- The operator creates the Service `<name>-s-metrics`, which exposes only the exporter port (`redisExporter.port`, 9121 by default) of the Sentinel pods and carries the `prometheus.io/scrape` and `prometheus.io/port` annotations. It is separate from `<name>-metrics`, the metrics Service of the Redis pods. With the `redis-replication` chart, `serviceMonitor.enabled` together with `sentinel.redisExporter.enabled` also creates a `ServiceMonitor` for it.
+- If a Service named `<name>-s-metrics` already exists and is not controlled by the RedisReplication, the operator leaves it untouched and logs an error on every reconcile instead of taking it over. This, or any other failure to create the metrics Service, does not stop the operator from managing Sentinel and replication. The Service is created on a later reconcile once the cause is gone.
+- The exporter container has no probes and keeps running when it cannot reach Sentinel (it then reports `redis_up 0`), so a running exporter does not change when the Sentinel pods become ready. As with the exporter of the other kinds, a pod is not ready while its exporter container cannot start, for example because the image cannot be pulled or the container crash-loops. On a new RedisReplication the Sentinel StatefulSet then stops at its first pod and replication is not configured, and on a running one the rolling update stops at the first replaced pod. After correcting the exporter image or settings, delete the pod that is stuck: a StatefulSet does not replace a pod that never became ready on its own.
+- Enabling, disabling or changing the exporter changes the pod template, so the Sentinel pods are replaced according to `spec.sentinel.updateStrategy`. A replaced Sentinel reports no master until the operator has registered the master on it again, as after any other restart of a Sentinel pod. Disabling the exporter also removes the Service. Without `spec.sentinel.redisExporter` the Sentinel pods are unchanged.
 
 ## Embedded Sentinel TLS
 

@@ -1115,6 +1115,24 @@ func enableRedisMonitoring(params containerParameters) corev1.Container {
 	return exporterDefinition
 }
 
+// GenerateExporterEnvironmentVariables returns the environment of a
+// redis-exporter container that scrapes the server listening on port in its
+// own pod, the same one the exporter of the other kinds gets.
+func GenerateExporterEnvironmentVariables(exporter *commonapi.RedisExporter, port int, tlsConfig *commonapi.TLSConfig, password *commonapi.ExistingPasswordSecret) []corev1.EnvVar {
+	params := containerParameters{
+		Port:              ptr.To(port),
+		TLSConfig:         tlsConfig,
+		RedisExporterPort: exporter.Port,
+		RedisExporterEnv:  exporter.EnvVars,
+	}
+	if password != nil && password.Name != nil && password.Key != nil {
+		params.EnabledPassword = ptr.To(true)
+		params.SecretName = password.Name
+		params.SecretKey = password.Key
+	}
+	return getExporterEnvironmentVariables(params)
+}
+
 func getExporterEnvironmentVariables(params containerParameters) []corev1.EnvVar {
 	var envVars []corev1.EnvVar
 	redisHost := "redis://localhost:"

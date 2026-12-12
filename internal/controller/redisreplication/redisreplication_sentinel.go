@@ -12,6 +12,7 @@ import (
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/poddisruptionbudget"
 	redishealer "github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/redis"
+	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/service"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/statefulset"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/envs"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/k8sutils"
@@ -24,6 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 func newSentinelService(rr *rrvb2.RedisReplication) corev1.Service {
@@ -75,6 +77,9 @@ const (
 	sentinelTLSVolumeName      = "tls-certs"
 	sentinelTLSMountPath       = "/tls"
 	sentinelTLSConfigVolume    = "external-config"
+	// sentinelExporterContainerName is the name the exporter container has
+	// in the pods of the other kinds.
+	sentinelExporterContainerName = "redis-exporter"
 )
 
 // sentinelTLSConfigLines completes the TLS listener the entrypoint configures.
@@ -208,6 +213,58 @@ func (r *Reconciler) reconcileSentinelPodDisruptionBudget(ctx context.Context, r
 	return poddisruptionbudget.Delete(ctx, r.Client, rr.Namespace, rr.SentinelStatefulSet(), rr)
 }
 
+func sentinelMetricsServiceName(rr *rrvb2.RedisReplication) string {
+	return rr.SentinelStatefulSet() + "-metrics"
+}
+
+// sentinelExporter returns spec.sentinel.redisExporter while it is enabled.
+// It is only called for a RedisReplication with Sentinel enabled.
+func sentinelExporter(rr *rrvb2.RedisReplication) *commonapi.RedisExporter {
+	if exporter := rr.Spec.Sentinel.RedisExporter; exporter != nil && exporter.Enabled {
+		return exporter
+	}
+	return nil
+}
+
+func sentinelExporterPort(exporter *commonapi.RedisExporter) int {
+	return ptr.Deref(exporter.Port, common.RedisExporterPort)
+}
+
+// newSentinelMetricsService returns the Service for the exporter port of the
+// Sentinel pods. It uses the selector of the Sentinel StatefulSet, so it never
+// selects the Redis pods.
+func newSentinelMetricsService(rr *rrvb2.RedisReplication, exporter *commonapi.RedisExporter) corev1.Service {
+	return *k8sutils.GenerateMetricsService(
+		rr.Namespace,
+		sentinelMetricsServiceName(rr),
+		common.GetRedisStableLabels(rr.SentinelStatefulSet(), common.SetupTypeSentinel, "sentinel"),
+		sentinelExporterPort(exporter),
+	)
+}
+
+// reconcileSentinelMetricsService creates the Sentinel metrics Service while
+// the exporter is enabled and deletes it otherwise. A Service of that name
+// that the RedisReplication does not control is left alone.
+func (r *Reconciler) reconcileSentinelMetricsService(ctx context.Context, rr *rrvb2.RedisReplication) error {
+	if rr.EnableSentinel() {
+		if exporter := sentinelExporter(rr); exporter != nil {
+			_, err := service.ReconcileControlled(ctx, r.Client, newSentinelMetricsService(rr, exporter), rr)
+			return err
+		}
+	}
+	return service.Delete(ctx, r.Client, rr.Namespace, sentinelMetricsServiceName(rr), rr)
+}
+
+// reconcileSentinelMetricsServiceBestEffort logs a failure instead of
+// returning it: the Service only serves scrapes and must not block Sentinel
+// and replication management. It is retried on the next reconcile.
+func (r *Reconciler) reconcileSentinelMetricsServiceBestEffort(ctx context.Context, rr *rrvb2.RedisReplication) {
+	if err := r.reconcileSentinelMetricsService(ctx, rr); err != nil {
+		log.FromContext(ctx).Error(err, "Could not reconcile the Sentinel metrics Service, continuing without it",
+			"service", sentinelMetricsServiceName(rr))
+	}
+}
+
 func buildSentinelPodTemplate(rr *rrvb2.RedisReplication, labels map[string]string) corev1.PodTemplateSpec {
 	sentinel := rr.Spec.Sentinel
 	spec := corev1.PodSpec{
@@ -239,6 +296,9 @@ func buildSentinelPodTemplate(rr *rrvb2.RedisReplication, labels map[string]stri
 				},
 			},
 		)
+	}
+	if exporter := sentinelExporter(rr); exporter != nil {
+		spec.Containers = append(spec.Containers, buildSentinelExporterContainer(rr, exporter))
 	}
 
 	return corev1.PodTemplateSpec{
@@ -282,6 +342,38 @@ func buildSentinelContainer(rr *rrvb2.RedisReplication) corev1.Container {
 		container.VolumeMounts = []corev1.VolumeMount{
 			{Name: sentinelTLSVolumeName, MountPath: sentinelTLSMountPath, ReadOnly: true},
 			{Name: sentinelTLSConfigVolume, MountPath: sentinelExternalConfigPath, ReadOnly: true},
+		}
+	}
+	return container
+}
+
+// buildSentinelExporterContainer returns the redis-exporter sidecar. It
+// scrapes the Sentinel of its own pod, with the Sentinel password and, under
+// TLS, a client certificate. It has no probes; the pod is still not Ready
+// while the container cannot start.
+func buildSentinelExporterContainer(rr *rrvb2.RedisReplication, exporter *commonapi.RedisExporter) corev1.Container {
+	container := corev1.Container{
+		Name:            sentinelExporterContainerName,
+		Image:           exporter.Image,
+		ImagePullPolicy: exporter.ImagePullPolicy,
+		Env: k8sutils.GenerateExporterEnvironmentVariables(
+			exporter, common.SentinelPort, rr.Spec.TLS, rr.Spec.Sentinel.ExistingPasswordSecret,
+		),
+		Ports: []corev1.ContainerPort{
+			{
+				Name:          common.RedisExporterPortName,
+				ContainerPort: int32(sentinelExporterPort(exporter)),
+				Protocol:      corev1.ProtocolTCP,
+			},
+		},
+		SecurityContext: exporter.SecurityContext,
+	}
+	if exporter.Resources != nil {
+		container.Resources = *exporter.Resources
+	}
+	if rr.Spec.TLS != nil {
+		container.VolumeMounts = []corev1.VolumeMount{
+			{Name: sentinelTLSVolumeName, MountPath: sentinelTLSMountPath, ReadOnly: true},
 		}
 	}
 	return container

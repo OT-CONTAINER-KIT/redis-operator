@@ -454,6 +454,53 @@ var _ = Describe("Redis Replication Controller", func() {
 			Expect(podSpec.Volumes).To(BeEmpty())
 			Expect(podSpec.Containers[0].VolumeMounts).To(BeEmpty())
 		})
+
+		It("should add the sentinel exporter and its metrics Service and remove both when it is disabled", func() {
+			rr := newSentinelReplication("redis-replication-sentinel-exporter", nil)
+			rr.Spec.Sentinel.RedisExporter = &common.RedisExporter{Enabled: true, Image: "quay.io/opstree/redis-exporter:v1.44.0"}
+			Expect(k8sClient.Create(context.Background(), rr)).Should(Succeed())
+			DeferCleanup(func() { Expect(k8sClient.Delete(context.Background(), rr)).Should(Succeed()) })
+			containerNames := func() []string {
+				var names []string
+				for _, c := range getSentinelStatefulSet(rr).Spec.Template.Spec.Containers {
+					names = append(names, c.Name)
+				}
+				return names
+			}
+
+			By("verifying the exporter container scrapes the Sentinel port")
+			Expect(containerNames()).To(Equal([]string{"sentinel", "redis-exporter"}))
+			exporter := getSentinelStatefulSet(rr).Spec.Template.Spec.Containers[1]
+			Expect(exporter.Env).To(ContainElement(corev1.EnvVar{Name: "REDIS_ADDR", Value: "redis://localhost:26379"}))
+			Expect(exporter.Ports).To(ConsistOf(HaveField("ContainerPort", int32(9121))))
+
+			By("verifying the owned metrics Service selects only the Sentinel pods")
+			svcKey := types.NamespacedName{Name: rr.SentinelStatefulSet() + "-metrics", Namespace: ns}
+			svc := &corev1.Service{}
+			Eventually(func() error { return k8sClient.Get(context.Background(), svcKey, svc) }, timeout, interval).Should(Succeed())
+			Expect(svc.GetOwnerReferences()).To(HaveLen(1))
+			Expect(svc.GetOwnerReferences()[0].Name).To(Equal(rr.Name))
+			Expect(svc.Spec.Selector).To(Equal(map[string]string{"app": rr.SentinelStatefulSet(), "redis_setup_type": "sentinel", "role": "sentinel"}))
+			Expect(svc.Spec.Ports).To(ConsistOf(HaveField("Port", int32(9121))))
+			// The Redis pods have no exporter, so they get no metrics Service.
+			err := k8sClient.Get(context.Background(), types.NamespacedName{Name: rr.Name + "-metrics", Namespace: ns}, &corev1.Service{})
+			Expect(apierrors.IsNotFound(err)).To(BeTrue(), "unexpected Redis metrics Service: %v", err)
+
+			By("disabling the exporter")
+			Eventually(func() error {
+				cur := &rrvb2.RedisReplication{}
+				if err := k8sClient.Get(context.Background(), client.ObjectKeyFromObject(rr), cur); err != nil {
+					return err
+				}
+				base := cur.DeepCopy()
+				cur.Spec.Sentinel.RedisExporter.Enabled = false
+				return k8sClient.Patch(context.Background(), cur, client.MergeFrom(base))
+			}, timeout, interval).Should(Succeed())
+			Eventually(containerNames, timeout, interval).Should(Equal([]string{"sentinel"}))
+			Eventually(func() bool {
+				return apierrors.IsNotFound(k8sClient.Get(context.Background(), svcKey, &corev1.Service{}))
+			}, timeout, interval).Should(BeTrue())
+		})
 	})
 
 	Context("When testing skip-reconcile annotation behavior", func() {

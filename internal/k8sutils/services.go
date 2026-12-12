@@ -200,10 +200,11 @@ func patchService(ctx context.Context, storedService *corev1.Service, newService
 	return nil
 }
 
-// CreateOrUpdateMetricsService creates a dedicated ClusterIP service exposing only the
-// redis-exporter port. This prevents monitoring tools from accidentally scraping the
-// Redis data port and triggering false "security attack" logs.
-func CreateOrUpdateMetricsService(ctx context.Context, namespace string, serviceName string, selectorLabels map[string]string, ownerDef metav1.OwnerReference, exporterPort int, cl kubernetes.Interface) error {
+// GenerateMetricsService returns the dedicated metrics Service of the pods
+// selectorLabels match: a ClusterIP Service that exposes only the
+// redis-exporter port, labelled and annotated for Prometheus discovery. It has
+// no owner yet.
+func GenerateMetricsService(namespace string, serviceName string, selectorLabels map[string]string, exporterPort int) *corev1.Service {
 	serviceLabels := maps.Copy(selectorLabels)
 	serviceLabels["app.kubernetes.io/component"] = "metrics"
 
@@ -214,7 +215,7 @@ func CreateOrUpdateMetricsService(ctx context.Context, namespace string, service
 	objectMeta := generateObjectMetaInformation(serviceName, namespace, serviceLabels, annotations)
 
 	metricsPort := enableMetricsPort(exporterPort)
-	service := &corev1.Service{
+	return &corev1.Service{
 		TypeMeta:   generateMetaInformation("Service", "v1"),
 		ObjectMeta: objectMeta,
 		Spec: corev1.ServiceSpec{
@@ -223,6 +224,13 @@ func CreateOrUpdateMetricsService(ctx context.Context, namespace string, service
 			Ports:    []corev1.ServicePort{*metricsPort},
 		},
 	}
+}
+
+// CreateOrUpdateMetricsService creates a dedicated ClusterIP service exposing only the
+// redis-exporter port. This prevents monitoring tools from accidentally scraping the
+// Redis data port and triggering false "security attack" logs.
+func CreateOrUpdateMetricsService(ctx context.Context, namespace string, serviceName string, selectorLabels map[string]string, ownerDef metav1.OwnerReference, exporterPort int, cl kubernetes.Interface) error {
+	service := GenerateMetricsService(namespace, serviceName, selectorLabels, exporterPort)
 	AddOwnerRefToObject(service, ownerDef)
 
 	storedService, err := getService(ctx, cl, namespace, serviceName)

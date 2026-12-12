@@ -420,7 +420,11 @@ func (r *Reconciler) reconcileResources(ctx context.Context, instance *rrvb2.Red
 
 func (r *Reconciler) reconcileSentinelResources(ctx context.Context, instance *rrvb2.RedisReplication) error {
 	if !instance.EnableSentinel() {
-		return r.reconcileSentinelPodDisruptionBudget(ctx, instance)
+		if err := r.reconcileSentinelPodDisruptionBudget(ctx, instance); err != nil {
+			return err
+		}
+		r.reconcileSentinelMetricsServiceBestEffort(ctx, instance)
+		return nil
 	}
 	svc := newSentinelService(instance)
 	if _, err := service.Reconcile(ctx, r.Client, svc, instance); err != nil {
@@ -441,7 +445,11 @@ func (r *Reconciler) reconcileSentinelResources(ctx context.Context, instance *r
 	if _, err := statefulset.Reconcile(ctx, r.Client, sts, instance, sourceErr == nil); err != nil {
 		return err
 	}
-	return r.reconcileSentinelPodDisruptionBudget(ctx, instance)
+	if err := r.reconcileSentinelPodDisruptionBudget(ctx, instance); err != nil {
+		return err
+	}
+	r.reconcileSentinelMetricsServiceBestEffort(ctx, instance)
+	return nil
 }
 
 func (r *Reconciler) configureSentinel(ctx context.Context, inst *rrvb2.RedisReplication, masterPodName string, unreachable []string) error {
