@@ -61,6 +61,36 @@ func (c *Config) Commit() error {
 	return os.WriteFile(c.path, []byte(c.content), 0o644)
 }
 
+// CommitRewritable writes the config as a new file with mode 0666 that
+// replaces the one at the path. Sentinel must be able to rewrite its config
+// file and may run as a different user than the init container. Replacing the
+// file also works when an earlier Sentinel run left it owned by another user.
+// Sentinel swaps in its own 0644 copy as soon as it starts.
+func (c *Config) CommitRewritable() error {
+	dir := filepath.Dir(c.path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("failed to create directory %s: %v", dir, err)
+	}
+	tmp, err := os.CreateTemp(dir, filepath.Base(c.path)+".*")
+	if err != nil {
+		return err
+	}
+	_, err = tmp.WriteString(c.content)
+	if err == nil {
+		err = tmp.Chmod(0o666)
+	}
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), c.path)
+	}
+	if err != nil {
+		os.Remove(tmp.Name())
+	}
+	return err
+}
+
 func (c *Config) AppendExternalConfig(externalConfigFile string, expand bool) *Config {
 	if _, err := os.Stat(externalConfigFile); err != nil {
 		return c
