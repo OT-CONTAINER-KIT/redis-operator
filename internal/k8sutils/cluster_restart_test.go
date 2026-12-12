@@ -229,6 +229,49 @@ func TestRedisClusterStatusHealthWaitsForAllLeaders(t *testing.T) {
 	require.False(t, c.repair.pods.statusHealth(t.Context(), func(string) error { return errors.New("cluster check failed") }))
 }
 
+func TestCheckRedisClusterHealth(t *testing.T) {
+	const healthyInfo = "cluster_state:ok\r\ncluster_slots_assigned:16384\r\ncluster_slots_ok:16384\r\ncluster_slots_fail:0\r\n"
+	const unhealthyInfo = "cluster_state:fail\r\ncluster_slots_assigned:10923\r\ncluster_slots_ok:10923\r\ncluster_slots_fail:5461\r\n"
+
+	t.Run("all leaders healthy", func(t *testing.T) {
+		c := newRestartCluster(t, 3, 0)
+		for _, leader := range c.nodes {
+			leader.mock.ExpectClusterInfo().SetVal(healthyInfo)
+		}
+		healthy, err := c.repair.pods.clusterHealth(t.Context())
+		require.NoError(t, err)
+		require.True(t, healthy)
+	})
+
+	t.Run("confirmed unhealthy leader", func(t *testing.T) {
+		c := newRestartCluster(t, 3, 0)
+		c.nodes[0].mock.ExpectClusterInfo().SetVal(healthyInfo)
+		c.nodes[1].mock.ExpectClusterInfo().SetVal(unhealthyInfo)
+		healthy, err := c.repair.pods.clusterHealth(t.Context())
+		require.NoError(t, err)
+		require.False(t, healthy)
+	})
+
+	t.Run("confirmed degradation wins over observation error", func(t *testing.T) {
+		c := newRestartCluster(t, 3, 0)
+		c.nodes[0].mock.ExpectClusterInfo().SetErr(errors.New("timeout"))
+		c.nodes[1].mock.ExpectClusterInfo().SetVal(unhealthyInfo)
+		healthy, err := c.repair.pods.clusterHealth(t.Context())
+		require.NoError(t, err)
+		require.False(t, healthy)
+	})
+
+	t.Run("observation error without confirmed degradation", func(t *testing.T) {
+		c := newRestartCluster(t, 3, 0)
+		c.nodes[0].mock.ExpectClusterInfo().SetErr(errors.New("timeout"))
+		c.nodes[1].mock.ExpectClusterInfo().SetVal(healthyInfo)
+		c.nodes[2].mock.ExpectClusterInfo().SetVal(healthyInfo)
+		healthy, err := c.repair.pods.clusterHealth(t.Context())
+		require.ErrorContains(t, err, "cache-leader-0")
+		require.False(t, healthy)
+	})
+}
+
 func TestUnhealthyNodesIncludesOtherLeaders(t *testing.T) {
 	c := newRestartCluster(t, 3, 1)
 	first, second, third, follower := c.nodes[0], c.nodes[1], c.nodes[2], c.nodes[3]
