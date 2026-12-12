@@ -78,6 +78,7 @@ Redis replication configuration can be customized by [values.yaml](https://githu
 | sentinel.downAfterMilliseconds | string | `"5000"` | Time before Sentinel considers the master down |
 | sentinel.resolveHostnames | string | `"no"` | Whether Sentinel resolves hostnames instead of IPs |
 | sentinel.announceHostnames | string | `"no"` | Whether Sentinel announces hostnames to clients |
+| sentinel.tlsAuthClients | string | `""` | Whether Sentinel requires a client certificate when TLS is enabled: `"yes"` (the default when empty), `"optional"` or `"no"`. Quote the value. See [Sentinel clients without a client certificate](#sentinel-clients-without-a-client-certificate) |
 | sentinel.redisSecret.secretName | string | `""` | Secret containing the Sentinel password (`requirepass` on port 26379) |
 | sentinel.redisSecret.secretKey | string | `""` | Key in the secret containing the Sentinel password |
 | sentinel.pdb.enabled | bool | `false` | Creates a PodDisruptionBudget for the Sentinel pods, named after the Sentinel StatefulSet. The top-level `pdb` covers only the Redis pods |
@@ -173,15 +174,15 @@ The Sentinel container has readiness and liveness probes that run `redis-cli PIN
 
 When `spec.TLS` is set, the embedded Sentinel uses the same TLS secret as the Redis pods:
 
-- The secret is mounted at `/tls` in the Sentinel pods, which listen only on TLS (port 26379) and require a client certificate.
+- The secret is mounted at `/tls` in the Sentinel pods, which listen only on TLS (port 26379) and, by default, require a client certificate.
 - Sentinel connects to Redis and to the other Sentinels over TLS, presenting the same certificate.
 - The operator connects to Sentinel over TLS with that certificate as well. It verifies the certificate chain against the CA in the secret but not the hostname, as it does for the Redis pods.
 
 Because one certificate is used as both server and client certificate, it must be valid for both: either it has no extended key usage, or it lists both `server auth` and `client auth`. The secret must contain the CA certificate (`ca.crt`, or the key named in `spec.TLS.ca`). Sentinel needs it to verify Redis and its peers, and the operator verifies Sentinel against it, so unlike the Redis connections neither falls back to the system trust store. While the CA is missing from the secret, for example during a rotation, the operator does not connect to Sentinel and retries on the next reconcile.
 
-The sentinel image only configures the TLS listener, so the operator adds `tls-replication yes` and `tls-auth-clients yes` through an owned ConfigMap named `<name>-s-tls`. The image includes that file as the last line of `sentinel.conf`. If a ConfigMap with that name already exists and is not controlled by the RedisReplication, the operator leaves it untouched and reports an error instead of taking it over. `spec.sentinel.additionalSentinelConfig` is not applied to the embedded Sentinel.
+The sentinel image only configures the TLS listener, so the operator adds `tls-replication yes` and `tls-auth-clients yes` (or the value of `spec.sentinel.tlsAuthClients`, see below) through an owned ConfigMap named `<name>-s-tls`. The image includes that file as the last line of `sentinel.conf`. If a ConfigMap with that name already exists and is not controlled by the RedisReplication, the operator leaves it untouched and reports an error instead of taking it over. `spec.sentinel.additionalSentinelConfig` is not applied to the embedded Sentinel.
 
-Sentinel-aware clients must connect to the Sentinel service over TLS and present a client certificate signed by the same CA.
+Sentinel-aware clients must connect to the Sentinel service over TLS and, unless `spec.sentinel.tlsAuthClients` relaxes it, present a client certificate signed by the same CA.
 
 On certificate renewal, the operator records the TLS Secret's new resource version in both the Redis and embedded Sentinel pod templates. With rolling updates, Kubernetes replaces the pods so the processes load the new certificate. Keep the old and new certificates valid under the same CA during the rollout so pods can still communicate.
 
@@ -205,6 +206,50 @@ spec:
   sentinel:
     size: 3
     image: quay.io/opstree/redis-sentinel:latest
+```
+
+### Sentinel clients without a client certificate
+
+By default a client that verifies the Sentinel certificate but presents none of its own is disconnected during the TLS handshake, so it cannot ask Sentinel for the master address. `spec.sentinel.tlsAuthClients` sets the Sentinel `tls-auth-clients` directive for deployments whose clients have no client certificates:
+
+| Value | Sentinel port 26379 |
+|-------|---------------------|
+| `"yes"` (default) | A client certificate signed by the CA of `spec.TLS` is required. |
+| `"optional"` | Clients without a certificate are accepted. A certificate that is presented is still verified. |
+| `"no"` | Sentinel does not ask for a client certificate. |
+
+Quote the value: unquoted `yes` and `no` are YAML booleans. The API server rejects them, and so does the Helm chart for `sentinel.tlsAuthClients`. The field has no effect without `spec.TLS`.
+
+**Security:** with `"optional"` or `"no"` the certificate no longer restricts who can talk to Sentinel. Unless a Sentinel password is set, every client that can reach port 26379 can run any Sentinel command, including `SENTINEL FAILOVER`, `SENTINEL SET` and `SENTINEL REMOVE`. Set `spec.sentinel.redisSecret` (see [Embedded Sentinel Authentication](#embedded-sentinel-authentication)) when relaxing this, and consider a NetworkPolicy for the Sentinel pods. With the password set, a client without a certificate must authenticate before Sentinel answers it. The Sentinel password is a single shared credential: every application that is given it to discover the master can also run `SENTINEL FAILOVER`, `SENTINEL SET`, `SENTINEL REMOVE` and `SENTINEL MONITOR`. With a relaxed value any client that can reach the port can attempt `AUTH`, so the password must be strong. The operator does not refuse a relaxed value without a password: restricting access to the port with a NetworkPolicy is a valid setup.
+
+The setting only concerns clients. Connections stay encrypted, Sentinel still presents its certificate and verifies Redis and the other Sentinels against the CA, and the operator, the probes and the preStop hook keep presenting the certificate.
+
+Sentinel reads the directive only when its process starts. When the value changes, the operator rewrites the `<name>-s-tls` ConfigMap at once and updates the Sentinel pod template, so the Sentinel pods are replaced according to `spec.sentinel.updateStrategy`: one at a time with the default `RollingUpdate`, or when you delete them with `OnDelete`. A Sentinel applies the new value the next time it starts. That is normally when its pod is replaced, but all Sentinel pods mount the same ConfigMap, so a container that restarts in a pod that has not been replaced yet, for example after a failed liveness probe or a `SHUTDOWN`, also starts with the new value. `OnDelete` therefore cannot be relied on to hold the change back. The setting is in force on every Sentinel once the last pod has been replaced. Leaving the field unset and setting it to `"yes"` render the same pods, so adding the field with its default restarts nothing, and upgrading the operator does not restart Sentinels that do not set it.
+
+As with every change that replaces the Sentinel pods, master discovery is interrupted during the roll. A replaced Sentinel is ready as soon as it answers `PING`, but it answers `SENTINEL get-master-addr-by-name` with `0.0.0.0` until the operator has registered the master with it again. The operator may do that only once the whole Sentinel StatefulSet is ready again, so towards the end of the roll most or all Sentinels can answer that way at the same time, and `spec.sentinel.minReadySeconds` makes that period longer, because it makes the roll longer. Clients should retry such an answer.
+
+```yaml
+apiVersion: redis.redis.opstreelabs.in/v1beta2
+kind: RedisReplication
+metadata:
+  name: redis-replication
+spec:
+  clusterSize: 3
+  TLS:
+    ca: ca.crt
+    cert: tls.crt
+    key: tls.key
+    secret:
+      secretName: redis-tls-cert
+  kubernetesConfig:
+    image: quay.io/opstree/redis:latest
+  sentinel:
+    size: 3
+    image: quay.io/opstree/redis-sentinel:latest
+    tlsAuthClients: "optional"
+    redisSecret:
+      name: redis-sentinel-secret
+      key: password
 ```
 
 ## ACL Configuration

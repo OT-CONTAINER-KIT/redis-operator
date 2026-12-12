@@ -567,6 +567,71 @@ func TestNewSentinelTLSConfigMap(t *testing.T) {
 		strings.Split(strings.TrimSpace(cm.Data["redis-sentinel-additional.conf"]), "\n"))
 }
 
+func newSentinelTLSReplicationForTest(tlsAuthClients string) *rrvb2.RedisReplication {
+	rr := newSentinelReplicationInstanceForTest()
+	rr.Spec.TLS = &commonapi.TLSConfig{Secret: corev1.SecretVolumeSource{SecretName: "redis-tls-cert"}}
+	rr.Spec.Sentinel.TLSAuthClients = tlsAuthClients
+	return rr
+}
+
+func TestSentinelTLSAuthClients(t *testing.T) {
+	const checksumKey = common.AnnotationKeyExternalConfigChecksum
+	unset := newSentinelStatefulSet(newSentinelTLSReplicationForTest(""), "example-replication-s-hl")
+	require.NotContains(t, unset.Spec.Template.Annotations, checksumKey)
+	checksums := map[string]string{}
+
+	tests := []struct {
+		tlsAuthClients string
+		wantConfig     string
+		wantRelaxed    bool
+	}{
+		// A RedisReplication that does not set the field renders exactly what
+		// it did before the field existed.
+		{tlsAuthClients: "", wantConfig: "tls-replication yes\ntls-auth-clients yes\n"},
+		{tlsAuthClients: "yes", wantConfig: "tls-replication yes\ntls-auth-clients yes\n"},
+		{tlsAuthClients: "optional", wantConfig: "tls-replication yes\ntls-auth-clients optional\n", wantRelaxed: true},
+		{tlsAuthClients: "no", wantConfig: "tls-replication yes\ntls-auth-clients no\n", wantRelaxed: true},
+		// The CRD only admits the values above. One that reaches the operator
+		// anyway keeps the certificate requirement and never ends up in
+		// sentinel.conf.
+		{tlsAuthClients: "no\nrequirepass \"\"", wantConfig: "tls-replication yes\ntls-auth-clients yes\n"},
+	}
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("%q", tt.tlsAuthClients), func(t *testing.T) {
+			rr := newSentinelTLSReplicationForTest(tt.tlsAuthClients)
+
+			assert.Equal(t, map[string]string{"redis-sentinel-additional.conf": tt.wantConfig}, newSentinelTLSConfigMap(rr).Data)
+
+			sts := newSentinelStatefulSet(rr, "example-replication-s-hl")
+			assert.NotContains(t, sts.Annotations, checksumKey)
+			if !tt.wantRelaxed {
+				assert.Equal(t, unset, sts)
+				return
+			}
+			// The checksum is what replaces the Sentinel pods when the value
+			// changes: Sentinel reads its config only at startup. It is the
+			// checksum of the mounted ConfigMap, as on the Redis pods.
+			checksum := sts.Spec.Template.Annotations[checksumKey]
+			require.NotEmpty(t, checksum)
+			cm := newSentinelTLSConfigMap(rr)
+			assert.Equal(t, k8sutils.ComputeConfigMapChecksum(&cm), checksum)
+			checksums[tt.tlsAuthClients] = checksum
+			delete(sts.Spec.Template.Annotations, checksumKey)
+			assert.Equal(t, unset, sts, "only the checksum annotation differs")
+		})
+	}
+	assert.NotEqual(t, checksums["optional"], checksums["no"])
+}
+
+func TestSentinelTLSAuthClientsIsIgnoredWithoutTLS(t *testing.T) {
+	rr := newSentinelReplicationInstanceForTest()
+	unset := newSentinelStatefulSet(rr, "example-replication-s-hl")
+
+	rr.Spec.Sentinel.TLSAuthClients = "no"
+
+	assert.Equal(t, unset, newSentinelStatefulSet(rr, "example-replication-s-hl"))
+}
+
 func assertSentinelTLS(t *testing.T, r *Reconciler, conn *redis.ConnectionInfo, wantTLS bool) {
 	t.Helper()
 	assert.Equal(t, "26379", conn.Port)

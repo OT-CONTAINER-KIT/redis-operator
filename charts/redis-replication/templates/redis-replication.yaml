@@ -177,6 +177,12 @@ spec:
     {{- if .Values.sentinel.announceHostnames }}
     announceHostnames: {{ .Values.sentinel.announceHostnames | quote }}
     {{- end }}
+    {{- if kindIs "bool" .Values.sentinel.tlsAuthClients }}
+    {{- fail "sentinel.tlsAuthClients must be a quoted string, \"yes\", \"optional\" or \"no\": an unquoted yes or no is a YAML boolean" }}
+    {{- end }}
+    {{- if .Values.sentinel.tlsAuthClients }}
+    tlsAuthClients: {{ .Values.sentinel.tlsAuthClients | quote }}
+    {{- end }}
     {{- if .Values.sentinel.additionalSentinelConfig }}
     additionalSentinelConfig: {{ .Values.sentinel.additionalSentinelConfig | quote }}
     {{- end }}
