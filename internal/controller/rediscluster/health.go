@@ -67,6 +67,7 @@ func (r *Reconciler) reconcileEmptyMasters(ctx context.Context, instance *rcvb2.
 
 func (r *Reconciler) repairUnhealthyNodes(ctx context.Context, instance *rcvb2.RedisCluster) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
+	monitoring.RedisClusterHealthy.WithLabelValues(instance.Namespace, instance.Name).Set(0)
 	result, err := r.updateStatus(ctx, instance, rcvb2.RedisClusterStatus{
 		State:                 rcvb2.RedisClusterFailed,
 		Reason:                "RedisCluster has unhealthy nodes",
@@ -91,12 +92,67 @@ func (r *Reconciler) repairDisconnectedNodes(ctx context.Context, instance *rcvb
 	return repair(ctx, r.K8sClient, instance)
 }
 
-func (r *Reconciler) reconcileReadyStatus(ctx context.Context, instance *rcvb2.RedisCluster) (ctrl.Result, error) {
-	if !readyCountsMatch(instance) || instance.Status.State == rcvb2.RedisClusterReady {
+func (r *Reconciler) checkClusterHealth(ctx context.Context, instance *rcvb2.RedisCluster) (bool, error) {
+	if r.clusterHealthCheck != nil {
+		return r.clusterHealthCheck(ctx, r.K8sClient, instance)
+	}
+	return k8sutils.CheckRedisClusterHealth(ctx, r.K8sClient, instance)
+}
+
+func (r *Reconciler) checkClusterReady(ctx context.Context, instance *rcvb2.RedisCluster) bool {
+	if r.clusterReadyCheck != nil {
+		return r.clusterReadyCheck(ctx, r.K8sClient, instance)
+	}
+	return k8sutils.RedisClusterStatusHealth(ctx, r.K8sClient, instance)
+}
+
+func (r *Reconciler) markReadyClusterFailed(ctx context.Context, instance *rcvb2.RedisCluster, reason string) (ctrl.Result, error) {
+	monitoring.RedisClusterHealthy.WithLabelValues(instance.Namespace, instance.Name).Set(0)
+	if instance.Status.State != rcvb2.RedisClusterReady {
 		return intctrlutil.Reconciled()
 	}
-	monitoring.RedisClusterHealthy.WithLabelValues(instance.Namespace, instance.Name).Set(0)
-	if !k8sutils.RedisClusterStatusHealth(ctx, r.K8sClient, instance) {
+	result, err := r.updateStatus(ctx, instance, rcvb2.RedisClusterStatus{
+		State:                 rcvb2.RedisClusterFailed,
+		Reason:                reason,
+		ReadyLeaderReplicas:   instance.Spec.GetReplicaCounts("leader"),
+		ReadyFollowerReplicas: instance.Spec.GetReplicaCounts("follower"),
+	})
+	if err != nil || !result.IsZero() {
+		return result, err
+	}
+	return intctrlutil.RequeueAfter(ctx, 10*time.Second, reason)
+}
+
+func (r *Reconciler) markFailedIfClusterUnhealthy(ctx context.Context, instance *rcvb2.RedisCluster) {
+	if instance.Status.State != rcvb2.RedisClusterReady || !readyCountsMatch(instance) {
+		return
+	}
+	healthy, err := r.checkClusterHealth(ctx, instance)
+	if err != nil || healthy {
+		return
+	}
+	if _, err := r.markReadyClusterFailed(ctx, instance, "RedisCluster health check failed"); err != nil {
+		log.FromContext(ctx).Error(err, "Failed to update RedisCluster status after health check failure")
+	}
+}
+
+func (r *Reconciler) reconcileReadyStatus(ctx context.Context, instance *rcvb2.RedisCluster) (ctrl.Result, error) {
+	if !readyCountsMatch(instance) {
+		return intctrlutil.Reconciled()
+	}
+	healthy, err := r.checkClusterHealth(ctx, instance)
+	if err != nil {
+		return intctrlutil.RequeueE(ctx, err, "failed to check Redis cluster health")
+	}
+	if !healthy {
+		return r.markReadyClusterFailed(ctx, instance, "RedisCluster health check failed")
+	}
+	if instance.Status.State == rcvb2.RedisClusterReady {
+		monitoring.RedisClusterHealthy.WithLabelValues(instance.Namespace, instance.Name).Set(1)
+		return intctrlutil.Reconciled()
+	}
+	if !r.checkClusterReady(ctx, instance) {
+		monitoring.RedisClusterHealthy.WithLabelValues(instance.Namespace, instance.Name).Set(0)
 		return intctrlutil.Reconciled()
 	}
 	monitoring.RedisClusterHealthy.WithLabelValues(instance.Namespace, instance.Name).Set(1)
