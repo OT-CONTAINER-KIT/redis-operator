@@ -15,6 +15,7 @@ import (
 
 	common "github.com/OT-CONTAINER-KIT/redis-operator/api/common/v1beta2"
 	rvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redis/v1beta2"
+	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/consts"
 	controllercommon "github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/features"
@@ -196,20 +197,25 @@ func TestGenerateReplicationPreStopContent(t *testing.T) {
 	script := GeneratePreStopCommand(cfg)
 	require.NotEmpty(t, script)
 
-	// Failover targets the injected service, port and master group rather than
-	// values derived in shell, so they stay correct across names/topologies.
-	assert.Contains(t, script, `for SENTINEL_HOST in "my-replication-s-hl"; do`)
-	assert.Contains(t, script, `sentinel_cli -h "$SENTINEL_HOST" -p 26379 SENTINEL FAILOVER customMaster`)
-	// The demotion wait is bounded by WaitSeconds, not a hardcoded 30, and by a
-	// wall-clock deadline rather than an iteration count.
+	// Discovery, probing, and failover target the injected service, port, and
+	// master group rather than values derived in shell, and share one deadline
+	// with the demotion wait.
+	assert.Contains(t, script, `SENTINEL_SERVICE="my-replication-s-hl"`)
+	assert.Contains(t, script, `getent ahosts "$SENTINEL_SERVICE"`)
+	assert.Contains(t, script, `sentinel_cli -h "$SENTINEL_HOST" -p 26379 SENTINEL GET-MASTER-ADDR-BY-NAME customMaster`)
+	assert.Contains(t, script, `sentinel_cli -h "$SENTINEL_TARGET" -p 26379 SENTINEL FAILOVER customMaster`)
 	assert.Contains(t, script, "DEADLINE=$(( $(date +%s) + 20 ))")
 	// Sentinel declining the failover (-NOGOODSLAVE, -INPROGRESS) must skip the
 	// wait instead of burning the whole grace budget on a demotion that is
 	// never coming.
 	assert.Contains(t, script, "FAILOVER_RESULT=$(")
 	assert.Contains(t, script, "OK*) ;;")
-	assert.Less(t, strings.Index(script, "FAILOVER_RESULT"), strings.Index(script, "DEADLINE="),
-		"the failover result must be checked before the demotion wait is entered")
+	assert.Less(t, strings.Index(script, "DEADLINE="), strings.Index(script, "SENTINEL GET-MASTER-ADDR-BY-NAME"),
+		"the shared deadline must be computed before probing Sentinels")
+	assert.Less(t, strings.Index(script, "SENTINEL GET-MASTER-ADDR-BY-NAME"), strings.Index(script, "SENTINEL FAILOVER"),
+		"Sentinels must be probed read-only before triggering failover")
+	assert.Less(t, strings.Index(script, "SENTINEL FAILOVER"), strings.Index(script, `while [ "$(date +%s)" -lt "$DEADLINE" ]; do`),
+		"the demotion wait must follow the failover")
 
 	// No shell-side derivation of the service name or master group remains.
 	assert.NotContains(t, script, "CR_NAME")
@@ -283,22 +289,25 @@ func TestGenerateReplicationPreStopTLS(t *testing.T) {
 	tests := []struct {
 		name         string
 		enableTLS    bool
+		wantProbe    string
 		wantFailover string
 		wantTLSCalls int
 	}{
 		{
 			name:         "without TLS",
 			enableTLS:    false,
-			wantFailover: `FAILOVER_RESULT=$(sentinel_cli -h "$SENTINEL_HOST" -p 26379 SENTINEL FAILOVER mymaster 2>&1)`,
+			wantProbe:    `PROBE_OUT=$(sentinel_cli -h "$SENTINEL_HOST" -p 26379 SENTINEL GET-MASTER-ADDR-BY-NAME mymaster 2>&1)`,
+			wantFailover: `FAILOVER_RESULT=$(sentinel_cli -h "$SENTINEL_TARGET" -p 26379 SENTINEL FAILOVER mymaster 2>&1)`,
 		},
 		{
 			// The embedded Sentinel only listens on TLS and requires a client
-			// certificate, so the failover call needs the same flags as the
-			// local calls or the hook never fails over.
+			// certificate, so both the probe and failover calls need the same
+			// flags as the local calls or the hook never fails over.
 			name:         "with TLS",
 			enableTLS:    true,
-			wantFailover: `FAILOVER_RESULT=$(sentinel_cli -h "$SENTINEL_HOST" -p 26379` + GenerateTLSArgs(true) + ` SENTINEL FAILOVER mymaster 2>&1)`,
-			wantTLSCalls: 3,
+			wantProbe:    `PROBE_OUT=$(sentinel_cli -h "$SENTINEL_HOST" -p 26379` + GenerateTLSArgs(true) + ` SENTINEL GET-MASTER-ADDR-BY-NAME mymaster 2>&1)`,
+			wantFailover: `FAILOVER_RESULT=$(sentinel_cli -h "$SENTINEL_TARGET" -p 26379` + GenerateTLSArgs(true) + ` SENTINEL FAILOVER mymaster 2>&1)`,
+			wantTLSCalls: 4,
 		},
 	}
 	for _, tt := range tests {
@@ -312,8 +321,9 @@ func TestGenerateReplicationPreStopTLS(t *testing.T) {
 				WaitSeconds:        20,
 			})
 
+			assert.Contains(t, script, tt.wantProbe)
 			assert.Contains(t, script, tt.wantFailover)
-			// The local ROLE check, the failover and the demotion wait.
+			// The local ROLE check, the Sentinel probe, the failover, and the demotion wait.
 			assert.Equal(t, tt.wantTLSCalls, strings.Count(script, "--tls --cert"))
 			if !tt.enableTLS {
 				assert.NotContains(t, script, "--tls")
@@ -442,41 +452,174 @@ echo "outer=[${REDISCLI_AUTH:-}]"`
 	}
 }
 
-// TestReplicationPreStopSkipsAnUnreachableSentinel runs the replication hook
-// in a real shell. The first Sentinel never answers, as when DNS still returns
-// the IP of a Sentinel pod that was replaced: redis-cli has no connect timeout,
-// so without a bound the hook blocks until the kubelet kills it at the end of
-// the grace period and no failover happens.
-func TestReplicationPreStopSkipsAnUnreachableSentinel(t *testing.T) {
-	if _, err := exec.LookPath("timeout"); err != nil {
-		t.Skip("timeout not available")
+func requireCompatibleTimeout(t *testing.T) {
+	t.Helper()
+	if err := exec.CommandContext(t.Context(), "timeout", "1", "true").Run(); err != nil {
+		t.Skip("compatible timeout not available")
 	}
+}
+
+func writeFakeShellTool(t *testing.T, dir, name, body string) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755))
+}
+
+func runPreStopScript(t *testing.T, binDir, state, script string) ([]byte, error) {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), "sh", "-c", script)
+	cmd.Env = []string{
+		"PATH=" + binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+		"STATE=" + state,
+		"REDIS_PORT=6379",
+	}
+	return cmd.CombinedOutput()
+}
+
+// TestReplicationPreStopSkipsAnUnreachableSentinel runs the replication hook
+// in a real shell. The first resolved Sentinel never answers, as when DNS
+// still returns the IP of a replaced Sentinel pod: the hook bounds the probe,
+// selects the reachable Sentinel, and sends SENTINEL FAILOVER once.
+func TestReplicationPreStopSkipsAnUnreachableSentinel(t *testing.T) {
+	requireCompatibleTimeout(t)
 	binDir, state := t.TempDir(), t.TempDir()
-	fakeCLI := `#!/bin/sh
+	writeFakeShellTool(t, binDir, "getent", "#!/bin/sh\nprintf '10.0.0.1 STREAM my-replication-s-hl\\n10.0.0.1 DGRAM\\n10.0.0.2 STREAM\\n'\n")
+	writeFakeShellTool(t, binDir, "redis-cli", `#!/bin/sh
 case "$*" in
   *"info replication"*) if [ -f "$STATE/demoted" ]; then echo role:slave; else echo role:master; fi ;;
-  *"-h dead-sentinel "*) sleep 30 ;;
-  *"-h live-sentinel "*"SENTINEL FAILOVER mymaster"*) touch "$STATE/demoted"; echo OK ;;
+  *"-h 10.0.0.1 "*) exec sleep 30 ;;
+  *"-h 10.0.0.2 "*"SENTINEL GET-MASTER-ADDR-BY-NAME mymaster"*) printf '10.0.0.10\n6379\n' ;;
+  *"-h 10.0.0.2 "*"SENTINEL FAILOVER mymaster"*) echo "10.0.0.2" >> "$STATE/failovers"; touch "$STATE/demoted"; echo OK ;;
 esac
-`
-	require.NoError(t, os.WriteFile(filepath.Join(binDir, "redis-cli"), []byte(fakeCLI), 0o755))
+`)
 	script := GeneratePreStopCommand(PreStopConfig{
 		Role:               "replication",
 		SentinelService:    "my-replication-s-hl",
-		SentinelHosts:      []string{"dead-sentinel", "live-sentinel"},
 		SentinelMasterName: "mymaster",
 		SentinelPort:       26379,
 		WaitSeconds:        20,
 	})
 
-	cmd := exec.CommandContext(t.Context(), "sh", "-c", script)
-	cmd.Env = []string{"PATH=" + binDir + string(os.PathListSeparator) + os.Getenv("PATH"), "STATE=" + state, "REDIS_PORT=6379"}
 	start := time.Now()
-	out, err := cmd.CombinedOutput()
+	out, err := runPreStopScript(t, binDir, state, script)
 
 	require.NoError(t, err, string(out))
 	assert.FileExists(t, filepath.Join(state, "demoted"), "the failover must go through the Sentinel that answers")
+	failovers, readErr := os.ReadFile(filepath.Join(state, "failovers"))
+	require.NoError(t, readErr)
+	assert.Equal(t, "10.0.0.2\n", string(failovers))
 	assert.Less(t, time.Since(start), 10*time.Second, "an unreachable Sentinel must not hold the hook")
+}
+
+func TestReplicationPreStopDoesNotRetryFailoverOnInProg(t *testing.T) {
+	binDir, state := t.TempDir(), t.TempDir()
+	writeFakeShellTool(t, binDir, "timeout", "#!/bin/sh\nif [ \"$1\" = \"1\" ] && [ \"$2\" = \"true\" ]; then exit 0; fi\nshift\nexec \"$@\"\n")
+	writeFakeShellTool(t, binDir, "getent", "#!/bin/sh\nprintf '10.0.0.1 STREAM\\n10.0.0.2 STREAM\\n'\n")
+	writeFakeShellTool(t, binDir, "redis-cli", `#!/bin/sh
+case "$*" in
+  *"info replication"*) echo role:master ;;
+  *"SENTINEL GET-MASTER-ADDR-BY-NAME mymaster"*) printf '10.0.0.10\n6379\n' ;;
+  *"-h 10.0.0.1 "*"SENTINEL FAILOVER mymaster"*) echo "10.0.0.1" >> "$STATE/failovers"; echo "-INPROG Failover already in progress" ;;
+  *"-h 10.0.0.2 "*"SENTINEL FAILOVER mymaster"*) echo "10.0.0.2" >> "$STATE/failovers"; echo OK ;;
+esac
+`)
+	script := GeneratePreStopCommand(PreStopConfig{
+		Role:               "replication",
+		SentinelService:    "my-replication-s-hl",
+		SentinelMasterName: "mymaster",
+		SentinelPort:       26379,
+		WaitSeconds:        20,
+	})
+
+	out, err := runPreStopScript(t, binDir, state, script)
+
+	require.NoError(t, err, string(out))
+	assert.Contains(t, string(out), "INPROG")
+	failovers, readErr := os.ReadFile(filepath.Join(state, "failovers"))
+	require.NoError(t, readErr)
+	assert.Equal(t, "10.0.0.1\n", string(failovers), "INPROG must not trigger a second forced failover on another Sentinel")
+}
+
+func TestReplicationPreStopFallsBackWithoutTimeout(t *testing.T) {
+	binDir, state := t.TempDir(), t.TempDir()
+	writeFakeShellTool(t, binDir, "timeout", "#!/bin/sh\nexit 1\n")
+	writeFakeShellTool(t, binDir, "getent", "#!/bin/sh\nprintf '10.0.0.1 STREAM\\n'\n")
+	writeFakeShellTool(t, binDir, "redis-cli", `#!/bin/sh
+case "$*" in
+  *"info replication"*) if [ -f "$STATE/demoted" ]; then echo role:slave; else echo role:master; fi ;;
+  *"SENTINEL FAILOVER mymaster"*)
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "-h" ]; then echo "$2" >> "$STATE/failovers"; host="$2"; fi
+      shift
+    done
+    if [ "$host" = "my-replication-s-hl" ]; then touch "$STATE/demoted"; echo OK; fi
+    ;;
+esac
+`)
+	script := GeneratePreStopCommand(PreStopConfig{
+		Role:               "replication",
+		SentinelService:    "my-replication-s-hl",
+		SentinelMasterName: "mymaster",
+		SentinelPort:       26379,
+		WaitSeconds:        20,
+	})
+
+	out, err := runPreStopScript(t, binDir, state, script)
+
+	require.NoError(t, err, string(out))
+	assert.FileExists(t, filepath.Join(state, "demoted"))
+	failovers, readErr := os.ReadFile(filepath.Join(state, "failovers"))
+	require.NoError(t, readErr)
+	assert.Equal(t, "my-replication-s-hl\n", string(failovers), "without timeout(1) the hook must fall back directly to the Service")
+}
+
+func TestReplicationPreStopSharedDeadline(t *testing.T) {
+	requireCompatibleTimeout(t)
+	binDir, state := t.TempDir(), t.TempDir()
+	writeFakeShellTool(t, binDir, "getent", "#!/bin/sh\nprintf '10.0.0.1 STREAM\\n10.0.0.2 STREAM\\n'\n")
+	writeFakeShellTool(t, binDir, "redis-cli", `#!/bin/sh
+case "$*" in
+  *"info replication"*) echo role:master ;;
+  *) exec sleep 30 ;;
+esac
+`)
+	script := GeneratePreStopCommand(PreStopConfig{
+		Role:               "replication",
+		SentinelService:    "my-replication-s-hl",
+		SentinelMasterName: "mymaster",
+		SentinelPort:       26379,
+		WaitSeconds:        4,
+	})
+
+	start := time.Now()
+	out, err := runPreStopScript(t, binDir, state, script)
+
+	require.NoError(t, err, string(out))
+	assert.Less(t, time.Since(start), 7*time.Second, "all Sentinel probe attempts must stay inside the shared WaitSeconds deadline")
+}
+
+func TestReplicationPreStopUnchangedOnSentinelResize(t *testing.T) {
+	cr := &rrvb2.RedisReplication{
+		ObjectMeta: metav1.ObjectMeta{Name: "my-replication"},
+		Spec: rrvb2.RedisReplicationSpec{
+			Size: ptr.To(int32(3)),
+			KubernetesConfig: common.KubernetesConfig{
+				Image: "redis:latest",
+			},
+			Sentinel: &rrvb2.Sentinel{Size: 3},
+		},
+	}
+
+	c3 := generateContainerDef("redis", generateRedisReplicationContainerParams(t.Context(), cr, nil), false, false, false, nil, nil, nil, nil)
+	cr.Spec.Sentinel.Size = 5
+	c5 := generateContainerDef("redis", generateRedisReplicationContainerParams(t.Context(), cr, nil), false, false, false, nil, nil, nil, nil)
+
+	require.NotEmpty(t, c3)
+	require.NotEmpty(t, c5)
+	require.NotNil(t, c3[0].Lifecycle)
+	require.NotNil(t, c3[0].Lifecycle.PreStop)
+	require.NotNil(t, c5[0].Lifecycle)
+	require.NotNil(t, c5[0].Lifecycle.PreStop)
+	assert.Equal(t, c3[0].Lifecycle.PreStop.Exec.Command, c5[0].Lifecycle.PreStop.Exec.Command)
 }
 
 func TestGenerateClusterPreStopClampsZeroWait(t *testing.T) {

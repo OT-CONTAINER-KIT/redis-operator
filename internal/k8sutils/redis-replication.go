@@ -2,7 +2,6 @@ package k8sutils
 
 import (
 	"context"
-	"fmt"
 	"slices"
 
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
@@ -188,7 +187,6 @@ func generateRedisReplicationContainerParams(ctx context.Context, cr *rrvb2.Redi
 		containerProp.SentinelService = cr.SentinelHLService()
 		containerProp.SentinelMasterName = cr.SentinelMasterName()
 		containerProp.SentinelPort = 26379
-		containerProp.SentinelHosts = sentinelPodHosts(cr)
 		containerProp.SentinelPasswordSecret = cr.Spec.Sentinel.ExistingPasswordSecret
 		containerProp.PreStopWaitSeconds = preStopWaitSeconds(cr.Spec.TerminationGracePeriodSeconds)
 	}
@@ -271,14 +269,4 @@ func sentinelHostnameFlag(v string) string {
 		return "no"
 	}
 	return v
-}
-
-// sentinelPodHosts returns the stable DNS name of each embedded Sentinel pod,
-// <sentinel-sts>-<ordinal>.<sentinel-headless-svc>, for the preStop hook.
-func sentinelPodHosts(cr *rrvb2.RedisReplication) []string {
-	hosts := make([]string, 0, cr.Spec.Sentinel.Size)
-	for i := range cr.Spec.Sentinel.Size {
-		hosts = append(hosts, fmt.Sprintf("%s-%d.%s", cr.SentinelStatefulSet(), i, cr.SentinelHLService()))
-	}
-	return hosts
 }
