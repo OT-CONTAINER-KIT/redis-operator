@@ -640,15 +640,25 @@ const sentinelCLIAuthEnv = "SENTINEL_REDISCLI_AUTH"
 // Without a Sentinel password REDISCLI_AUTH is unset rather than emptied: an
 // empty value still makes redis-cli send AUTH, which a password-less Sentinel
 // rejects. The password is trimmed of CR/LF like REDISCLI_AUTH (see
-// redisCLIAuthSanitizer).
+// redisCLIAuthSanitizer). When SENTINEL_CALL_TIMEOUT is set, the invocation is
+// bounded with timeout(1).
 const sentinelCLIFunc = `sentinel_cli() (
     unset REDISCLI_AUTH
     if [ -n "${` + sentinelCLIAuthEnv + `:-}" ]; then
         REDISCLI_AUTH="$(printf %s "$` + sentinelCLIAuthEnv + `" | tr -d '\r\n')"
         export REDISCLI_AUTH
     fi
+    if [ -n "${SENTINEL_CALL_TIMEOUT:-}" ]; then
+        exec timeout "$SENTINEL_CALL_TIMEOUT" redis-cli "$@"
+    fi
     exec redis-cli "$@"
 )`
+
+// sentinelCallTimeoutSeconds bounds each Sentinel discovery and probe call of
+// the replication preStop hook. redis-cli has no connect timeout of its own
+// before Redis 7.4, so a SYN to an address that no longer answers would
+// otherwise block until the kubelet kills the hook.
+const sentinelCallTimeoutSeconds = 2
 
 // PreStopConfig holds the inputs needed to render a container preStop hook.
 type PreStopConfig struct {
@@ -749,16 +759,26 @@ func GenerateTLSArgs(enableTLS bool) string {
 // indent is the leading whitespace of the block the loop is spliced into, so
 // the rendered script stays readable in `kubectl get sts -o yaml`.
 func demotionWaitLoop(tlsArgs string, waitSeconds int, indent string) string {
-	loop := fmt.Sprintf(`DEADLINE=$(( $(date +%%s) + %d ))
-while [ "$(date +%%s)" -lt "$DEADLINE" ]; do
+	block := fmt.Sprintf("DEADLINE=$(( $(date +%%s) + %d ))\n%s", waitSeconds, demotionWaitBody(tlsArgs))
+	return indentShellBlock(block, indent)
+}
+
+func demotionWaitUntilDeadline(tlsArgs, indent string) string {
+	return indentShellBlock(demotionWaitBody(tlsArgs), indent)
+}
+
+func demotionWaitBody(tlsArgs string) string {
+	return fmt.Sprintf(`while [ "$(date +%%s)" -lt "$DEADLINE" ]; do
     NEW_ROLE=$(redis-cli -h $(hostname) -p ${REDIS_PORT} %s info replication | awk -F: '/role:slave/ {print "slave"}')
     if [ "$NEW_ROLE" = "slave" ]; then
         break
     fi
     sleep 1
-done`, waitSeconds, tlsArgs)
+done`, tlsArgs)
+}
 
-	lines := strings.Split(loop, "\n")
+func indentShellBlock(block, indent string) string {
+	lines := strings.Split(block, "\n")
 	for i, line := range lines {
 		if line != "" {
 			lines[i] = indent + line
@@ -848,6 +868,17 @@ fi`, redisCLIAuthSanitizer, tlsArgs, tlsArgs, tlsArgs, demotionWaitLoop(tlsArgs,
 // (spec.sentinel.redisSecret) through sentinel_cli, not with the Redis
 // password: with distinct passwords Sentinel answers WRONGPASS and the hook
 // exits without failing over.
+//
+// When timeout(1) supports `timeout <secs> cmd` (coreutils and busybox >= 1.30),
+// the hook discovers Sentinel IPs from SentinelService at runtime via getent
+// ahosts, probes them one by one with a read-only SENTINEL GET-MASTER-ADDR-BY-NAME
+// call, and sends SENTINEL FAILOVER once to the first Sentinel that answers.
+// Probing read-only avoids triggering competing forced failovers if a write
+// reply is lost or delayed, and discovering at runtime keeps spec.sentinel.size
+// out of the Redis pod template. Discovery, probing, the failover call, and the
+// demotion wait all share a single DEADLINE computed from cfg.WaitSeconds.
+// Without a compatible timeout(1), the hook falls back to calling
+// SentinelService directly without per-call timeouts.
 func generateReplicationPreStop(tlsArgs string, cfg PreStopConfig) string {
 	sentinelPort := cfg.SentinelPort
 	if sentinelPort == 0 {
@@ -860,18 +891,94 @@ func generateReplicationPreStop(tlsArgs string, cfg PreStopConfig) string {
 ROLE=$(redis-cli -h $(hostname) -p ${REDIS_PORT} %s info replication | awk -F: '/role:master/ {print "master"}')
 
 if [ "$ROLE" = "master" ]; then
-    FAILOVER_RESULT=$(sentinel_cli -h "%s" -p %d%s SENTINEL FAILOVER %s 2>&1)
-    case "$FAILOVER_RESULT" in
-        OK*) ;;
-        *)
-            # Exit 0: see generateClusterPreStop.
-            echo "preStop: sentinel failover declined: $FAILOVER_RESULT" >&2
-            exit 0
-            ;;
-    esac
-
+    DEADLINE=$(( $(date +%%s) + %d ))
+    SENTINEL_SERVICE="%s"
     %s
-fi`, redisCLIAuthSanitizer, sentinelCLIFunc, tlsArgs, cfg.SentinelService, sentinelPort, tlsArgs, cfg.SentinelMasterName, demotionWaitLoop(tlsArgs, waitSeconds, "    "))
+    %s
+    %s
+fi`,
+		redisCLIAuthSanitizer,
+		sentinelCLIFunc,
+		tlsArgs,
+		waitSeconds,
+		cfg.SentinelService,
+		sentinelProbeBlock(sentinelPort, tlsArgs, cfg.SentinelMasterName),
+		sentinelFailoverBlock(sentinelPort, tlsArgs, cfg.SentinelMasterName),
+		demotionWaitUntilDeadline(tlsArgs, "    "),
+	)
+}
+
+func sentinelProbeBlock(sentinelPort int, tlsArgs, masterName string) string {
+	block := fmt.Sprintf(`HAS_TIMEOUT=0
+if timeout 1 true >/dev/null 2>&1; then
+    HAS_TIMEOUT=1
+fi
+
+SENTINEL_TARGET=""
+LAST_PROBE_ERR=""
+if [ "$HAS_TIMEOUT" = "1" ]; then
+    SENTINEL_HOSTS=""
+    REMAINING=$(( DEADLINE - $(date +%%s) ))
+    if [ "$REMAINING" -gt 0 ] && command -v getent >/dev/null 2>&1; then
+        CALL_TIMEOUT=%d
+        if [ "$REMAINING" -lt "$CALL_TIMEOUT" ]; then
+            CALL_TIMEOUT="$REMAINING"
+        fi
+        SENTINEL_HOSTS=$(timeout "$CALL_TIMEOUT" getent ahosts "$SENTINEL_SERVICE" 2>/dev/null | awk '!seen[$1]++ {print $1}')
+    fi
+
+    for SENTINEL_HOST in $SENTINEL_HOSTS "$SENTINEL_SERVICE"; do
+        REMAINING=$(( DEADLINE - $(date +%%s) ))
+        if [ "$REMAINING" -le 0 ]; then
+            break
+        fi
+        CALL_TIMEOUT=%d
+        if [ "$REMAINING" -lt "$CALL_TIMEOUT" ]; then
+            CALL_TIMEOUT="$REMAINING"
+        fi
+        SENTINEL_CALL_TIMEOUT="$CALL_TIMEOUT"
+        PROBE_OUT=$(sentinel_cli -h "$SENTINEL_HOST" -p %d%s SENTINEL GET-MASTER-ADDR-BY-NAME %s 2>&1)
+        PROBE_OK=$(printf '%%s\n' "$PROBE_OUT" | awk 'NR==1 { h=$0 } NR==2 { p=$0 } END { if (NR == 2 && h != "" && h != "0.0.0.0" && p ~ /^[0-9]+$/) print "ok" }')
+        if [ "$PROBE_OK" = "ok" ]; then
+            SENTINEL_TARGET="$SENTINEL_HOST"
+            break
+        fi
+        if [ -n "$PROBE_OUT" ]; then
+            LAST_PROBE_ERR="$PROBE_OUT"
+        fi
+    done
+else
+    SENTINEL_TARGET="$SENTINEL_SERVICE"
+fi
+
+if [ -z "$SENTINEL_TARGET" ]; then
+    echo "preStop: sentinel failover declined: ${LAST_PROBE_ERR:-no reachable sentinel}" >&2
+    exit 0
+fi`, sentinelCallTimeoutSeconds, sentinelCallTimeoutSeconds, sentinelPort, tlsArgs, masterName)
+	return indentShellBlock(block, "    ")
+}
+
+func sentinelFailoverBlock(sentinelPort int, tlsArgs, masterName string) string {
+	block := fmt.Sprintf(`FAILOVER_TIMEOUT=""
+if [ "$HAS_TIMEOUT" = "1" ]; then
+    REMAINING=$(( DEADLINE - $(date +%%s) ))
+    if [ "$REMAINING" -le 0 ]; then
+        echo "preStop: sentinel failover declined: deadline exceeded" >&2
+        exit 0
+    fi
+    FAILOVER_TIMEOUT="$REMAINING"
+fi
+SENTINEL_CALL_TIMEOUT="$FAILOVER_TIMEOUT"
+FAILOVER_RESULT=$(sentinel_cli -h "$SENTINEL_TARGET" -p %d%s SENTINEL FAILOVER %s 2>&1)
+case "$FAILOVER_RESULT" in
+    OK*) ;;
+    *)
+        # Exit 0: see generateClusterPreStop.
+        echo "preStop: sentinel failover declined: $FAILOVER_RESULT" >&2
+        exit 0
+        ;;
+esac`, sentinelPort, tlsArgs, masterName)
+	return indentShellBlock(block, "    ")
 }
 
 func generateInitContainerDef(role, name string, initcontainerParams initContainerParameters, externalConfig *string, mountpath []corev1.VolumeMount, containerParams containerParameters, clusterVersion *string) []corev1.Container {
