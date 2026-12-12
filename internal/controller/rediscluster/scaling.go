@@ -83,6 +83,14 @@ func (r *Reconciler) bootstrapCluster(ctx context.Context, instance *rcvb2.Redis
 }
 
 func (r *Reconciler) reconcileMembership(ctx context.Context, instance *rcvb2.RedisCluster) (ctrl.Result, error) {
+	result, err := r.reconcileClusterMembership(ctx, instance)
+	if err != nil || !result.IsZero() {
+		r.markFailedIfClusterUnhealthy(ctx, instance)
+	}
+	return result, err
+}
+
+func (r *Reconciler) reconcileClusterMembership(ctx context.Context, instance *rcvb2.RedisCluster) (ctrl.Result, error) {
 	leaderReplicas := instance.Spec.GetReplicaCounts("leader")
 	if leaderReplicas == 1 {
 		formed, err := r.clusterHasFullSlotCoverage(ctx, instance)

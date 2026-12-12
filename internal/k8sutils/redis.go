@@ -881,6 +881,43 @@ func (n *clusterPods) checkLeaderState(ctx context.Context, name string) error {
 	return redisservice.CheckClusterState(ctx, client)
 }
 
+// CheckRedisClusterHealth inspects CLUSTER INFO directly on every leader pod.
+// It returns (true, nil) when all leaders report a healthy cluster, (false, nil)
+// when any leader confirms an unhealthy cluster state or slot loss, and
+// (false, err) when observation failed without confirmed degradation.
+func CheckRedisClusterHealth(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster) (bool, error) {
+	return newClusterPods(client, cr).clusterHealth(ctx)
+}
+
+func (n *clusterPods) clusterHealth(ctx context.Context) (bool, error) {
+	var obsErr error
+	for _, leader := range n.leaders {
+		err := n.checkLeaderHealth(ctx, leader)
+		if err == nil {
+			continue
+		}
+		if errors.Is(err, redisservice.ErrClusterUnhealthy) {
+			log.FromContext(ctx).V(1).Info("Cluster health check reported unhealthy leader", "pod", leader, "error", err)
+			return false, nil
+		}
+		log.FromContext(ctx).V(1).Info("Could not observe cluster health", "pod", leader, "error", err)
+		obsErr = fmt.Errorf("checking cluster health on %s: %w", leader, err)
+	}
+	if obsErr != nil {
+		return false, obsErr
+	}
+	return true, nil
+}
+
+func (n *clusterPods) checkLeaderHealth(ctx context.Context, name string) error {
+	client, err := n.connect(ctx, name)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	return redisservice.CheckClusterHealth(ctx, client)
+}
+
 // clusterCheckExecTimeout bounds a single `redis-cli --cluster check` exec.
 //
 // `--cluster check` dials every node recorded in the cluster config and

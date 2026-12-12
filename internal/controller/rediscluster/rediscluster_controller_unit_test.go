@@ -1,12 +1,18 @@
 package rediscluster
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -395,45 +401,47 @@ func TestReconcileKeepsWorkloadUntilRetirementCompletes(t *testing.T) {
 // cluster itself: the readiness counters come from the StatefulSets, so they
 // stay at the desired values even when the cluster has lost a shard (issue
 // #1985).
-func TestReconcileReadyStatusRechecksHealthAfterReady(t *testing.T) {
-	tests := []readyStatusCase{
+func readyStatusCases() []readyStatusCase {
+	return []readyStatusCase{
 		{
-			name:        "unhealthy cluster leaves Ready",
-			state:       rcvb2.RedisClusterReady,
-			healthy:     false,
-			counts:      true,
-			wantState:   rcvb2.RedisClusterFailed,
-			wantReason:  "RedisCluster health check failed",
-			wantChecked: true,
+			name: "unhealthy cluster leaves Ready", state: rcvb2.RedisClusterReady, counts: true,
+			wantState: rcvb2.RedisClusterFailed, wantReason: "RedisCluster health check failed",
+			wantHealthCheck: true, wantRequeueAfter: 10 * time.Second,
 		},
 		{
-			name:        "healthy cluster stays Ready",
-			state:       rcvb2.RedisClusterReady,
-			healthy:     true,
-			counts:      true,
-			wantState:   rcvb2.RedisClusterReady,
-			wantReason:  rcvb2.ReadyClusterReason,
-			wantChecked: true,
+			name: "observation error keeps Ready and requeues", state: rcvb2.RedisClusterReady,
+			healthErr: errors.New("transient read error"), counts: true,
+			wantState: rcvb2.RedisClusterReady, wantReason: rcvb2.ReadyClusterReason,
+			wantHealthCheck: true, wantErr: true,
 		},
 		{
-			name:        "unhealthy cluster keeps a non-ready state",
-			state:       rcvb2.RedisClusterBootstrap,
-			healthy:     false,
-			counts:      true,
-			wantState:   rcvb2.RedisClusterBootstrap,
-			wantChecked: true,
+			name: "healthy cluster stays Ready without running cluster check exec", state: rcvb2.RedisClusterReady,
+			healthy: true, counts: true, wantState: rcvb2.RedisClusterReady,
+			wantReason: rcvb2.ReadyClusterReason, wantHealthCheck: true,
 		},
 		{
-			name:        "not ready replicas short-circuit before the health check",
-			state:       rcvb2.RedisClusterReady,
-			healthy:     false,
-			counts:      false,
-			wantState:   rcvb2.RedisClusterReady,
-			wantReason:  rcvb2.ReadyClusterReason,
-			wantChecked: false,
+			name: "unhealthy cluster keeps a non-ready state", state: rcvb2.RedisClusterBootstrap,
+			counts: true, wantState: rcvb2.RedisClusterBootstrap, wantHealthCheck: true,
+		},
+		{
+			name: "healthy Failed cluster recovers to Ready when clusterReadyCheck passes", state: rcvb2.RedisClusterFailed,
+			healthy: true, readyCheck: true, counts: true, wantState: rcvb2.RedisClusterReady,
+			wantReason: rcvb2.ReadyClusterReason, wantHealthCheck: true, wantReadyCheck: true, wantDynamicConfig: true,
+		},
+		{
+			name: "healthy Failed cluster stays Failed when clusterReadyCheck fails", state: rcvb2.RedisClusterFailed,
+			healthy: true, counts: true, wantState: rcvb2.RedisClusterFailed,
+			wantHealthCheck: true, wantReadyCheck: true,
+		},
+		{
+			name: "not ready replicas short-circuit before the health check", state: rcvb2.RedisClusterReady,
+			wantState: rcvb2.RedisClusterReady, wantReason: rcvb2.ReadyClusterReason,
 		},
 	}
-	for _, tt := range tests {
+}
+
+func TestReconcileReadyStatusRechecksHealthAfterReady(t *testing.T) {
+	for _, tt := range readyStatusCases() {
 		t.Run(tt.name, func(t *testing.T) {
 			runReadyStatusCase(t, tt)
 		})
@@ -441,56 +449,56 @@ func TestReconcileReadyStatusRechecksHealthAfterReady(t *testing.T) {
 }
 
 type readyStatusCase struct {
-	name        string
-	state       rcvb2.RedisClusterState
-	healthy     bool
-	counts      bool
-	wantState   rcvb2.RedisClusterState
-	wantReason  string
-	wantChecked bool
+	name              string
+	state             rcvb2.RedisClusterState
+	healthy           bool
+	healthErr         error
+	readyCheck        bool
+	counts            bool
+	wantState         rcvb2.RedisClusterState
+	wantReason        string
+	wantHealthCheck   bool
+	wantReadyCheck    bool
+	wantDynamicConfig bool
+	wantRequeueAfter  time.Duration
+	wantErr           bool
 }
 
 func runReadyStatusCase(t *testing.T, tt readyStatusCase) {
 	t.Helper()
-
 	scheme := runtime.NewScheme()
 	require.NoError(t, rcvb2.AddToScheme(scheme))
 
-	instance := &rcvb2.RedisCluster{
-		ObjectMeta: metav1.ObjectMeta{Name: "cache", Namespace: "default"},
-		Spec: rcvb2.RedisClusterSpec{
-			ClusterSize:   ptr.To(int32(3)),
-			RedisFollower: rcvb2.RedisFollower{RedisFollower: commonapi.RedisFollower{Replicas: ptr.To(int32(3))}},
-		},
-		Status: rcvb2.RedisClusterStatus{
-			State:                 tt.state,
-			Reason:                rcvb2.ReadyClusterReason,
-			ReadyLeaderReplicas:   3,
-			ReadyFollowerReplicas: 3,
-		},
-	}
+	instance := newReadyReconcileCluster(3, 3, 6379)
+	instance.Status.State = tt.state
 	if !tt.counts {
 		instance.Status.ReadyFollowerReplicas = 2
 	}
-	client := clientfake.NewClientBuilder().
-		WithScheme(scheme).
-		WithStatusSubresource(instance).
-		WithObjects(instance).
-		Build()
-	checked := false
+	client := clientfake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(instance).WithObjects(instance).Build()
+	var healthChecked, readyChecked, dynamicApplied bool
 	r := &Reconciler{
 		Client:    client,
 		K8sClient: k8sfake.NewSimpleClientset(),
-		healthCheck: func(context.Context, kubernetes.Interface, *rcvb2.RedisCluster) bool {
-			checked = true
-			return tt.healthy
+		clusterHealthCheck: func(context.Context, kubernetes.Interface, *rcvb2.RedisCluster) (bool, error) {
+			healthChecked = true
+			return tt.healthy, tt.healthErr
+		},
+		clusterReadyCheck: func(context.Context, kubernetes.Interface, *rcvb2.RedisCluster) bool {
+			readyChecked = true
+			return tt.readyCheck
+		},
+		setDynamicConfig: func(context.Context, kubernetes.Interface, *rcvb2.RedisCluster) error {
+			dynamicApplied = true
+			return nil
 		},
 	}
 
 	result, err := r.reconcileReadyStatus(t.Context(), instance)
-	require.NoError(t, err)
-	require.True(t, result.IsZero())
-	assert.Equal(t, tt.wantChecked, checked)
+	assert.Equal(t, tt.wantErr, err != nil)
+	assert.Equal(t, tt.wantRequeueAfter, result.RequeueAfter)
+	assert.Equal(t, tt.wantHealthCheck, healthChecked)
+	assert.Equal(t, tt.wantReadyCheck, readyChecked)
+	assert.Equal(t, tt.wantDynamicConfig, dynamicApplied)
 
 	updated := &rcvb2.RedisCluster{}
 	require.NoError(t, client.Get(t.Context(), types.NamespacedName{Name: instance.Name, Namespace: instance.Namespace}, updated))
@@ -512,26 +520,34 @@ func TestReconcileReadyStatusDoesNotRewriteUnchangedFailedStatus(t *testing.T) {
 			ClusterSize: ptr.To(int32(3)),
 		},
 		Status: rcvb2.RedisClusterStatus{
-			State:               rcvb2.RedisClusterFailed,
-			Reason:              "RedisCluster health check failed",
-			ReadyLeaderReplicas: 3,
+			State:                 rcvb2.RedisClusterFailed,
+			Reason:                "RedisCluster health check failed",
+			ReadyLeaderReplicas:   3,
+			ReadyFollowerReplicas: 3,
 		},
 	}
-	unexpectedWrite := errors.New("unchanged status must not be written")
+	statusWrites := 0
 	client := clientfake.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(instance).
 		WithObjects(instance).
 		WithInterceptorFuncs(interceptor.Funcs{
 			SubResourceUpdate: func(context.Context, client.Client, string, client.Object, ...client.SubResourceUpdateOption) error {
-				return unexpectedWrite
+				statusWrites++
+				return errors.New("unchanged status must not be written")
 			},
 		}).
 		Build()
+	healthChecked, readyChecked := false, false
 	r := &Reconciler{
 		Client:    client,
 		K8sClient: k8sfake.NewSimpleClientset(),
-		healthCheck: func(context.Context, kubernetes.Interface, *rcvb2.RedisCluster) bool {
+		clusterHealthCheck: func(context.Context, kubernetes.Interface, *rcvb2.RedisCluster) (bool, error) {
+			healthChecked = true
+			return false, nil
+		},
+		clusterReadyCheck: func(context.Context, kubernetes.Interface, *rcvb2.RedisCluster) bool {
+			readyChecked = true
 			return false
 		},
 	}
@@ -539,4 +555,253 @@ func TestReconcileReadyStatusDoesNotRewriteUnchangedFailedStatus(t *testing.T) {
 	result, err := r.reconcileReadyStatus(t.Context(), instance)
 	require.NoError(t, err)
 	require.True(t, result.IsZero())
+	assert.True(t, healthChecked)
+	assert.False(t, readyChecked)
+	assert.Zero(t, statusWrites)
+}
+
+func TestReconcileMarksReadyClusterFailedWhenMembershipLosesShard(t *testing.T) {
+	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "absent"))
+	nodesReply := strings.Join([]string{
+		"id-1 127.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-5460",
+		"id-2 127.0.0.1:6379@16379 master - 0 0 2 connected 5461-10921",
+		"id-3 127.0.0.1:6379@16379 slave id-1 0 0 3 connected",
+		"id-4 127.0.0.1:6379@16379 slave id-2 0 0 4 connected",
+	}, "\n")
+	infoReply := "cluster_state:fail\r\ncluster_slots_assigned:10922\r\ncluster_slots_ok:10922\r\ncluster_slots_fail:0\r\n"
+	host, port := startFakeClusterRESPServer(t, nodesReply, infoReply, "id-1")
+
+	instance := newReadyReconcileCluster(3, 3, port)
+	pods := makeReadyClusterPods(instance.Namespace, instance.Name, host, 3, 3)
+	r, cl, dynamicCalled := newFullReconcileTestReconciler(t, instance, 3, 10922, pods)
+
+	_, err := r.Reconcile(t.Context(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Name: instance.Name, Namespace: instance.Namespace},
+	})
+	require.ErrorContains(t, err, "10922 of 16384 slots assigned")
+	assert.False(t, *dynamicCalled)
+
+	updated := &rcvb2.RedisCluster{}
+	require.NoError(t, cl.Get(t.Context(), types.NamespacedName{Name: instance.Name, Namespace: instance.Namespace}, updated))
+	assert.Equal(t, rcvb2.RedisClusterFailed, updated.Status.State)
+	assert.Equal(t, "RedisCluster health check failed", updated.Status.Reason)
+}
+
+func TestReconcileSkipsDynamicConfigAfterHealthFailure(t *testing.T) {
+	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "absent"))
+	nodesReply := strings.Join([]string{
+		"id-1 127.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383",
+		"id-2 127.0.0.1:6379@16379 slave id-1 0 0 2 connected",
+	}, "\n")
+	infoReply := "cluster_state:fail\r\ncluster_slots_assigned:10923\r\ncluster_slots_ok:10923\r\ncluster_slots_fail:5461\r\n"
+	host, port := startFakeClusterRESPServer(t, nodesReply, infoReply, "id-1")
+
+	instance := newReadyReconcileCluster(1, 1, port)
+	pods := makeReadyClusterPods(instance.Namespace, instance.Name, host, 1, 1)
+	r, cl, dynamicCalled := newFullReconcileTestReconciler(t, instance, 1, 16384, pods)
+
+	result, err := r.Reconcile(t.Context(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Name: instance.Name, Namespace: instance.Namespace},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 10*time.Second, result.RequeueAfter)
+	assert.False(t, *dynamicCalled)
+
+	updated := &rcvb2.RedisCluster{}
+	require.NoError(t, cl.Get(t.Context(), types.NamespacedName{Name: instance.Name, Namespace: instance.Namespace}, updated))
+	assert.Equal(t, rcvb2.RedisClusterFailed, updated.Status.State)
+	assert.Equal(t, "RedisCluster health check failed", updated.Status.Reason)
+}
+
+func newReadyReconcileCluster(leaders, followers int32, port int) *rcvb2.RedisCluster {
+	return &rcvb2.RedisCluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "example",
+			Namespace:  "default",
+			UID:        "cluster-uid",
+			Finalizers: []string{RedisClusterFinalizer},
+		},
+		Spec: rcvb2.RedisClusterSpec{
+			ClusterSize: ptr.To(leaders),
+			Port:        ptr.To(port),
+			RedisFollower: rcvb2.RedisFollower{
+				RedisFollower: commonapi.RedisFollower{Replicas: ptr.To(followers)},
+			},
+		},
+		Status: rcvb2.RedisClusterStatus{
+			State:                 rcvb2.RedisClusterReady,
+			Reason:                rcvb2.ReadyClusterReason,
+			ReadyLeaderReplicas:   leaders,
+			ReadyFollowerReplicas: followers,
+		},
+	}
+}
+
+func makeReadyClusterPods(namespace, name, ip string, leaders, followers int32) []runtime.Object {
+	var pods []runtime.Object
+	for i := range leaders {
+		pods = append(pods, &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("%s-leader-%d", name, i), Namespace: namespace},
+			Status:     corev1.PodStatus{PodIP: ip},
+		})
+	}
+	for i := range followers {
+		pods = append(pods, &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("%s-follower-%d", name, i), Namespace: namespace},
+			Status:     corev1.PodStatus{PodIP: ip},
+		})
+	}
+	return pods
+}
+
+func newFullReconcileTestReconciler(t *testing.T, instance *rcvb2.RedisCluster, replicas int32, slots int, pods []runtime.Object) (*Reconciler, client.Client, *bool) {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	require.NoError(t, rcvb2.AddToScheme(scheme))
+
+	cl := clientfake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(instance).
+		WithObjects(instance).
+		Build()
+	dynamicCalled := false
+	r := &Reconciler{
+		Client:      cl,
+		StatefulSet: &fakeStatefulSet{replicas: replicas, ready: true},
+		K8sClient:   k8sfake.NewSimpleClientset(pods...),
+		Checker:     &fakeChecker{slotsAssigned: slots},
+		Recorder:    record.NewFakeRecorder(10),
+		setDynamicConfig: func(context.Context, kubernetes.Interface, *rcvb2.RedisCluster) error {
+			dynamicCalled = true
+			return nil
+		},
+	}
+	return r, cl, &dynamicCalled
+}
+
+func startFakeClusterRESPServer(t *testing.T, nodesReply, infoReply, myID string) (string, int) {
+	t.Helper()
+	var lc net.ListenConfig
+	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	var mu sync.Mutex
+	var conns []net.Conn
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, conn)
+			mu.Unlock()
+			wg.Add(1)
+			go func(c net.Conn) {
+				defer wg.Done()
+				serveFakeClusterRESPConn(c, nodesReply, infoReply, myID)
+			}(conn)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		mu.Lock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		mu.Unlock()
+		wg.Wait()
+	})
+	host, portStr, err := net.SplitHostPort(ln.Addr().String())
+	require.NoError(t, err)
+	port, err := strconv.Atoi(portStr)
+	require.NoError(t, err)
+	return host, port
+}
+
+func serveFakeClusterRESPConn(conn net.Conn, nodesReply, infoReply, myID string) {
+	defer func() { _ = conn.Close() }()
+	reader := bufio.NewReader(conn)
+	for {
+		args, err := readTestRESPCommand(reader)
+		if err != nil {
+			return
+		}
+		reply := fakeClusterRESPReply(args, nodesReply, infoReply, myID)
+		if _, err := io.WriteString(conn, reply); err != nil {
+			return
+		}
+	}
+}
+
+func fakeClusterRESPReply(args []string, nodesReply, infoReply, myID string) string {
+	if len(args) == 0 {
+		return "-ERR empty command\r\n"
+	}
+	switch strings.ToUpper(args[0]) {
+	case "HELLO":
+		return "%1\r\n$5\r\nproto\r\n:3\r\n"
+	case "CLIENT":
+		return "+OK\r\n"
+	case "PING":
+		return "+PONG\r\n"
+	case "INFO":
+		const linkUp = "master_link_status:up\r\n"
+		return fmt.Sprintf("$%d\r\n%s\r\n", len(linkUp), linkUp)
+	case "CLUSTER":
+		if len(args) > 1 {
+			return fakeClusterSubcommandReply(strings.ToUpper(args[1]), nodesReply, infoReply, myID)
+		}
+	}
+	return "-ERR unknown command\r\n"
+}
+
+func fakeClusterSubcommandReply(sub, nodesReply, infoReply, myID string) string {
+	switch sub {
+	case "NODES":
+		return fmt.Sprintf("$%d\r\n%s\r\n", len(nodesReply), nodesReply)
+	case "INFO":
+		return fmt.Sprintf("$%d\r\n%s\r\n", len(infoReply), infoReply)
+	case "MYID":
+		return fmt.Sprintf("$%d\r\n%s\r\n", len(myID), myID)
+	case "SLOTS":
+		return fmt.Sprintf("*1\r\n*3\r\n:0\r\n:16383\r\n*3\r\n$9\r\n127.0.0.1\r\n:6379\r\n$%d\r\n%s\r\n", len(myID), myID)
+	default:
+		return "-ERR unknown command\r\n"
+	}
+}
+
+func readTestRESPCommand(r *bufio.Reader) ([]string, error) {
+	line, err := r.ReadString('\n')
+	if err != nil {
+		return nil, err
+	}
+	line = strings.TrimSuffix(line, "\r\n")
+	if !strings.HasPrefix(line, "*") {
+		return nil, fmt.Errorf("unexpected RESP prefix %q", line)
+	}
+	argc, err := strconv.Atoi(line[1:])
+	if err != nil {
+		return nil, err
+	}
+	args := make([]string, 0, argc)
+	for range argc {
+		hdr, err := r.ReadString('\n')
+		if err != nil {
+			return nil, err
+		}
+		n, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(hdr, "$"), "\r\n"))
+		if err != nil {
+			return nil, err
+		}
+		buf := make([]byte, n+2)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return nil, err
+		}
+		args = append(args, string(buf[:n]))
+	}
+	return args, nil
 }
