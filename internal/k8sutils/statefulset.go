@@ -547,13 +547,8 @@ func generateContainerDef(name string, containerParams containerParameters, clus
 	}
 
 	if features.Enabled(features.GenerateConfigInInitContainer) {
-		if sentinelCntr {
-			redis.Command = []string{"redis-sentinel"}
-			redis.Args = []string{"/etc/redis/sentinel.conf"}
-		} else {
-			redis.Command = []string{"redis-server"}
-			redis.Args = []string{"/etc/redis/redis.conf"}
-		}
+		cfg := initConfigFor(containerParams.Role)
+		redis.Command, redis.Args = cfg.Command, cfg.Args
 	}
 
 	setPreStopHook(&redis, containerParams)
@@ -1010,9 +1005,8 @@ func configInitContainer(role, name string, securityContext *corev1.SecurityCont
 		ptr.Deref(containerParams.AdditionalEnvVariable, []corev1.EnvVar{})...,
 	)
 
-	mounts := []corev1.VolumeMount{
-		generateConfigVolumeMount(common.VolumeNameConfig),
-	}
+	container := initConfigFor(role).InitContainer
+	mounts := container.VolumeMounts
 	if externalConfig != nil {
 		mounts = append(mounts, externalConfigMount)
 	}
@@ -1029,20 +1023,61 @@ func configInitContainer(role, name string, securityContext *corev1.SecurityCont
 		envVars = append(envVars, corev1.EnvVar{Name: consts.ENV_KEY_AOF_DATA_ROOT, Value: aofDataRoot})
 	}
 
-	args := []string{"bootstrap"}
+	container.Resources = ptr.Deref(containerParams.Resources, corev1.ResourceRequirements{})
+	container.SecurityContext = securityContext
+	container.Env = getEnvironmentVariables(containerParams, clusterVersion, envVars)
+	container.VolumeMounts = mounts
+	return container
+}
+
+// InitConfig is what a pod needs to start its server from a configuration
+// file that an init container renders, instead of through the image
+// entrypoint.
+type InitConfig struct {
+	// InitContainer renders the file into Volume. The caller adds what its
+	// pod needs beyond that: the environment the file is rendered from,
+	// further mounts, resources and the security context.
+	InitContainer corev1.Container
+	// Volume is the emptyDir that holds the file, and VolumeMount mounts it
+	// in the server container.
+	Volume      corev1.Volume
+	VolumeMount corev1.VolumeMount
+	// Command and Args start the server from the file.
+	Command []string
+	Args    []string
+}
+
+// SentinelInitConfig returns the InitConfig of a Sentinel pod.
+func SentinelInitConfig() InitConfig {
+	return newInitConfig("redis-sentinel", "sentinel.conf", "--sentinel")
+}
+
+func redisInitConfig() InitConfig {
+	return newInitConfig("redis-server", "redis.conf")
+}
+
+func initConfigFor(role string) InitConfig {
 	if role == "sentinel" {
-		args = append(args, "--sentinel")
+		return SentinelInitConfig()
 	}
-	return corev1.Container{
-		Args:            args,
-		Resources:       ptr.Deref(containerParams.Resources, corev1.ResourceRequirements{}),
-		Name:            "init-config",
-		Image:           envs.GetInitContainerImage(),
-		ImagePullPolicy: corev1.PullIfNotPresent,
-		Command:         []string{"/operator", "agent"},
-		SecurityContext: securityContext,
-		Env:             getEnvironmentVariables(containerParams, clusterVersion, envVars),
-		VolumeMounts:    mounts,
+	return redisInitConfig()
+}
+
+func newInitConfig(server, file string, bootstrapFlags ...string) InitConfig {
+	mount := generateConfigVolumeMount(common.VolumeNameConfig)
+	return InitConfig{
+		InitContainer: corev1.Container{
+			Name:            "init-config",
+			Image:           envs.GetInitContainerImage(),
+			ImagePullPolicy: corev1.PullIfNotPresent,
+			Command:         []string{"/operator", "agent"},
+			Args:            append([]string{"bootstrap"}, bootstrapFlags...),
+			VolumeMounts:    []corev1.VolumeMount{mount},
+		},
+		Volume:      generateConfigVolume(common.VolumeNameConfig),
+		VolumeMount: mount,
+		Command:     []string{server},
+		Args:        []string{path.Join(mount.MountPath, file)},
 	}
 }
 
