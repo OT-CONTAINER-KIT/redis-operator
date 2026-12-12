@@ -25,7 +25,9 @@ import (
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	client "sigs.k8s.io/controller-runtime/pkg/client"
 	clientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 type fakeChecker struct {
@@ -387,4 +389,154 @@ func TestReconcileKeepsWorkloadUntilRetirementCompletes(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A RedisCluster that is already Ready must still be verified against the
+// cluster itself: the readiness counters come from the StatefulSets, so they
+// stay at the desired values even when the cluster has lost a shard (issue
+// #1985).
+func TestReconcileReadyStatusRechecksHealthAfterReady(t *testing.T) {
+	tests := []readyStatusCase{
+		{
+			name:        "unhealthy cluster leaves Ready",
+			state:       rcvb2.RedisClusterReady,
+			healthy:     false,
+			counts:      true,
+			wantState:   rcvb2.RedisClusterFailed,
+			wantReason:  "RedisCluster health check failed",
+			wantChecked: true,
+		},
+		{
+			name:        "healthy cluster stays Ready",
+			state:       rcvb2.RedisClusterReady,
+			healthy:     true,
+			counts:      true,
+			wantState:   rcvb2.RedisClusterReady,
+			wantReason:  rcvb2.ReadyClusterReason,
+			wantChecked: true,
+		},
+		{
+			name:        "unhealthy cluster keeps a non-ready state",
+			state:       rcvb2.RedisClusterBootstrap,
+			healthy:     false,
+			counts:      true,
+			wantState:   rcvb2.RedisClusterBootstrap,
+			wantChecked: true,
+		},
+		{
+			name:        "not ready replicas short-circuit before the health check",
+			state:       rcvb2.RedisClusterReady,
+			healthy:     false,
+			counts:      false,
+			wantState:   rcvb2.RedisClusterReady,
+			wantReason:  rcvb2.ReadyClusterReason,
+			wantChecked: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			runReadyStatusCase(t, tt)
+		})
+	}
+}
+
+type readyStatusCase struct {
+	name        string
+	state       rcvb2.RedisClusterState
+	healthy     bool
+	counts      bool
+	wantState   rcvb2.RedisClusterState
+	wantReason  string
+	wantChecked bool
+}
+
+func runReadyStatusCase(t *testing.T, tt readyStatusCase) {
+	t.Helper()
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, rcvb2.AddToScheme(scheme))
+
+	instance := &rcvb2.RedisCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "cache", Namespace: "default"},
+		Spec: rcvb2.RedisClusterSpec{
+			ClusterSize:   ptr.To(int32(3)),
+			RedisFollower: rcvb2.RedisFollower{RedisFollower: commonapi.RedisFollower{Replicas: ptr.To(int32(3))}},
+		},
+		Status: rcvb2.RedisClusterStatus{
+			State:                 tt.state,
+			Reason:                rcvb2.ReadyClusterReason,
+			ReadyLeaderReplicas:   3,
+			ReadyFollowerReplicas: 3,
+		},
+	}
+	if !tt.counts {
+		instance.Status.ReadyFollowerReplicas = 2
+	}
+	client := clientfake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(instance).
+		WithObjects(instance).
+		Build()
+	checked := false
+	r := &Reconciler{
+		Client:    client,
+		K8sClient: k8sfake.NewSimpleClientset(),
+		healthCheck: func(context.Context, kubernetes.Interface, *rcvb2.RedisCluster) bool {
+			checked = true
+			return tt.healthy
+		},
+	}
+
+	result, err := r.reconcileReadyStatus(t.Context(), instance)
+	require.NoError(t, err)
+	require.True(t, result.IsZero())
+	assert.Equal(t, tt.wantChecked, checked)
+
+	updated := &rcvb2.RedisCluster{}
+	require.NoError(t, client.Get(t.Context(), types.NamespacedName{Name: instance.Name, Namespace: instance.Namespace}, updated))
+	assert.Equal(t, tt.wantState, updated.Status.State)
+	if tt.wantReason != "" {
+		assert.Equal(t, tt.wantReason, updated.Status.Reason)
+	}
+}
+
+// The health check must not turn into a status write loop once the cluster is
+// already reported as Failed for the same reason.
+func TestReconcileReadyStatusDoesNotRewriteUnchangedFailedStatus(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, rcvb2.AddToScheme(scheme))
+
+	instance := &rcvb2.RedisCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "cache", Namespace: "default"},
+		Spec: rcvb2.RedisClusterSpec{
+			ClusterSize: ptr.To(int32(3)),
+		},
+		Status: rcvb2.RedisClusterStatus{
+			State:               rcvb2.RedisClusterFailed,
+			Reason:              "RedisCluster health check failed",
+			ReadyLeaderReplicas: 3,
+		},
+	}
+	unexpectedWrite := errors.New("unchanged status must not be written")
+	client := clientfake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(instance).
+		WithObjects(instance).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceUpdate: func(context.Context, client.Client, string, client.Object, ...client.SubResourceUpdateOption) error {
+				return unexpectedWrite
+			},
+		}).
+		Build()
+	r := &Reconciler{
+		Client:    client,
+		K8sClient: k8sfake.NewSimpleClientset(),
+		healthCheck: func(context.Context, kubernetes.Interface, *rcvb2.RedisCluster) bool {
+			return false
+		},
+	}
+
+	result, err := r.reconcileReadyStatus(t.Context(), instance)
+	require.NoError(t, err)
+	require.True(t, result.IsZero())
 }

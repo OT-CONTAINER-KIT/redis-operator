@@ -58,6 +58,7 @@ type Reconciler struct {
 	retireLeaders, retireFollowers retireClusterPods
 	probeTopology                  func(context.Context, kubernetes.Interface, *rcvb2.RedisCluster) (bool, error)
 	repairNodes                    func(context.Context, kubernetes.Interface, *rcvb2.RedisCluster) error
+	healthCheck                    func(context.Context, kubernetes.Interface, *rcvb2.RedisCluster) bool
 }
 
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {

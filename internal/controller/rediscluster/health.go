@@ -91,15 +91,39 @@ func (r *Reconciler) repairDisconnectedNodes(ctx context.Context, instance *rcvb
 	return repair(ctx, r.K8sClient, instance)
 }
 
+// clusterHealthy reports whether the Redis cluster itself is healthy. A nil
+// healthCheck means k8sutils.RedisClusterStatusHealth; tests override it.
+func (r *Reconciler) clusterHealthy(ctx context.Context, instance *rcvb2.RedisCluster) bool {
+	if r.healthCheck != nil {
+		return r.healthCheck(ctx, r.K8sClient, instance)
+	}
+	return k8sutils.RedisClusterStatusHealth(ctx, r.K8sClient, instance)
+}
+
 func (r *Reconciler) reconcileReadyStatus(ctx context.Context, instance *rcvb2.RedisCluster) (ctrl.Result, error) {
-	if !readyCountsMatch(instance) || instance.Status.State == rcvb2.RedisClusterReady {
+	if !readyCountsMatch(instance) {
 		return intctrlutil.Reconciled()
 	}
-	monitoring.RedisClusterHealthy.WithLabelValues(instance.Namespace, instance.Name).Set(0)
-	if !k8sutils.RedisClusterStatusHealth(ctx, r.K8sClient, instance) {
-		return intctrlutil.Reconciled()
+	// The readiness counters come from the StatefulSets, so they stay at the
+	// desired values even when the cluster has lost a shard. Re-check the
+	// cluster itself on every reconcile, not only on the transition into Ready,
+	// and leave Ready when the topology is broken (issue #1985).
+	if !r.clusterHealthy(ctx, instance) {
+		monitoring.RedisClusterHealthy.WithLabelValues(instance.Namespace, instance.Name).Set(0)
+		if instance.Status.State != rcvb2.RedisClusterReady {
+			return intctrlutil.Reconciled()
+		}
+		return r.updateStatus(ctx, instance, rcvb2.RedisClusterStatus{
+			State:                 rcvb2.RedisClusterFailed,
+			Reason:                "RedisCluster health check failed",
+			ReadyLeaderReplicas:   instance.Spec.GetReplicaCounts("leader"),
+			ReadyFollowerReplicas: instance.Spec.GetReplicaCounts("follower"),
+		})
 	}
 	monitoring.RedisClusterHealthy.WithLabelValues(instance.Namespace, instance.Name).Set(1)
+	if instance.Status.State == rcvb2.RedisClusterReady {
+		return intctrlutil.Reconciled()
+	}
 	if err := r.applyDynamicConfig(ctx, instance); err != nil {
 		log.FromContext(ctx).Error(err, "Failed to set dynamic config")
 		return intctrlutil.RequeueE(ctx, err, "failed to set dynamic config")
