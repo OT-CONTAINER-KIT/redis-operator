@@ -44,6 +44,25 @@ $ helm install redis ot-helm/redis-cluster --namespace ot-operators \
   --set redisCluster.redisSecret.secretKey=password
 ```
 
+Password configuration for Redis replication:
+
+```shell
+$ helm install redis-replication ot-helm/redis-replication --namespace ot-operators \
+  --set redisReplication.redisSecret.secretName=redis-secret \
+  --set redisReplication.redisSecret.secretKey=password
+```
+
+When using the separate `redis-sentinel` chart, also configure the password that Sentinel uses to authenticate to the monitored replication:
+
+```shell
+$ helm install redis-sentinel ot-helm/redis-sentinel --namespace ot-operators \
+  --set redisSentinelConfig.redisReplicationName=redis-replication \
+  --set redisSentinelConfig.redisReplicationPassword.secretName=redis-secret \
+  --set redisSentinelConfig.redisReplicationPassword.secretKey=password
+```
+
+`redisSentinelConfig.redisReplicationPassword` only configures Sentinel's connection to Redis; it does not enable authentication on the Redis pods. The replication itself must also use `redisReplication.redisSecret`. The separate `redisSentinel.redisSecret` value protects the Sentinel API and is not the Redis server password. For the embedded Sentinel in the `redis-replication` chart, `sentinel.redisSecret` likewise protects Sentinel while `redisReplication.redisSecret` remains the Redis password.
+
 Once the password configuration is applied to the redis setup, we can perform the validation using the combination of `kubectl` and `redis-cli`.
 
 ```shell
