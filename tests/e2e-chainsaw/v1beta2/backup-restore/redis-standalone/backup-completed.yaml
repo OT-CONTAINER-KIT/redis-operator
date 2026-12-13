@@ -1,0 +1,8 @@
+---
+apiVersion: redis.redis.opstreelabs.in/v1alpha1
+kind: RedisBackup
+metadata:
+  name: standalone-backup
+status:
+  phase: Completed
+  (starts_with(backupLocation || '','s3://redis-backups/backups/redis-standalone/standalone-backup-')): true

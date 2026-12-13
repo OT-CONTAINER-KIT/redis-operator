@@ -1,0 +1,89 @@
+---
+# An in-namespace S3 endpoint for the backup-restore tests. The operator calls
+# it by FQDN (minio.<namespace>.svc), so each test gets its own bucket.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: minio
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: minio
+  template:
+    metadata:
+      labels:
+        app: minio
+    spec:
+      containers:
+        - name: minio
+          image: bitnamilegacy/minio:2025.4.22
+          imagePullPolicy: IfNotPresent
+          command: [/opt/bitnami/minio/bin/minio, server, /data]
+          env:
+            - name: HOME
+              value: /tmp
+            - name: MINIO_ROOT_USER
+              value: minioadmin
+            - name: MINIO_ROOT_PASSWORD
+              value: minioadmin123
+          ports:
+            - containerPort: 9000
+          readinessProbe:
+            httpGet:
+              path: /minio/health/ready
+              port: 9000
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: minio
+spec:
+  selector:
+    app: minio
+  ports:
+    - port: 9000
+      targetPort: 9000
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: create-bucket
+spec:
+  backoffLimit: 20
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: mc
+          image: bitnamilegacy/minio:2025.4.22
+          imagePullPolicy: IfNotPresent
+          command: [mc, mb, --ignore-existing, local/redis-backups]
+          env:
+            - name: HOME
+              value: /tmp
+            - name: MC_HOST_local
+              value: http://minioadmin:minioadmin123@minio:9000
+---
+# mc client the test scripts exec into to inspect the bucket.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: mc
+spec:
+  containers:
+    - name: mc
+      image: bitnamilegacy/minio:2025.4.22
+      imagePullPolicy: IfNotPresent
+      command: [sleep, infinity]
+      env:
+        - name: HOME
+          value: /tmp
+        - name: MC_HOST_local
+          value: http://minioadmin:minioadmin123@minio:9000
