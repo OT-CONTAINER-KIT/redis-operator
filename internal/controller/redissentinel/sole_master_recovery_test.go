@@ -18,7 +18,31 @@ import (
 )
 
 func TestReconcileSentinelRepairsMonitoringWithSoleMasterZeroSlaves(t *testing.T) {
-	const masterIP = "10.0.0.21"
+	for _, tc := range []struct {
+		name          string
+		keysByHost    map[string]int64
+		retry         time.Duration
+		wantMonitored []string
+	}{
+		{"every pod is empty", nil, 30 * time.Second, []string{soleMasterIP}},
+		{"the master holds the data", map[string]int64{soleMasterIP: 100}, 30 * time.Second, []string{soleMasterIP}},
+		// The Sentinels keep the replicas they know, so they can still fail over.
+		{"the master restarted empty and a replica holds the data", map[string]int64{"10.0.0.22": 100}, 10 * time.Second, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, c, healer := reconcileSentinelWithSoleMaster(t, tc.keysByHost)
+			require.Equal(t, tc.retry, result)
+			require.Equal(t, 1, c.fallbackProbes)
+			require.Equal(t, tc.wantMonitored, healer.monitoredMasters)
+		})
+	}
+}
+
+const soleMasterIP = "10.0.0.21"
+
+func reconcileSentinelWithSoleMaster(t *testing.T, keysByHost map[string]int64) (time.Duration, *electionClient, *fakeHealer) {
+	t.Helper()
+	const masterIP = soleMasterIP
 	healer := &fakeHealer{}
 	r, rs := failoverInProgressSentinelReconciler(t, nil, healer)
 
@@ -28,7 +52,8 @@ func TestReconcileSentinelRepairsMonitoringWithSoleMasterZeroSlaves(t *testing.T
 			"10.0.1.11": "10.0.0.9",
 			"10.0.1.12": "10.0.0.9",
 		},
-		redisIP: masterIP,
+		redisIP:    masterIP,
+		keysByHost: keysByHost,
 	}
 
 	redisLabels := map[string]string{"app": rs.Spec.RedisSentinelConfig.RedisReplicationName}
@@ -60,7 +85,5 @@ func TestReconcileSentinelRepairsMonitoringWithSoleMasterZeroSlaves(t *testing.T
 
 	result, err := r.reconcileSentinel(context.Background(), rs)
 	require.NoError(t, err)
-	require.Equal(t, 30*time.Second, result.RequeueAfter)
-	require.Equal(t, 1, c.fallbackProbes)
-	require.Equal(t, []string{masterIP}, healer.monitoredMasters)
+	return result.RequeueAfter, c, healer
 }

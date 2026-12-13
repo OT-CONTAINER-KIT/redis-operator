@@ -225,6 +225,7 @@ func TestReconcileSentinelDefersWhenElectedMasterProbeTimesOut(t *testing.T) {
 }
 
 type electionClient struct {
+	keysByHost     map[string]int64
 	reports        map[string]string
 	redisIP        string
 	fallbackProbes int
@@ -254,6 +255,10 @@ func (s *electionService) IsMaster(context.Context) (bool, error) {
 func (s *electionService) GetAttachedReplicaCount(context.Context) (int, error) {
 	s.client.fallbackProbes++
 	return 0, nil
+}
+
+func (s *electionService) GetKeyCount(context.Context) (int64, error) {
+	return s.client.keysByHost[s.host], nil
 }
 
 func TestReconcileSentinelRepairsMonitoring(t *testing.T) {
