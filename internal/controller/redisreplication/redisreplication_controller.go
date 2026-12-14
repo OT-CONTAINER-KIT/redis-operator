@@ -18,6 +18,7 @@ import (
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/k8sutils"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/monitoring"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
@@ -90,6 +91,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 type replicationRound struct {
 	observation           *redishealer.SentinelObservation
 	demotionPending       bool
+	rollingUpdate         bool
 	retiredSentinelMaster bool
 	recheck               func(bool) (*redishealer.SentinelObservation, error)
 	masterToMonitor       string
@@ -114,6 +116,9 @@ func (r *Reconciler) reconcileReplication(ctx context.Context, instance *rrvb2.R
 	}
 	if round.demotionPending {
 		return intctrlutil.RequeueAfter(ctx, 5*time.Second, "waiting for Sentinel to demote returning masters")
+	}
+	if round.rollingUpdate {
+		return intctrlutil.RequeueAfter(ctx, rollingUpdateRequeueInterval, "rechecking Redis replication during rolling update")
 	}
 	return result, nil
 }
@@ -247,6 +252,10 @@ const (
 	// retried, e.g. when the master was reached at the old address of a pod
 	// being recreated. The replicas stay detached until it succeeds.
 	replicationLinkRetryInterval = 10 * time.Second
+	// rollingUpdateRequeueInterval is how often the controller rechecks
+	// replication during a StatefulSet RollingUpdate so restarted pods are
+	// reattached before Kubernetes advances to the next pod.
+	rollingUpdateRequeueInterval = 5 * time.Second
 	// emptyMasterRetryInterval is how often an empty master the operator
 	// refuses to replicate from is checked again: that takes a manual fix.
 	emptyMasterRetryInterval = 60 * time.Second
@@ -333,7 +342,7 @@ func (r *Reconciler) resolveMultiMaster(ctx context.Context, instance *rrvb2.Red
 }
 
 func canEvaluateRetiredAddress(topology k8sutils.RedisReplicationTopology, obs *redishealer.SentinelObservation) bool {
-	return topology.Complete() && obs != nil && obs.ElectedHost != "" && !obs.Pending() && !obs.Incomplete && !obs.ElectionDisputed()
+	return topology.Complete() && hasVerifiedSentinelElection(obs)
 }
 
 func (r *Reconciler) sentinelMonitorsRetiredAddress(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, obs *redishealer.SentinelObservation) (bool, error) {
@@ -574,9 +583,15 @@ func (r *Reconciler) reconcileRedisLinks(ctx context.Context, instance *rrvb2.Re
 	if obs.Pending() {
 		return intctrlutil.RequeueAfter(ctx, 5*time.Second, "waiting for sentinel failover or consensus")
 	}
-	if sts := r.unreadyStatefulSet(ctx, instance, obs); sts != "" {
-		return intctrlutil.RequeueAfter(ctx, 30*time.Second, "waiting for statefulset to be ready", "statefulset", sts)
+	sts, rolling := r.unreadyStatefulSet(ctx, instance, obs)
+	if sts != "" {
+		delay := 30 * time.Second
+		if rolling {
+			delay = rollingUpdateRequeueInterval
+		}
+		return intctrlutil.RequeueAfter(ctx, delay, "waiting for statefulset to be ready", "statefulset", sts)
 	}
+	round.rollingUpdate = rolling
 	if len(instance.Spec.GetRedisDynamicConfig()) > 0 && r.IsStatefulSetReady(ctx, instance.Namespace, instance.RedisStatefulSet()) {
 		if err := k8sutils.SetRedisReplicationDynamicConfig(ctx, r.K8sClient, instance); err != nil {
 			return intctrlutil.RequeueE(ctx, err, "failed to set dynamic config")
@@ -590,18 +605,132 @@ func (r *Reconciler) reconcileRedisLinks(ctx context.Context, instance *rrvb2.Re
 	return r.reconcileReplicationTopology(ctx, instance, topology, round)
 }
 
-func (r *Reconciler) unreadyStatefulSet(ctx context.Context, instance *rrvb2.RedisReplication, obs *redishealer.SentinelObservation) string {
+type statefulSetRolloutState int
+
+const (
+	statefulSetReady statefulSetRolloutState = iota
+	statefulSetUnready
+	statefulSetRollingPodsUnready
+	statefulSetRollingPodsReady
+)
+
+func (s statefulSetRolloutState) isRolling() bool {
+	return s == statefulSetRollingPodsUnready || s == statefulSetRollingPodsReady
+}
+
+func hasVerifiedSentinelElection(obs *redishealer.SentinelObservation) bool {
+	return obs != nil && obs.ElectedHost != "" && !obs.Pending() && !obs.Incomplete && !obs.ElectionDisputed()
+}
+
+func (r *Reconciler) unreadyStatefulSet(ctx context.Context, instance *rrvb2.RedisReplication, obs *redishealer.SentinelObservation) (string, bool) {
 	if !instance.EnableSentinel() {
-		return ""
+		return "", r.statefulSetRolloutState(ctx, instance.Namespace, instance.RedisStatefulSet()).isRolling()
 	}
-	partialQuorum := obs != nil && obs.Incomplete && obs.ElectedHost != ""
-	if !partialQuorum && !r.isSentinelStatefulSetReady(ctx, instance) {
-		return instance.SentinelStatefulSet()
+	verified := hasVerifiedSentinelElection(obs)
+	sentinelUnready, sentinelRolling := r.checkSentinelStatefulSet(ctx, instance, obs, verified)
+	if sentinelUnready {
+		return instance.SentinelStatefulSet(), sentinelRolling
 	}
-	if name := instance.RedisStatefulSet(); !r.IsStatefulSetReady(ctx, instance.Namespace, name) {
-		return name
+	state := r.statefulSetRolloutState(ctx, instance.Namespace, instance.RedisStatefulSet())
+	if state == statefulSetReady || (verified && state == statefulSetRollingPodsReady) {
+		return "", sentinelRolling || state.isRolling()
 	}
-	return ""
+	return instance.RedisStatefulSet(), state.isRolling()
+}
+
+func (r *Reconciler) checkSentinelStatefulSet(ctx context.Context, instance *rrvb2.RedisReplication, obs *redishealer.SentinelObservation, verified bool) (unready, rolling bool) {
+	if obs != nil && obs.Incomplete && obs.ElectedHost != "" {
+		return false, false
+	}
+	state := r.statefulSetRolloutState(ctx, instance.Namespace, instance.SentinelStatefulSet())
+	if state == statefulSetReady {
+		return false, false
+	}
+	if verified && state == statefulSetRollingPodsReady {
+		return false, true
+	}
+	return true, state.isRolling()
+}
+
+func (r *Reconciler) statefulSetRolloutState(ctx context.Context, namespace, name string) statefulSetRolloutState {
+	if r.StatefulSet != nil && r.IsStatefulSetReady(ctx, namespace, name) {
+		return statefulSetReady
+	}
+	if r.K8sClient == nil {
+		return statefulSetUnready
+	}
+	sts, err := r.K8sClient.AppsV1().StatefulSets(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return statefulSetUnready
+	}
+	if isStatefulSetObjectReady(sts) {
+		return statefulSetReady
+	}
+	state := classifyStatefulSetRollout(sts)
+	if state == statefulSetRollingPodsReady && !r.allStatefulSetPodsActive(ctx, sts) {
+		return statefulSetRollingPodsUnready
+	}
+	return state
+}
+
+func isStatefulSetObjectReady(sts *appsv1.StatefulSet) bool {
+	if !statefulset.IsReady(sts) {
+		return false
+	}
+	if sts.Spec.UpdateStrategy.Type == appsv1.OnDeleteStatefulSetStrategyType {
+		return sts.Status.Replicas == ptr.Deref(sts.Spec.Replicas, 1)
+	}
+	return true
+}
+
+func (r *Reconciler) allStatefulSetPodsActive(ctx context.Context, sts *appsv1.StatefulSet) bool {
+	pods, err := redishealer.PodsOfStatefulSet(ctx, r.K8sClient, sts.Namespace, sts.Name)
+	if err != nil || len(pods) != int(ptr.Deref(sts.Spec.Replicas, 1)) {
+		return false
+	}
+	for i := range pods {
+		if pods[i].DeletionTimestamp != nil || !k8sutils.IsRedisPodProbeable(&pods[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func classifyStatefulSetRollout(sts *appsv1.StatefulSet) statefulSetRolloutState {
+	if sts == nil || sts.Spec.UpdateStrategy.Type == appsv1.OnDeleteStatefulSetStrategyType {
+		return statefulSetUnready
+	}
+	replicas := ptr.Deref(sts.Spec.Replicas, 1)
+	if replicas <= 0 {
+		return statefulSetUnready
+	}
+	if sts.Status.ObservedGeneration != sts.Generation {
+		if sts.Generation > 1 && sts.Status.CurrentRevision != "" {
+			return statefulSetRollingPodsUnready
+		}
+		return statefulSetUnready
+	}
+	if !rollingUpdateRevisionPending(sts, replicas) {
+		return statefulSetUnready
+	}
+	if sts.Status.Replicas == replicas && sts.Status.ReadyReplicas == replicas {
+		return statefulSetRollingPodsReady
+	}
+	return statefulSetRollingPodsUnready
+}
+
+func rollingUpdateRevisionPending(sts *appsv1.StatefulSet, replicas int32) bool {
+	if sts.Status.CurrentRevision == "" || sts.Status.UpdateRevision == "" || sts.Status.CurrentRevision == sts.Status.UpdateRevision {
+		return false
+	}
+	var partition int32
+	if rolling := sts.Spec.UpdateStrategy.RollingUpdate; rolling != nil {
+		partition = ptr.Deref(rolling.Partition, 0)
+	}
+	if partition > 0 {
+		return sts.Status.UpdatedReplicas < max(replicas-partition, 0)
+	}
+	return true
 }
 
 func (r *Reconciler) reconcileReplicationTopology(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, round *replicationRound) (ctrl.Result, error) {

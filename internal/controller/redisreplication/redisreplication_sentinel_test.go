@@ -1056,10 +1056,13 @@ func TestUnreadyStatefulSetOnDeleteSentinel(t *testing.T) {
 	r := &Reconciler{K8sClient: clientset, StatefulSet: k8sutils.NewStatefulSetService(clientset)}
 
 	// Partial manual replacement blocks until all Sentinel pods are replaced.
-	assert.Equal(t, inst.SentinelStatefulSet(), r.unreadyStatefulSet(context.Background(), inst, nil))
+	unready, rolling := r.unreadyStatefulSet(context.Background(), inst, nil)
+	assert.Equal(t, inst.SentinelStatefulSet(), unready)
+	assert.False(t, rolling)
 	res, err := r.reconcileRedisLinks(context.Background(), inst, &replicationRound{})
 	require.NoError(t, err)
 	assert.True(t, res.Requeue)
+	assert.Equal(t, 30*time.Second, res.RequeueAfter)
 
 	// Completed manual replacement keeps CurrentRevision behind UpdateRevision on Kubernetes,
 	// yet all replicas are updated and ready so reconciliation must proceed.
@@ -1067,7 +1070,9 @@ func TestUnreadyStatefulSetOnDeleteSentinel(t *testing.T) {
 	_, err = clientset.AppsV1().StatefulSets(inst.Namespace).UpdateStatus(context.Background(), sentinelSTS, metav1.UpdateOptions{})
 	require.NoError(t, err)
 
-	assert.Empty(t, r.unreadyStatefulSet(context.Background(), inst, nil))
+	unready, rolling = r.unreadyStatefulSet(context.Background(), inst, nil)
+	assert.Empty(t, unready)
+	assert.False(t, rolling)
 }
 
 func TestReconcileEmbeddedSentinelLabelChanges(t *testing.T) {
