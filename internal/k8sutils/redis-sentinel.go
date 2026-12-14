@@ -211,7 +211,8 @@ func generateRedisSentinelContainerParams(ctx context.Context, client kubernetes
 // handler, the default probe also requires the master group to resolve to a
 // real address, so a Sentinel still at the 0.0.0.0 bootstrap address stays out
 // of the Service and the PodDisruptionBudget. The operator configures Sentinels
-// whether they are ready or not, so this does not block bootstrap. Liveness
+// whether they are ready or not, including while later pods of an OrderedReady
+// StatefulSet do not exist yet, so this does not block bootstrap. Liveness
 // keeps the PING probe: an unconfigured Sentinel is not restarted.
 func sentinelReadinessProbe(cr *rsvb2.RedisSentinel, probe *corev1.Probe) *corev1.Probe {
 	if cr.Spec.RedisSentinelConfig == nil || (probe != nil && probeHasHandler(probe)) {
