@@ -106,3 +106,29 @@ func TestJoiningSentinelWaitsWhenConfiguredSentinelsDisagree(t *testing.T) {
 
 	require.ErrorIs(t, err, ErrSentinelUnconverged)
 }
+
+// TestUninitializedSentinelJoinsWhenConfiguredSentinelsReachQuorum covers a
+// scale-up from 3 to 5 Sentinels: the 3 configured Sentinels already reach the
+// quorum, sentinel-3 is unconfigured and sentinel-4 is created only once
+// sentinel-3 is Ready.
+func TestUninitializedSentinelJoinsWhenConfiguredSentinelsReachQuorum(t *testing.T) {
+	rs, _, sentinels := newSentinelFixture("10.0.1.10", "10.0.1.11", "10.0.1.12", "10.0.1.13")
+	rs.Spec.Size = ptr.To(int32(5))
+	rr, redisPods := newReplicationFixture("10.0.0.10", "10.0.0.11", "10.0.0.12")
+	client := &fakeRedisClient{
+		isMasterByHost: map[string]bool{"10.0.0.10": true},
+		sentinelMasterByHost: map[string]map[string]string{
+			"10.0.1.10": sentinelMonitoringAddress("10.0.0.10"),
+			"10.0.1.11": sentinelMonitoringAddress("10.0.0.10"),
+			"10.0.1.12": sentinelMonitoringAddress("10.0.0.10"),
+			"10.0.1.13": sentinelMonitoringAddress("0.0.0.0"),
+		},
+		errByHost: map[string]error{},
+	}
+	c := &checker{k8s: k8sfake.NewSimpleClientset(append(append([]runtime.Object{}, sentinels...), redisPods...)...), redis: client}
+
+	master, err := c.GetSentinelElectedMaster(context.Background(), rs, rr)
+
+	require.NoError(t, err)
+	assert.Equal(t, "example-replication-0", master.Name)
+}

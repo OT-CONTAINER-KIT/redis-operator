@@ -127,7 +127,7 @@ func (obs *SentinelObservation) InitializingHost() string {
 // monitor a master, all of them must agree and none may be failing over.
 func (obs *SentinelObservation) joiningHost() string {
 	if obs == nil || !obs.missingVoters || obs.unobservedVoters || obs.FailoverInProgress ||
-		obs.ElectedHost != "" || obs.Monitored == 0 || obs.Uninitialized == 0 {
+		obs.Monitored == 0 || obs.Uninitialized == 0 {
 		return ""
 	}
 	return obs.agreedHost
