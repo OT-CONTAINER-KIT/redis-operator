@@ -86,6 +86,16 @@ service:
 certificate:
   name: serving-cert
   secretName: webhook-server-cert
+  # Only used when certmanager.enabled=true
+  # Helm-generated certificates always use RSA 2048, have a one-year validity period and are not automatically renewed.
+  # -- Certificate duration when using cert-manager
+  duration: ""
+  # -- Certificate private key algorithm
+  privateKeyAlgorithm: ""
+  # -- (int) Certificate private key size
+  privateKeySize: null
+  # -- Time before expiration for cert-manager to trigger automatic renewal.
+  renewBefore: ""
 
 issuer:
   # Whether to create the issuer or not. You might want to disable this if instead you
