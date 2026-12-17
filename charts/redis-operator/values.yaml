@@ -115,6 +115,8 @@ priorityClassName: ""
 nodeSelector: {}
 tolerateAllTaints: false
 tolerations: []
+# -- A list of Kubernetes TopologySpreadConstraints.
+topologySpreadConstraints: []
 affinity: {}
 
 podSecurityContext: {}
