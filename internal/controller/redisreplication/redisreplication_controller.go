@@ -271,7 +271,11 @@ func (r *Reconciler) createRedisReplicationLink(ctx context.Context, instance *r
 	if r.CreateRedisReplicationLink != nil {
 		return r.CreateRedisReplicationLink(ctx, r.K8sClient, instance, targets, realMaster)
 	}
-	return k8sutils.CreateMasterSlaveReplication(ctx, r.K8sClient, instance, targets, realMaster)
+	// Link by hostname when the Sentinel resolves hostnames: the pods announce
+	// theirs then, and a link that names the master survives the pod restarting
+	// on a new IP (#1981).
+	linkByHostname := k8sutils.ReplicationLinksByHostname(ctx, r.Client, instance)
+	return k8sutils.CreateMasterSlaveReplication(ctx, r.K8sClient, instance, targets, realMaster, linkByHostname)
 }
 
 func (r *Reconciler) configureReplicationSentinel(ctx context.Context, instance *rrvb2.RedisReplication, masterPodName string, obs *redishealer.SentinelObservation) error {
