@@ -111,6 +111,7 @@ kubectl create secret tls <webhook-server-cert> --key tls.key --cert tls.crt -n 
 | manager.config.kubeClientTimeout | string | `"60s"` |  |
 | manager.config.maxConcurrentReconciles | int | `3` |  |
 | nodeSelector | object | `{}` |  |
+| pdb.enabled | bool | `false` | Enable Pod Disruption Budget. Only rendered when replicas > 1. |
 | podSecurityContext | object | `{}` |  |
 | priorityClassName | string | `""` |  |
 | rbac.aggregate | bool | `true` | Aggregate the Redis CRs into the builtin view, edit and admin ClusterRoles. Only rendered when rbac.scope is "cluster". |
