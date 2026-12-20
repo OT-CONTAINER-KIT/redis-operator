@@ -195,9 +195,7 @@ func generateRedisSentinelContainerParams(ctx context.Context, client kubernetes
 			containerProp.RedisExporterEnv = cr.Spec.RedisExporter.EnvVars
 		}
 	}
-	if readinessProbeDef != nil {
-		containerProp.ReadinessProbe = readinessProbeDef
-	}
+	containerProp.ReadinessProbe = sentinelReadinessProbe(cr, readinessProbeDef)
 	if livenessProbeDef != nil {
 		containerProp.LivenessProbe = livenessProbeDef
 	}
@@ -206,6 +204,26 @@ func generateRedisSentinelContainerParams(ctx context.Context, client kubernetes
 	}
 
 	return containerProp, nil
+}
+
+// sentinelReadinessProbe returns the readiness probe of a standalone Sentinel.
+// When the Sentinel monitors a RedisReplication and the CR sets no probe
+// handler, the default probe also requires the master group to resolve to a
+// real address, so a Sentinel still at the 0.0.0.0 bootstrap address stays out
+// of the Service and the PodDisruptionBudget. The operator configures Sentinels
+// whether they are ready or not, including while later pods of an OrderedReady
+// StatefulSet do not exist yet, so this does not block bootstrap. Liveness
+// keeps the PING probe: an unconfigured Sentinel is not restarted.
+func sentinelReadinessProbe(cr *rsvb2.RedisSentinel, probe *corev1.Probe) *corev1.Probe {
+	if cr.Spec.RedisSentinelConfig == nil || (probe != nil && probeHasHandler(probe)) {
+		return probe
+	}
+	readiness := &corev1.Probe{}
+	if probe != nil {
+		readiness = probe.DeepCopy()
+	}
+	readiness.Exec = &corev1.ExecAction{Command: []string{"sh", "-ec", sentinelMasterReadinessScript(cr.Spec.TLS != nil)}}
+	return readiness
 }
 
 // Get the Count of the Sentinel
