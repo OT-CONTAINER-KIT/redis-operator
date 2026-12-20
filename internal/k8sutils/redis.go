@@ -398,12 +398,12 @@ func repairStaleFollower(ctx context.Context, follower *redis.Client, node clust
 		logger.V(1).Info("Follower is performing a full resync, not re-issuing CLUSTER REPLICATE")
 		return false, nil
 	}
-	upToDate, err := targetsCurrentMaster(ctx, follower, info, node[3])
+	stale, err := followerTargetsStaleMaster(ctx, follower, info, node[3])
 	if err != nil {
 		return false, err
 	}
-	if upToDate {
-		logger.V(1).Info("Follower already targets its master's current address, not re-issuing CLUSTER REPLICATE")
+	if !stale {
+		logger.V(1).Info("Follower does not target a stale master address, not re-issuing CLUSTER REPLICATE")
 		return false, nil
 	}
 	if byAddress {
@@ -437,19 +437,30 @@ func replicationSyncInProgress(info string) bool {
 	return false
 }
 
-// A link to the current address needs no repair: Redis retries it, and CLUSTER REPLICATE would drop a queued full resync.
-func targetsCurrentMaster(ctx context.Context, follower *redis.Client, info, masterID string) (bool, error) {
-	nodes, err := redisservice.ClusterNodes(ctx, follower)
+func followerTargetsStaleMaster(ctx context.Context, follower *redis.Client, info, masterID string) (bool, error) {
+	nodes, err := redisservice.ReadClusterNodes(ctx, follower)
 	if err != nil {
 		return false, err
 	}
-	master, _ := lo.Find(nodes, func(node []string) bool { return node[0] == masterID })
-	address, err := parseClusterNodeAddress(master)
+	self, err := redisservice.SelfClusterNode(nodes)
+	if err != nil {
+		return false, err
+	}
+	if !self.IsReplica() || self.MasterID != masterID {
+		return false, nil
+	}
+	master, found := lo.Find(nodes, func(node redisservice.ClusterNode) bool {
+		return node.ID == masterID
+	})
+	if !found || !master.IsMaster() {
+		return false, nil
+	}
+	address, err := parseClusterNodeAddress(clusterNodesResponse{master.ID, master.Address})
 	if err != nil || address.ip == "" {
 		return false, nil
 	}
 	replication := redisservice.ParseClusterInfo(info)
-	return replication["master_host"] == address.ip && replication["master_port"] == address.port, nil
+	return replication["master_host"] != address.ip || replication["master_port"] != address.port, nil
 }
 
 type clusterNodeAddress struct {
