@@ -1290,6 +1290,17 @@ func getRedisReplicationHostname(redisInfo RedisDetails, cr *rrvb2.RedisReplicat
 	return fmt.Sprintf("%s.%s-headless.%s.svc.%s", redisInfo.PodName, cr.Name, cr.Namespace, envs.GetServiceDNSDomain())
 }
 
+func redisReplicationMasterAddress(ctx context.Context, client kubernetes.Interface, cr *rrvb2.RedisReplication, realMasterInfo RedisDetails, linkByHostname bool) (string, error) {
+	if cr.Spec.TLS != nil || linkByHostname {
+		return getRedisReplicationHostname(realMasterInfo, cr), nil
+	}
+	realMasterPodIP := getRedisServerIP(ctx, client, realMasterInfo)
+	if realMasterPodIP == "" {
+		return "", errors.New("CreateMasterSlaveReplication got empty master IP, refusing")
+	}
+	return realMasterPodIP, nil
+}
+
 func IsRedisPodProbeable(pod *corev1.Pod) bool {
 	if pod == nil || pod.Status.Phase != corev1.PodRunning || pod.Status.PodIP == "" {
 		return false
@@ -1370,31 +1381,29 @@ func checkAttachedSlave(ctx context.Context, redisClient *redis.Client, podName 
 	return -1
 }
 
-func CreateMasterSlaveReplication(ctx context.Context, client kubernetes.Interface, cr *rrvb2.RedisReplication, masterPods []string, realMasterPod string) error {
+// CreateMasterSlaveReplication links each target pod other than realMasterPod to the master.
+func CreateMasterSlaveReplication(ctx context.Context, client kubernetes.Interface, cr *rrvb2.RedisReplication, masterPods []string, realMasterPod string, linkByHostname bool) error {
+	return createMasterSlaveReplication(ctx, client, cr, masterPods, realMasterPod, linkByHostname, func(podName string) *redis.Client {
+		return configureRedisReplicationClient(ctx, client, cr, podName)
+	})
+}
+
+func createMasterSlaveReplication(ctx context.Context, client kubernetes.Interface, cr *rrvb2.RedisReplication, masterPods []string, realMasterPod string, linkByHostname bool, makeClient func(podName string) *redis.Client) error {
 	log.FromContext(ctx).V(1).Info("Redis Master Node is set to", "pod", realMasterPod)
 	realMasterInfo := RedisDetails{
 		PodName:   realMasterPod,
 		Namespace: cr.Namespace,
 	}
 
-	var realMasterAddr string
-	if cr.Spec.TLS != nil {
-		// Use DNS name for TLS connections to match certificate validation
-		realMasterAddr = getRedisReplicationHostname(realMasterInfo, cr)
-		log.FromContext(ctx).V(1).Info("Using DNS address for TLS master replication", "masterAddr", realMasterAddr)
-	} else {
-		// Use IP address for non-TLS connections
-		realMasterPodIP := getRedisServerIP(ctx, client, realMasterInfo)
-		if realMasterPodIP == "" {
-			return errors.New("CreateMasterSlaveReplication got empty master IP, refusing")
-		}
-		realMasterAddr = realMasterPodIP
-		log.FromContext(ctx).V(1).Info("Using IP address for non-TLS master replication", "masterAddr", realMasterAddr)
+	realMasterAddr, err := redisReplicationMasterAddress(ctx, client, cr, realMasterInfo, linkByHostname)
+	if err != nil {
+		return err
 	}
+	log.FromContext(ctx).V(1).Info("Linking replicas to the master", "masterAddr", realMasterAddr, "hostname", linkByHostname || cr.Spec.TLS != nil)
 
 	for i := 0; i < len(masterPods); i++ {
 		if masterPods[i] != realMasterPod {
-			redisClient := configureRedisReplicationClient(ctx, client, cr, masterPods[i])
+			redisClient := makeClient(masterPods[i])
 			defer redisClient.Close()
 			log.FromContext(ctx).V(1).Info("Setting the", "pod", masterPods[i], "to slave of", realMasterPod, "masterAddr", realMasterAddr)
 			err := redisClient.SlaveOf(ctx, realMasterAddr, "6379").Err()
