@@ -3,12 +3,18 @@ package redis
 import (
 	"context"
 	"encoding/csv"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 
 	rediscli "github.com/redis/go-redis/v9"
 )
+
+const totalClusterSlots = 16384
+
+// ErrClusterUnhealthy reports that Redis returned an unhealthy cluster state or incomplete slot coverage.
+var ErrClusterUnhealthy = errors.New("redis cluster unhealthy")
 
 // ClusterNodes reads the CLUSTER NODES table, including failed and disconnected peers.
 func ClusterNodes(ctx context.Context, client *rediscli.Client) ([][]string, error) {
@@ -72,4 +78,52 @@ func CheckClusterState(ctx context.Context, client *rediscli.Client) error {
 		return fmt.Errorf("cluster_state is %q", state)
 	}
 	return nil
+}
+
+// CheckClusterHealth reads CLUSTER INFO and wraps ErrClusterUnhealthy when Redis
+// reports an unhealthy cluster state or incomplete slot coverage. Transport and
+// parse failures are returned unwrapped so callers can distinguish observation
+// errors from confirmed degradation.
+func CheckClusterHealth(ctx context.Context, client *rediscli.Client) error {
+	info, err := client.ClusterInfo(ctx).Result()
+	if err != nil {
+		return err
+	}
+	fields := ParseClusterInfo(info)
+	state, ok := fields["cluster_state"]
+	if !ok || state == "" {
+		return errors.New("missing cluster_state in CLUSTER INFO")
+	}
+	if state != "ok" {
+		return fmt.Errorf("%w: cluster_state is %q", ErrClusterUnhealthy, state)
+	}
+	for _, check := range []struct {
+		key  string
+		want int
+	}{
+		{key: "cluster_slots_assigned", want: totalClusterSlots},
+		{key: "cluster_slots_ok", want: totalClusterSlots},
+		{key: "cluster_slots_fail", want: 0},
+	} {
+		val, err := parseClusterInfoInt(fields, check.key)
+		if err != nil {
+			return err
+		}
+		if val != check.want {
+			return fmt.Errorf("%w: %s is %d", ErrClusterUnhealthy, check.key, val)
+		}
+	}
+	return nil
+}
+
+func parseClusterInfoInt(fields map[string]string, key string) (int, error) {
+	raw, ok := fields[key]
+	if !ok || raw == "" {
+		return 0, fmt.Errorf("missing %s in CLUSTER INFO", key)
+	}
+	val, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s in CLUSTER INFO: %w", key, err)
+	}
+	return val, nil
 }

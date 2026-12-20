@@ -272,7 +272,22 @@ func (r *Reconciler) createRedisReplicationLink(ctx context.Context, instance *r
 	if r.CreateRedisReplicationLink != nil {
 		return r.CreateRedisReplicationLink(ctx, r.K8sClient, instance, targets, realMaster)
 	}
-	return k8sutils.CreateMasterSlaveReplication(ctx, r.K8sClient, instance, targets, realMaster)
+	linkByHostname, err := r.linkReplicationByHostname(ctx, instance)
+	if err != nil {
+		return err
+	}
+	return k8sutils.CreateMasterSlaveReplication(ctx, r.K8sClient, instance, targets, realMaster, linkByHostname)
+}
+
+func (r *Reconciler) linkReplicationByHostname(ctx context.Context, inst *rrvb2.RedisReplication) (bool, error) {
+	if inst.EnableSentinel() {
+		return inst.Spec.Sentinel.ResolveHostnames == "yes", nil
+	}
+	rs, err := r.linkedStandaloneSentinel(ctx, inst)
+	if err != nil || rs == nil || rs.Spec.RedisSentinelConfig == nil {
+		return false, err
+	}
+	return rs.Spec.RedisSentinelConfig.ResolveHostnames == "yes", nil
 }
 
 func (r *Reconciler) configureReplicationSentinel(ctx context.Context, instance *rrvb2.RedisReplication, masterPodName string, obs *redishealer.SentinelObservation) error {
@@ -517,17 +532,12 @@ func (r *Reconciler) configureSentinelPod(
 		return err
 	}
 
-	for k, v := range map[string]string{
+	if err := redis.SentinelSetChanged(ctx, sentinelService, masterGroupName, map[string]string{
 		"down-after-milliseconds": inst.Spec.Sentinel.DownAfterMilliseconds,
 		"parallel-syncs":          inst.Spec.Sentinel.ParallelSyncs,
 		"failover-timeout":        inst.Spec.Sentinel.FailoverTimeout,
-	} {
-		if v == "" {
-			continue
-		}
-		if err := sentinelService.SentinelSet(ctx, masterGroupName, k, v); err != nil {
-			return err
-		}
+	}); err != nil {
+		return err
 	}
 
 	if err := r.sentinelResetIfNeed(ctx, inst, sentinelService); err != nil {

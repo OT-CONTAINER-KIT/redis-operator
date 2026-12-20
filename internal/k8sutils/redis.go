@@ -327,7 +327,7 @@ func verifyClusterNodeID(ctx context.Context, client *redis.Client, expectedID s
 }
 
 // RepairStaleReplication checks connected followers for broken replication
-// (master_link_status != up) and re-issues CLUSTER REPLICATE to force
+// (master_link_status != up) to a stale master address and re-issues CLUSTER REPLICATE to force
 // the follower to re-resolve its master's current IP from gossip.
 // This handles the scenario where a master pod restarts with a new IP:
 // gossip propagates the update, but follower replication remains
@@ -337,8 +337,9 @@ func verifyClusterNodeID(ctx context.Context, client *redis.Client, expectedID s
 // (the follower still reports as "connected" in CLUSTER NODES), so this
 // cannot be gated behind UnhealthyNodesInCluster. Detection requires
 // asking each follower directly: one CLUSTER NODES call on leader-0 plus
-// one INFO replication call per connected follower. Address-based matches also
-// require a matching CLUSTER MYID before reading replication state.
+// one INFO replication call per connected follower, and a CLUSTER NODES call
+// on followers whose link is down. Address-based matches also require a
+// matching CLUSTER MYID before reading replication state.
 // Returns the number of followers that were repaired and any error.
 func RepairStaleReplication(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster) (int, error) {
 	redisClient := configureRedisClient(ctx, client, cr, cr.Name+"-leader-0")
@@ -397,6 +398,14 @@ func repairStaleFollower(ctx context.Context, follower *redis.Client, node clust
 		logger.V(1).Info("Follower is performing a full resync, not re-issuing CLUSTER REPLICATE")
 		return false, nil
 	}
+	stale, err := followerTargetsStaleMaster(ctx, follower, info, node[3])
+	if err != nil {
+		return false, err
+	}
+	if !stale {
+		logger.V(1).Info("Follower does not target a stale master address, not re-issuing CLUSTER REPLICATE")
+		return false, nil
+	}
 	if byAddress {
 		if err := verifyClusterNodeID(ctx, follower, node[0]); err != nil {
 			return false, err
@@ -426,6 +435,32 @@ func replicationSyncInProgress(info string) bool {
 		}
 	}
 	return false
+}
+
+func followerTargetsStaleMaster(ctx context.Context, follower *redis.Client, info, masterID string) (bool, error) {
+	nodes, err := redisservice.ReadClusterNodes(ctx, follower)
+	if err != nil {
+		return false, err
+	}
+	self, err := redisservice.SelfClusterNode(nodes)
+	if err != nil {
+		return false, err
+	}
+	if !self.IsReplica() || self.MasterID != masterID {
+		return false, nil
+	}
+	master, found := lo.Find(nodes, func(node redisservice.ClusterNode) bool {
+		return node.ID == masterID
+	})
+	if !found || !master.IsMaster() {
+		return false, nil
+	}
+	address, err := parseClusterNodeAddress(clusterNodesResponse{master.ID, master.Address})
+	if err != nil || address.ip == "" {
+		return false, nil
+	}
+	replication := redisservice.ParseClusterInfo(info)
+	return replication["master_host"] != address.ip || replication["master_port"] != address.port, nil
 }
 
 type clusterNodeAddress struct {
@@ -881,6 +916,43 @@ func (n *clusterPods) checkLeaderState(ctx context.Context, name string) error {
 	return redisservice.CheckClusterState(ctx, client)
 }
 
+// CheckRedisClusterHealth inspects CLUSTER INFO directly on every leader pod.
+// It returns (true, nil) when all leaders report a healthy cluster, (false, nil)
+// when any leader confirms an unhealthy cluster state or slot loss, and
+// (false, err) when observation failed without confirmed degradation.
+func CheckRedisClusterHealth(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster) (bool, error) {
+	return newClusterPods(client, cr).clusterHealth(ctx)
+}
+
+func (n *clusterPods) clusterHealth(ctx context.Context) (bool, error) {
+	var obsErr error
+	for _, leader := range n.leaders {
+		err := n.checkLeaderHealth(ctx, leader)
+		if err == nil {
+			continue
+		}
+		if errors.Is(err, redisservice.ErrClusterUnhealthy) {
+			log.FromContext(ctx).V(1).Info("Cluster health check reported unhealthy leader", "pod", leader, "error", err)
+			return false, nil
+		}
+		log.FromContext(ctx).V(1).Info("Could not observe cluster health", "pod", leader, "error", err)
+		obsErr = fmt.Errorf("checking cluster health on %s: %w", leader, err)
+	}
+	if obsErr != nil {
+		return false, obsErr
+	}
+	return true, nil
+}
+
+func (n *clusterPods) checkLeaderHealth(ctx context.Context, name string) error {
+	client, err := n.connect(ctx, name)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	return redisservice.CheckClusterHealth(ctx, client)
+}
+
 // clusterCheckExecTimeout bounds a single `redis-cli --cluster check` exec.
 //
 // `--cluster check` dials every node recorded in the cluster config and
@@ -1218,6 +1290,17 @@ func getRedisReplicationHostname(redisInfo RedisDetails, cr *rrvb2.RedisReplicat
 	return fmt.Sprintf("%s.%s-headless.%s.svc.%s", redisInfo.PodName, cr.Name, cr.Namespace, envs.GetServiceDNSDomain())
 }
 
+func redisReplicationMasterAddress(ctx context.Context, client kubernetes.Interface, cr *rrvb2.RedisReplication, realMasterInfo RedisDetails, linkByHostname bool) (string, error) {
+	if cr.Spec.TLS != nil || linkByHostname {
+		return getRedisReplicationHostname(realMasterInfo, cr), nil
+	}
+	realMasterPodIP := getRedisServerIP(ctx, client, realMasterInfo)
+	if realMasterPodIP == "" {
+		return "", errors.New("CreateMasterSlaveReplication got empty master IP, refusing")
+	}
+	return realMasterPodIP, nil
+}
+
 func IsRedisPodProbeable(pod *corev1.Pod) bool {
 	if pod == nil || pod.Status.Phase != corev1.PodRunning || pod.Status.PodIP == "" {
 		return false
@@ -1298,31 +1381,29 @@ func checkAttachedSlave(ctx context.Context, redisClient *redis.Client, podName 
 	return -1
 }
 
-func CreateMasterSlaveReplication(ctx context.Context, client kubernetes.Interface, cr *rrvb2.RedisReplication, masterPods []string, realMasterPod string) error {
+// CreateMasterSlaveReplication links each target pod other than realMasterPod to the master.
+func CreateMasterSlaveReplication(ctx context.Context, client kubernetes.Interface, cr *rrvb2.RedisReplication, masterPods []string, realMasterPod string, linkByHostname bool) error {
+	return createMasterSlaveReplication(ctx, client, cr, masterPods, realMasterPod, linkByHostname, func(podName string) *redis.Client {
+		return configureRedisReplicationClient(ctx, client, cr, podName)
+	})
+}
+
+func createMasterSlaveReplication(ctx context.Context, client kubernetes.Interface, cr *rrvb2.RedisReplication, masterPods []string, realMasterPod string, linkByHostname bool, makeClient func(podName string) *redis.Client) error {
 	log.FromContext(ctx).V(1).Info("Redis Master Node is set to", "pod", realMasterPod)
 	realMasterInfo := RedisDetails{
 		PodName:   realMasterPod,
 		Namespace: cr.Namespace,
 	}
 
-	var realMasterAddr string
-	if cr.Spec.TLS != nil {
-		// Use DNS name for TLS connections to match certificate validation
-		realMasterAddr = getRedisReplicationHostname(realMasterInfo, cr)
-		log.FromContext(ctx).V(1).Info("Using DNS address for TLS master replication", "masterAddr", realMasterAddr)
-	} else {
-		// Use IP address for non-TLS connections
-		realMasterPodIP := getRedisServerIP(ctx, client, realMasterInfo)
-		if realMasterPodIP == "" {
-			return errors.New("CreateMasterSlaveReplication got empty master IP, refusing")
-		}
-		realMasterAddr = realMasterPodIP
-		log.FromContext(ctx).V(1).Info("Using IP address for non-TLS master replication", "masterAddr", realMasterAddr)
+	realMasterAddr, err := redisReplicationMasterAddress(ctx, client, cr, realMasterInfo, linkByHostname)
+	if err != nil {
+		return err
 	}
+	log.FromContext(ctx).V(1).Info("Linking replicas to the master", "masterAddr", realMasterAddr, "hostname", linkByHostname || cr.Spec.TLS != nil)
 
 	for i := 0; i < len(masterPods); i++ {
 		if masterPods[i] != realMasterPod {
-			redisClient := configureRedisReplicationClient(ctx, client, cr, masterPods[i])
+			redisClient := makeClient(masterPods[i])
 			defer redisClient.Close()
 			log.FromContext(ctx).V(1).Info("Setting the", "pod", masterPods[i], "to slave of", realMasterPod, "masterAddr", realMasterAddr)
 			err := redisClient.SlaveOf(ctx, realMasterAddr, "6379").Err()
