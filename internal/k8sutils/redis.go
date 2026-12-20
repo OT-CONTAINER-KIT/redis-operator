@@ -327,7 +327,7 @@ func verifyClusterNodeID(ctx context.Context, client *redis.Client, expectedID s
 }
 
 // RepairStaleReplication checks connected followers for broken replication
-// (master_link_status != up) and re-issues CLUSTER REPLICATE to force
+// (master_link_status != up) to a stale master address and re-issues CLUSTER REPLICATE to force
 // the follower to re-resolve its master's current IP from gossip.
 // This handles the scenario where a master pod restarts with a new IP:
 // gossip propagates the update, but follower replication remains
@@ -337,8 +337,9 @@ func verifyClusterNodeID(ctx context.Context, client *redis.Client, expectedID s
 // (the follower still reports as "connected" in CLUSTER NODES), so this
 // cannot be gated behind UnhealthyNodesInCluster. Detection requires
 // asking each follower directly: one CLUSTER NODES call on leader-0 plus
-// one INFO replication call per connected follower. Address-based matches also
-// require a matching CLUSTER MYID before reading replication state.
+// one INFO replication call per connected follower, and a CLUSTER NODES call
+// on followers whose link is down. Address-based matches also require a
+// matching CLUSTER MYID before reading replication state.
 // Returns the number of followers that were repaired and any error.
 func RepairStaleReplication(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster) (int, error) {
 	redisClient := configureRedisClient(ctx, client, cr, cr.Name+"-leader-0")
@@ -397,6 +398,14 @@ func repairStaleFollower(ctx context.Context, follower *redis.Client, node clust
 		logger.V(1).Info("Follower is performing a full resync, not re-issuing CLUSTER REPLICATE")
 		return false, nil
 	}
+	stale, err := followerTargetsStaleMaster(ctx, follower, info, node[3])
+	if err != nil {
+		return false, err
+	}
+	if !stale {
+		logger.V(1).Info("Follower does not target a stale master address, not re-issuing CLUSTER REPLICATE")
+		return false, nil
+	}
 	if byAddress {
 		if err := verifyClusterNodeID(ctx, follower, node[0]); err != nil {
 			return false, err
@@ -426,6 +435,32 @@ func replicationSyncInProgress(info string) bool {
 		}
 	}
 	return false
+}
+
+func followerTargetsStaleMaster(ctx context.Context, follower *redis.Client, info, masterID string) (bool, error) {
+	nodes, err := redisservice.ReadClusterNodes(ctx, follower)
+	if err != nil {
+		return false, err
+	}
+	self, err := redisservice.SelfClusterNode(nodes)
+	if err != nil {
+		return false, err
+	}
+	if !self.IsReplica() || self.MasterID != masterID {
+		return false, nil
+	}
+	master, found := lo.Find(nodes, func(node redisservice.ClusterNode) bool {
+		return node.ID == masterID
+	})
+	if !found || !master.IsMaster() {
+		return false, nil
+	}
+	address, err := parseClusterNodeAddress(clusterNodesResponse{master.ID, master.Address})
+	if err != nil || address.ip == "" {
+		return false, nil
+	}
+	replication := redisservice.ParseClusterInfo(info)
+	return replication["master_host"] != address.ip || replication["master_port"] != address.port, nil
 }
 
 type clusterNodeAddress struct {
