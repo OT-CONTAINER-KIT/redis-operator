@@ -23,3 +23,22 @@ func GetRedisStableLabels(name string, st SetupType, role string) map[string]str
 		"role":             role,
 	}
 }
+
+// podTemplateExcludedLabels are the labels Helm changes on every chart release. Pods must not carry them,
+// otherwise a chart upgrade changes the pod template and restarts every Redis and Sentinel pod.
+var podTemplateExcludedLabels = []string{
+	"helm.sh/chart",
+	"app.kubernetes.io/version",
+}
+
+// PodTemplateLabels returns a copy of labels without the ones that must not reach the pod template.
+func PodTemplateLabels(labels map[string]string) map[string]string {
+	if labels == nil {
+		return nil
+	}
+	podLabels := maps.Copy(labels)
+	for _, key := range podTemplateExcludedLabels {
+		delete(podLabels, key)
+	}
+	return podLabels
+}

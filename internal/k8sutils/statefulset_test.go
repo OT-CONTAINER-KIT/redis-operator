@@ -2091,3 +2091,24 @@ func TestStatefulSetPreservesClaimTemplateMetadata(t *testing.T) {
 	require.Equal(t, "platform", updated.Spec.Template.Annotations["team"])
 	require.Empty(t, updatesDuring(t, cl, reconcile))
 }
+
+// Helm changes helm.sh/chart and app.kubernetes.io/version on every chart release, so they must not
+// reach the pod template or a chart upgrade would restart every Redis pod.
+func TestGenerateStatefulSetsDefPodTemplateLabels(t *testing.T) {
+	meta, owner := statefulSetTestMetadata()
+	meta.Labels = getRedisLabels(meta.Name, replication, "replication", map[string]string{
+		"team":                      "payments",
+		"helm.sh/chart":             "redis-replication-0.17.1",
+		"app.kubernetes.io/version": "0.17.1",
+	})
+
+	sts := generateStatefulSetsDef(meta, statefulSetParameters{}, owner, initContainerParameters{}, containerParameters{Image: "redis:latest"}, nil)
+
+	assert.Equal(t, map[string]string{
+		"app":              meta.Name,
+		"redis_setup_type": "replication",
+		"role":             "replication",
+		"team":             "payments",
+	}, sts.Spec.Template.Labels)
+	assert.Contains(t, sts.Labels, "helm.sh/chart", "the StatefulSet metadata keeps the chart labels")
+}
