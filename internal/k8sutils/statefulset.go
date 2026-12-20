@@ -1245,24 +1245,8 @@ func GetProbeInfo(probe *corev1.Probe, sentinel, enableTLS bool) *corev1.Probe {
 	if probe == nil {
 		probe = &corev1.Probe{}
 	}
-	if probe.Exec == nil && probe.HTTPGet == nil && probe.TCPSocket == nil && probe.GRPC == nil {
-		redisHealthCheck := []string{
-			"redis-cli",
-			"-h", "$(hostname)",
-		}
-		if sentinel {
-			redisHealthCheck = append(redisHealthCheck, "-p", "${SENTINEL_PORT}")
-		} else {
-			redisHealthCheck = append(redisHealthCheck, "-p", "${REDIS_PORT}")
-		}
-		if enableTLS {
-			redisHealthCheck = append(redisHealthCheck, "--tls", "--cert", "${REDIS_TLS_CERT}", "--key", "${REDIS_TLS_CERT_KEY}", "${REDIS_TLS_CA_CERT:+--cacert}", "${REDIS_TLS_CA_CERT}")
-		}
-		redisHealthCheck = append(redisHealthCheck, "ping")
-
-		redisHealthCheckSubshell := strings.Join(redisHealthCheck, " ")
-
-		healthCheckScript := redisCLIAuthSanitizer + "\n" + "RESP=\"$(" + redisHealthCheckSubshell + ")\"\n" + "[ \"$RESP\" = \"PONG\" ]"
+	if !probeHasHandler(probe) {
+		healthCheckScript := redisCLIAuthSanitizer + "\n" + "RESP=\"$(" + redisCLIProbeCommand(sentinel, enableTLS, "ping") + ")\"\n" + "[ \"$RESP\" = \"PONG\" ]"
 
 		// `-e` causes the shell to exit immediately if a (nontested) command fails
 		probe.ProbeHandler = corev1.ProbeHandler{
@@ -1272,6 +1256,42 @@ func GetProbeInfo(probe *corev1.Probe, sentinel, enableTLS bool) *corev1.Probe {
 		}
 	}
 	return probe
+}
+
+func probeHasHandler(probe *corev1.Probe) bool {
+	return probe.Exec != nil || probe.HTTPGet != nil || probe.TCPSocket != nil || probe.GRPC != nil
+}
+
+// redisCLIProbeCommand renders the redis-cli invocation the default probes run
+// against the local Redis or Sentinel, followed by args.
+func redisCLIProbeCommand(sentinel, enableTLS bool, args ...string) string {
+	command := []string{"redis-cli", "-h", "$(hostname)"}
+	if sentinel {
+		command = append(command, "-p", "${SENTINEL_PORT}")
+	} else {
+		command = append(command, "-p", "${REDIS_PORT}")
+	}
+	if enableTLS {
+		command = append(command, "--tls", "--cert", "${REDIS_TLS_CERT}", "--key", "${REDIS_TLS_CERT_KEY}", "${REDIS_TLS_CA_CERT:+--cacert}", "${REDIS_TLS_CA_CERT}")
+	}
+	return strings.Join(append(command, args...), " ")
+}
+
+// sentinelMasterReadinessScript reports a Sentinel ready only once it monitors
+// MASTER_GROUP_NAME at a real address. A Sentinel started from the image
+// entrypoint monitors 0.0.0.0 until the operator sends SENTINEL MONITOR, and
+// answers PING all along; clients that ask it for the master get 0.0.0.0.
+//
+// The reply must be exactly a host and a numeric port: a nil reply (unknown
+// group) or an error such as NOAUTH does not split into two words.
+func sentinelMasterReadinessScript(enableTLS bool) string {
+	return redisCLIAuthSanitizer + "\n" +
+		"set -f\n" +
+		"RESP=\"$(" + redisCLIProbeCommand(true, enableTLS, "sentinel", "get-master-addr-by-name", "\"${MASTER_GROUP_NAME}\"") + ")\"\n" +
+		"set -- $RESP\n" +
+		"[ \"$#\" -eq 2 ]\n" +
+		"case \"$1\" in 0.0.0.0|::) exit 1 ;; esac\n" +
+		"case \"$2\" in *[!0-9]*) exit 1 ;; esac"
 }
 
 // getEnvironmentVariables returns all the required Environment Variables
