@@ -30,7 +30,6 @@ import (
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/remotecommand"
 	"k8s.io/utils/ptr"
-	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -1256,25 +1255,6 @@ func getRedisReplicationHostname(redisInfo RedisDetails, cr *rrvb2.RedisReplicat
 	return fmt.Sprintf("%s.%s-headless.%s.svc.%s", redisInfo.PodName, cr.Name, cr.Namespace, envs.GetServiceDNSDomain())
 }
 
-// ReplicationLinksByHostname reports whether replicas must be linked to the
-// master by its pod hostname instead of its pod IP. It follows the Sentinel
-// setting, because the pods announce their hostname only when the Sentinel that
-// monitors them resolves hostnames.
-func ReplicationLinksByHostname(ctx context.Context, ctrlClient ctrlclient.Client, cr *rrvb2.RedisReplication) bool {
-	if cr == nil {
-		return false
-	}
-	resolve, _ := sentinelHostnameSettings(ctx, ctrlClient, cr)
-	return resolve == "yes"
-}
-
-// redisReplicationMasterAddress returns the address replicas are pointed at.
-// TLS always needs the DNS name to match the certificate. Without TLS, an IP
-// ties the link to the current pod incarnation: when the master restarts with a
-// new IP the replicas keep the old one, no pod reports attached slaves, and the
-// election in reconcileRedisLinks only runs when there is no replica at all, so
-// the replication deadlocks until a pod is deleted by hand (#1981). Redis
-// resolves master_host on every reconnect, so the pod FQDN survives the change.
 func redisReplicationMasterAddress(ctx context.Context, client kubernetes.Interface, cr *rrvb2.RedisReplication, realMasterInfo RedisDetails, linkByHostname bool) (string, error) {
 	if cr.Spec.TLS != nil || linkByHostname {
 		return getRedisReplicationHostname(realMasterInfo, cr), nil
@@ -1366,7 +1346,14 @@ func checkAttachedSlave(ctx context.Context, redisClient *redis.Client, podName 
 	return -1
 }
 
+// CreateMasterSlaveReplication links each target pod other than realMasterPod to the master.
 func CreateMasterSlaveReplication(ctx context.Context, client kubernetes.Interface, cr *rrvb2.RedisReplication, masterPods []string, realMasterPod string, linkByHostname bool) error {
+	return createMasterSlaveReplication(ctx, client, cr, masterPods, realMasterPod, linkByHostname, func(podName string) *redis.Client {
+		return configureRedisReplicationClient(ctx, client, cr, podName)
+	})
+}
+
+func createMasterSlaveReplication(ctx context.Context, client kubernetes.Interface, cr *rrvb2.RedisReplication, masterPods []string, realMasterPod string, linkByHostname bool, makeClient func(podName string) *redis.Client) error {
 	log.FromContext(ctx).V(1).Info("Redis Master Node is set to", "pod", realMasterPod)
 	realMasterInfo := RedisDetails{
 		PodName:   realMasterPod,
@@ -1381,7 +1368,7 @@ func CreateMasterSlaveReplication(ctx context.Context, client kubernetes.Interfa
 
 	for i := 0; i < len(masterPods); i++ {
 		if masterPods[i] != realMasterPod {
-			redisClient := configureRedisReplicationClient(ctx, client, cr, masterPods[i])
+			redisClient := makeClient(masterPods[i])
 			defer redisClient.Close()
 			log.FromContext(ctx).V(1).Info("Setting the", "pod", masterPods[i], "to slave of", realMasterPod, "masterAddr", realMasterAddr)
 			err := redisClient.SlaveOf(ctx, realMasterAddr, "6379").Err()
