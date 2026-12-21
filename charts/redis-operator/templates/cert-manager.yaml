@@ -33,8 +33,23 @@ spec:
   dnsNames:
     - {{ .Values.service.name }}.{{ .Release.Namespace }}.svc
     - {{ .Values.service.name }}.{{ .Release.Namespace }}.svc.{{ .Values.redisOperator.serviceDNSDomain | default "cluster.local" }}
+  {{- if .Values.certificate.duration }}
+  duration: {{ .Values.certificate.duration | quote }}
+  {{- end }}
   issuerRef:
     kind: {{ .Values.issuer.kind }}
     name: {{ .Values.issuer.name }}
   secretName: {{ .Values.certificate.secretName }}
-{{ end }}
+  {{- if or .Values.certificate.privateKeyAlgorithm .Values.certificate.privateKeySize }}
+  privateKey:
+    {{- if .Values.certificate.privateKeyAlgorithm }}
+    algorithm: {{ .Values.certificate.privateKeyAlgorithm | quote }}
+    {{- end }}
+    {{- if .Values.certificate.privateKeySize }}
+    size: {{ .Values.certificate.privateKeySize }}
+    {{- end }}
+  {{- end }}
+  {{- if .Values.certificate.renewBefore }}
+  renewBefore: {{ .Values.certificate.renewBefore | quote }}
+  {{- end }}
+{{- end }}
