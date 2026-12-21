@@ -117,6 +117,16 @@ tolerateAllTaints: false
 tolerations: []
 affinity: {}
 
+# pdb configures the minimum or the maximum available pods for voluntary disruptions,
+# set to either an integer (e.g. 1) or a percentage value (e.g. 20%).
+# If neither minAvailable nor maxUnavailable is set, minAvailable defaults to 1.
+pdb:
+  # -- Enable Pod Disruption Budget. Only rendered when replicas > 1.
+  enabled: false
+  # minAvailable: 1
+  # maxUnavailable: 3
+  # unhealthyPodEvictionPolicy: IfHealthyBudget
+
 podSecurityContext: {}
 #  fsGroup: 2000
 
