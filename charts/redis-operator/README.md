@@ -147,3 +147,4 @@ kubectl create secret tls <webhook-server-cert> --key tls.key --cert tls.crt -n 
 | serviceAccountName | string | `"redis-operator"` |  |
 | tolerateAllTaints | bool | `false` |  |
 | tolerations | list | `[]` |  |
+| topologySpreadConstraints | list | `[]` | A list of Kubernetes TopologySpreadConstraints. |
