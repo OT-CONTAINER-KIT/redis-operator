@@ -217,3 +217,12 @@ func TestSentinelsKeepTheMasterTheyMonitorAfterItWasEmptied(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "example-replication-1", master.Name)
 }
+
+func TestSentinelsThatKnowAReplicaStillWaitForAnUnreachableSentinel(t *testing.T) {
+	_, client, electedMaster := staleElectionFixture("2")
+	client.errByHost = map[string]error{"10.0.1.12": errors.New("dial timeout")}
+
+	master, err := electedMaster(context.Background())
+	require.ErrorIs(t, err, ErrSentinelUnconverged)
+	assert.Empty(t, master.Name)
+}

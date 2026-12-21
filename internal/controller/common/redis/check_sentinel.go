@@ -380,7 +380,11 @@ func (c *checker) GetSentinelElectedMaster(ctx context.Context, rs *rsvb2.RedisS
 	if host := obs.joiningHost(); host != "" {
 		return c.verifyJoiningMaster(ctx, rr, pods, host)
 	}
-	return c.masterFromObservation(ctx, rr, pods, &obs)
+	master, err := c.masterFromObservation(ctx, rr, pods, &obs)
+	if err != nil || master.Name != "" || !obs.knowsReplica() {
+		return master, err
+	}
+	return c.masterUnlessLeftToFailover(ctx, rr, pods)
 }
 
 func (c *checker) masterFromObservation(ctx context.Context, rr *rrvb2.RedisReplication, pods []corev1.Pod, obs *SentinelObservation) (corev1.Pod, error) {
@@ -401,14 +405,11 @@ func (c *checker) masterFromObservation(ctx context.Context, rr *rrvb2.RedisRepl
 	if obs.ElectedHost == "" && pod.Name == "" {
 		return corev1.Pod{}, ErrElectedMasterUnverified
 	}
-	if pod.Name == "" && obs.knowsReplica() {
-		return c.masterUnlessLeftToFailover(ctx, rr, pods)
-	}
 	return pod, nil
 }
 
-// masterUnlessLeftToFailover is asked when the Sentinels monitor an address
-// that is no longer the master but still know a replica of it. A sole master
+// masterUnlessLeftToFailover is asked when the Sentinels name no verified
+// master but still know a replica. A sole master
 // that restarted without its data is then left alone: pointing the Sentinels at
 // it would make them forget the replicas they are about to fail over to.
 func (c *checker) masterUnlessLeftToFailover(ctx context.Context, rr *rrvb2.RedisReplication, pods []corev1.Pod) (corev1.Pod, error) {
