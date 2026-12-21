@@ -401,7 +401,41 @@ func (c *checker) masterFromObservation(ctx context.Context, rr *rrvb2.RedisRepl
 	if obs.ElectedHost == "" && pod.Name == "" {
 		return corev1.Pod{}, ErrElectedMasterUnverified
 	}
+	if pod.Name == "" && obs.knowsReplica() {
+		return c.masterUnlessLeftToFailover(ctx, rr, pods)
+	}
 	return pod, nil
+}
+
+// masterUnlessLeftToFailover is asked when the Sentinels monitor an address
+// that is no longer the master but still know a replica of it. A sole master
+// that restarted without its data is then left alone: pointing the Sentinels at
+// it would make them forget the replicas they are about to fail over to.
+func (c *checker) masterUnlessLeftToFailover(ctx context.Context, rr *rrvb2.RedisReplication, pods []corev1.Pod) (corev1.Pod, error) {
+	master, sole, err := c.replicationMaster(ctx, rr)
+	if err != nil {
+		return corev1.Pod{}, fmt.Errorf("%w: %w", ErrElectedMasterUnverified, err)
+	}
+	if !sole {
+		return master, nil
+	}
+	lost, err := c.lostItsData(ctx, rr, pods, master)
+	if err != nil {
+		return corev1.Pod{}, fmt.Errorf("%w: %w", ErrElectedMasterUnverified, err)
+	}
+	if lost {
+		log.FromContext(ctx).Info("The only master holds no keys while another pod holds data or cannot be read, leaving the failover to Sentinel",
+			"master", master.Name)
+		return corev1.Pod{}, ErrSentinelUnconverged
+	}
+	return master, nil
+}
+
+func (obs *SentinelObservation) knowsReplica() bool {
+	return slices.ContainsFunc(obs.Reports, func(fields map[string]string) bool {
+		replicas, _ := strconv.Atoi(fields["num-slaves"])
+		return replicas > 0
+	})
 }
 
 // verifyJoiningMaster checks the address that the configured Sentinels agree

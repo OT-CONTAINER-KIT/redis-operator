@@ -11,6 +11,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 )
 
@@ -87,41 +88,10 @@ func TestGetMasterFromReplicationSoleMasterSafetyGuards(t *testing.T) {
 	}
 }
 
-func TestGetMasterFromReplicationWithholdsASoleMasterThatLostItsData(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		keyCounts map[string]int64
-		keyErrs   map[string]error
-		want      string
-	}{
-		{"every pod is empty", nil, nil, "example-replication-1"},
-		{"the master holds data", map[string]int64{"10.0.0.11": 7}, nil, "example-replication-1"},
-		{"the master and a replica hold data", map[string]int64{"10.0.0.11": 7, "10.0.0.12": 7}, nil, "example-replication-1"},
-		{"only a replica holds data", map[string]int64{"10.0.0.12": 7}, nil, ""},
-		{"a replica cannot be read", nil, map[string]error{"10.0.0.10": errors.New("dial timeout")}, ""},
-		{"the master cannot be read", map[string]int64{"10.0.0.12": 7}, map[string]error{"10.0.0.11": errors.New("dial timeout")}, "example-replication-1"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			rr, objects := newReplicationFixture("10.0.0.10", "10.0.0.11", "10.0.0.12")
-			client := &fakeRedisClient{
-				isMasterByHost:    map[string]bool{"10.0.0.11": true},
-				keyCountByHost:    tc.keyCounts,
-				keyCountErrByHost: tc.keyErrs,
-			}
-			c := &checker{redis: client, k8s: k8sfake.NewSimpleClientset(objects...)}
-
-			master, err := c.GetMasterFromReplication(context.Background(), rr)
-			require.NoError(t, err)
-			assert.Equal(t, tc.want, master.Name)
-		})
-	}
-}
-
-func TestGetMasterFromReplicationKeepsAnEmptyMasterWithAttachedReplicas(t *testing.T) {
+func TestGetMasterFromReplicationReturnsASoleMasterThatLostItsData(t *testing.T) {
 	rr, objects := newReplicationFixture("10.0.0.10", "10.0.0.11", "10.0.0.12")
 	client := &fakeRedisClient{
 		isMasterByHost: map[string]bool{"10.0.0.11": true},
-		replicasByHost: map[string]int{"10.0.0.11": 1},
 		keyCountByHost: map[string]int64{"10.0.0.12": 7},
 	}
 	c := &checker{redis: client, k8s: k8sfake.NewSimpleClientset(objects...)}
@@ -131,13 +101,119 @@ func TestGetMasterFromReplicationKeepsAnEmptyMasterWithAttachedReplicas(t *testi
 	assert.Equal(t, "example-replication-1", master.Name)
 }
 
-func TestGetMasterFromReplicationFailsWhenKeyCountsCannotBeRead(t *testing.T) {
-	rr, objects := newReplicationFixture("10.0.0.10", "10.0.0.11", "10.0.0.12")
-	client := &fakeRedisClient{isMasterByHost: map[string]bool{"10.0.0.11": true}}
-	c := &checker{redis: client, k8s: k8sfake.NewSimpleClientset(objects...)}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+// staleElectionFixture has every Sentinel monitor an address no pod holds,
+// while example-replication-1 is the only pod that reports role:master.
+func staleElectionFixture(knownReplicas string) (*checker, *fakeRedisClient, func(context.Context) (corev1.Pod, error)) {
+	rs, _, sentinels := newSentinelFixture("10.0.1.10", "10.0.1.11", "10.0.1.12")
+	rr, redisPods := newReplicationFixture("10.0.0.10", "10.0.0.11", "10.0.0.12")
+	rr.Spec.Size = ptr.To(int32(3))
+	report := sentinelMonitoringAddress("10.0.0.9")
+	report["num-slaves"] = knownReplicas
+	client := &fakeRedisClient{
+		isMasterByHost:       map[string]bool{"10.0.0.11": true},
+		sentinelMasterByHost: map[string]map[string]string{"10.0.1.10": report, "10.0.1.11": report, "10.0.1.12": report},
+	}
+	c := &checker{redis: client, k8s: k8sfake.NewSimpleClientset(append(sentinels, redisPods...)...)}
+	return c, client, func(ctx context.Context) (corev1.Pod, error) {
+		return c.GetSentinelElectedMaster(ctx, rs, rr)
+	}
+}
 
-	_, err := c.GetMasterFromReplication(ctx, rr)
-	require.ErrorIs(t, err, context.Canceled)
+func TestSentinelsThatKnowAReplicaAreNotPointedAtAMasterThatLostItsData(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		keyCounts map[string]int64
+		keyErrs   map[string]error
+		want      string
+		wantErr   error
+	}{
+		{"every pod is empty", nil, nil, "example-replication-1", nil},
+		{"the master holds data", map[string]int64{"10.0.0.11": 7}, nil, "example-replication-1", nil},
+		{"the master and a replica hold data", map[string]int64{"10.0.0.11": 7, "10.0.0.12": 7}, nil, "example-replication-1", nil},
+		{"only a replica holds data", map[string]int64{"10.0.0.12": 7}, nil, "", ErrSentinelUnconverged},
+		{"a replica cannot be read", nil, map[string]error{"10.0.0.10": errors.New("dial timeout")}, "", ErrSentinelUnconverged},
+		{"the master cannot be read", map[string]int64{"10.0.0.12": 7}, map[string]error{"10.0.0.11": errors.New("dial timeout")}, "example-replication-1", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, client, electedMaster := staleElectionFixture("2")
+			client.keyCountByHost = tc.keyCounts
+			client.keyCountErrByHost = tc.keyErrs
+
+			master, err := electedMaster(context.Background())
+			require.ErrorIs(t, err, tc.wantErr)
+			assert.Equal(t, tc.want, master.Name)
+		})
+	}
+}
+
+func TestSentinelsThatKnowNoReplicaLeaveTheMasterToTheFallback(t *testing.T) {
+	for _, knownReplicas := range []string{"0", "", "unknown"} {
+		_, client, electedMaster := staleElectionFixture(knownReplicas)
+		client.keyCountByHost = map[string]int64{"10.0.0.12": 7}
+
+		master, err := electedMaster(context.Background())
+		require.NoError(t, err, knownReplicas)
+		assert.Empty(t, master.Name, knownReplicas)
+	}
+}
+
+func TestOneSentinelThatKnowsAReplicaKeepsTheMasterThatLostItsData(t *testing.T) {
+	_, client, electedMaster := staleElectionFixture("0")
+	knowsReplica := sentinelMonitoringAddress("10.0.0.9")
+	knowsReplica["num-slaves"] = "1"
+	client.sentinelMasterByHost["10.0.1.12"] = knowsReplica
+	client.keyCountByHost = map[string]int64{"10.0.0.12": 7}
+
+	_, err := electedMaster(context.Background())
+	require.ErrorIs(t, err, ErrSentinelUnconverged)
+}
+
+func TestSentinelsThatKnowAReplicaKeepAMasterWithAttachedReplicas(t *testing.T) {
+	_, client, electedMaster := staleElectionFixture("2")
+	client.replicasByHost = map[string]int{"10.0.0.11": 1}
+	client.keyCountByHost = map[string]int64{"10.0.0.12": 7}
+
+	master, err := electedMaster(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, "example-replication-1", master.Name)
+}
+
+func TestSentinelsThatKnowAReplicaWaitWhenTheReplicationCannotBeRead(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		failingLookup int
+	}{
+		{"the master lookup fails", 2},
+		{"the key counts cannot be read", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, client, electedMaster := staleElectionFixture("2")
+			client.keyCountByHost = map[string]int64{"10.0.0.12": 7}
+			lookups := 0
+			c.k8s.(*k8sfake.Clientset).PrependReactor("get", "statefulsets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if action.(k8stesting.GetAction).GetName() != "example-replication" {
+					return false, nil, nil
+				}
+				lookups++
+				return lookups == tc.failingLookup, nil, errors.New("apiserver unavailable")
+			})
+
+			_, err := electedMaster(context.Background())
+			require.ErrorIs(t, err, ErrElectedMasterUnverified)
+			require.ErrorContains(t, err, "apiserver unavailable")
+			require.Equal(t, tc.failingLookup, lookups)
+		})
+	}
+}
+
+func TestSentinelsKeepTheMasterTheyMonitorAfterItWasEmptied(t *testing.T) {
+	_, client, electedMaster := staleElectionFixture("2")
+	for _, report := range client.sentinelMasterByHost {
+		report["ip"] = "10.0.0.11"
+	}
+	client.keyCountByHost = map[string]int64{"10.0.0.12": 7}
+
+	master, err := electedMaster(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, "example-replication-1", master.Name)
 }
