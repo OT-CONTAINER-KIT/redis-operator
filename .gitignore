@@ -40,3 +40,7 @@ docs/tutorials/
 coverage.txt
 
 .claude
+
+# Redis backup files — never commit these
+*.rdb
+*.dump
