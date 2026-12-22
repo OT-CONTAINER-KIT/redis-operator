@@ -578,6 +578,7 @@ _Appears in:_
 | `terminationGracePeriodSeconds` _integer_ |  |  |  |
 | `serviceAccountName` _string_ |  |  |  |
 | `pdb` _[RedisPodDisruptionBudget](#redispoddisruptionbudget)_ | PodDisruptionBudget configures a PodDisruptionBudget for the Sentinel pods.<br />The top-level spec.pdb covers only the Redis pods. |  |  |
+| `tlsAuthClients` _string_ | TLSAuthClients sets tls-auth-clients on the Sentinel pods: whether a TLS<br />client must present a certificate. "yes" (the default) requires one,<br />"optional" verifies one if presented, "no" does not ask. Ignored without<br />spec.TLS. With "optional" or "no", set spec.sentinel.redisSecret:<br />otherwise any client that can reach the port can run Sentinel commands.<br />Changing the value replaces the Sentinel pods. |  | Enum: [yes optional no] <br /> |
 
 
 #### SentinelConfig
