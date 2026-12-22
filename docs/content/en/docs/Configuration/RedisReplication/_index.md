@@ -203,6 +203,39 @@ spec:
 - The exporter container has no probes and keeps running when it cannot reach Sentinel (it then reports `redis_up 0`), so a running exporter does not change when the Sentinel pods become ready. As with the exporter of the other kinds, a pod is not ready while its exporter container cannot start, for example because the image cannot be pulled or the container crash-loops. On a new RedisReplication the Sentinel StatefulSet then stops at its first pod and replication is not configured, and on a running one the rolling update stops at the first replaced pod. After correcting the exporter image or settings, delete the pod that is stuck: a StatefulSet does not replace a pod that never became ready on its own.
 - Enabling, disabling or changing the exporter changes the pod template, so the Sentinel pods are replaced according to `spec.sentinel.updateStrategy`. A replaced Sentinel reports no master until the operator has registered the master on it again, as after any other restart of a Sentinel pod. Disabling the exporter also removes the Service. Without `spec.sentinel.redisExporter` the Sentinel pods are unchanged.
 
+## Embedded Sentinel with a Read-Only Root Filesystem
+
+Sentinel rewrites `sentinel.conf` while it runs and exits at startup when it cannot write to that file. By default the sentinel image's entrypoint renders the file in the image's `/etc/redis`, so with `spec.sentinel.securityContext.readOnlyRootFilesystem: true` the Sentinel container exits with `Sentinel config file /etc/redis/sentinel.conf is not writable: Read-only file system`.
+
+To run the embedded Sentinel with a read-only root filesystem, enable the [`GenerateConfigInInitContainer`](../../advance-configuration/feature-gates/#generateconfigininitcontainer) feature gate on the operator. The gate applies to the whole operator, not to one resource: turning it on changes the pod templates of every kind the operator manages and replaces their pods once. The Sentinel pods are then built like the pods of a `RedisSentinel`:
+
+- An `init-config` init container, running the operator image, renders `sentinel.conf` into an `emptyDir` volume mounted at `/etc/redis`. It uses `spec.sentinel.securityContext` and `spec.sentinel.resources`.
+- The Sentinel container starts `redis-sentinel /etc/redis/sentinel.conf` instead of the image entrypoint and rewrites the file in that volume, so nothing is written to the root filesystem. The image must have `redis-sentinel` on its `PATH`.
+- The rendered file has no `sentinel monitor` line. As before, the operator registers the master with `SENTINEL MONITOR` once the Sentinel answers.
+- The file survives a restart of the Sentinel container, which therefore comes back with the same Sentinel ID and the master, replicas and Sentinels it knew. The file is rendered when the pod starts, not at a container restart, so settings that come from the environment are not rendered again then. A replaced pod starts from a newly rendered file.
+- With `spec.TLS`, the `<name>-s-tls` ConfigMap is still included after the rendered TLS settings, so the TLS behaviour described below does not change.
+
+```yaml
+spec:
+  sentinel:
+    size: 3
+    image: quay.io/opstree/redis-sentinel:latest
+    securityContext:
+      readOnlyRootFilesystem: true
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop: ["ALL"]
+```
+
+Sentinel can rewrite the file whichever users the two containers run as, so no `runAsUser` is required. At startup Sentinel logs `Failed to write PID file: Read-only file system`; nothing uses that file and the message can be ignored.
+
+Two things to know when the gate is on, with or without a read-only root:
+
+- **Pods that are already crash looping.** The StatefulSet creates and updates the Sentinel pods in order and waits for each to be ready, so it does not replace a pod that is crash looping when its template changes. Delete such a pod once after correcting the cause. This includes a Sentinel pod that was crash looping on a read-only root before the gate was enabled.
+- **Hostnames.** With `resolveHostnames: "yes"` the file holds the hostnames Sentinel was given. A Sentinel container that restarts while the hostname of its master does not resolve exits with `Can't resolve instance hostname` on Redis 6.2.5; Redis 6.2.14 and newer start and keep retrying.
+
+The feature gate changes the Sentinel pod template whether or not the root filesystem is read-only. If the operator already runs with the gate enabled, upgrading to a version with this behaviour replaces the Sentinel pods of every `RedisReplication` once, following the StatefulSet's update strategy. Without the gate the Sentinel pods are unchanged and need a writable root filesystem.
+
 ## Embedded Sentinel TLS
 
 When `spec.TLS` is set, the embedded Sentinel uses the same TLS secret as the Redis pods:

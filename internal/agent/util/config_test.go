@@ -179,3 +179,42 @@ func TestAppendExternalConfig(t *testing.T) {
 		}
 	})
 }
+
+// Sentinel must be able to write to the file whoever rendered it, and a
+// second run must not trip over a file a different user owns by then: the
+// file is replaced, not written into.
+func TestCommitRewritable(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sentinel.conf")
+	if err := os.WriteFile(path, []byte("sentinel monitor mymaster 10.0.0.1 6379 2\n"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := NewConfig(path)
+	cfg.Append("port", "26379")
+	if err := cfg.CommitRewritable(); err != nil {
+		t.Fatalf("CommitRewritable failed: %v", err)
+	}
+
+	contents, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile failed: %v", err)
+	}
+	if got := string(contents); got != "\nport 26379" {
+		t.Errorf("the previous file must be replaced, got:\n%s", got)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o666 {
+		t.Errorf("expected mode 0666, got %o", mode)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Errorf("expected only sentinel.conf in %s, got %v", dir, entries)
+	}
+}
