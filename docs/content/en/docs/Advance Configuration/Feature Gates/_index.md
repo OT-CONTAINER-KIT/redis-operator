@@ -49,6 +49,10 @@ featureGates:
 
 When enabled, Redis configuration will be generated using an init container instead of a regular container. This is an alpha feature and may change in future releases.
 
+The gate also covers Sentinel: the pods of a `RedisSentinel` and the embedded Sentinel pods of a `RedisReplication` (`spec.sentinel`) get an `init-config` container that renders `sentinel.conf` into a volume mounted at `/etc/redis`, and Sentinel starts from that file instead of through the image entrypoint. This is what lets Sentinel run with a read-only root filesystem; see [Embedded Sentinel with a Read-Only Root Filesystem](../../configuration/redisreplication/#embedded-sentinel-with-a-read-only-root-filesystem).
+
+The gate applies to the whole operator. Enabling or disabling it changes the pod templates of every kind the operator manages, so their pods are replaced once.
+
 **Default**: `false`
 
 **Usage**:

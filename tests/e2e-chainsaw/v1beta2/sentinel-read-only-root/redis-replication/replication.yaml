@@ -1,0 +1,34 @@
+---
+apiVersion: redis.redis.opstreelabs.in/v1beta2
+kind: RedisReplication
+metadata:
+  name: redis-replication-ro
+spec:
+  clusterSize: 3
+  podSecurityContext:
+    runAsUser: 1000
+    fsGroup: 1000
+  kubernetesConfig:
+    image: quay.io/opstree/redis:latest
+    imagePullPolicy: IfNotPresent
+    redisSecret:
+      name: redis-secret
+      key: password
+  sentinel:
+    size: 3
+    image: quay.io/opstree/redis-sentinel:latest
+    imagePullPolicy: IfNotPresent
+    downAfterMilliseconds: "5000"
+    failoverTimeout: "10000"
+    redisSecret:
+      name: redis-sentinel-secret
+      key: password
+    # No runAsUser on purpose: the init container that renders sentinel.conf
+    # and Sentinel then run as the different default users of their images,
+    # and Sentinel must still be able to rewrite the file.
+    securityContext:
+      readOnlyRootFilesystem: true
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop:
+          - ALL
