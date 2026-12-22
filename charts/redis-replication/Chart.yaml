@@ -1,7 +1,7 @@
 apiVersion: v2
 name: redis-replication
 description: Provides easy redis setup definitions for Kubernetes services, and deployment.
-version: 0.17.3
+version: 0.17.4
 appVersion: "0.17.1"
 type: application
 engine: gotpl

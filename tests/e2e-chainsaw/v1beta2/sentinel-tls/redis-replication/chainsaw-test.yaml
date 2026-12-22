@@ -94,6 +94,56 @@ spec:
             check:
               (contains($stdout, 'every sentinel monitors the TLS master')): true
 
+    - name: Scrape the Sentinel exporters
+      description: >
+        spec.sentinel.redisExporter adds a redis-exporter container to every
+        Sentinel pod and the <name>-s-metrics Service in front of them. This
+        scrapes each pod and the Service from inside the cluster. redis_up 1
+        means the exporter passed the client certificate check and
+        authenticated with the Sentinel password; the master status and the
+        Sentinel and replica counts are what that Sentinel reports for
+        mymaster, which the previous step waited for. The output is read from
+        the pod log once the pod has finished, because an attached kubectl run
+        can miss its first lines.
+      try:
+        - script:
+            timeout: 300s
+            content: |
+              #!/bin/bash
+              set -u
+              OUT=""
+              for i in $(seq 1 12); do
+                IPS=$(kubectl get pods -n ${NAMESPACE} -l app=redis-replication-tls-s -o jsonpath='{.items[*].status.podIP}')
+                TARGETS="${IPS} redis-replication-tls-s-metrics.${NAMESPACE}.svc.cluster.local"
+                kubectl delete pod -n ${NAMESPACE} metrics-check --ignore-not-found >/dev/null 2>&1
+                kubectl run -n ${NAMESPACE} metrics-check --restart=Never --image=busybox:1.36 --quiet -- sh -c \
+                  "for t in ${TARGETS}; do wget -qO- --timeout=5 http://\$t:9121/metrics || echo \"scrape of \$t failed\"; done" >/dev/null
+                kubectl wait -n ${NAMESPACE} pod/metrics-check --for=jsonpath='{.status.phase}'=Succeeded --timeout=60s >/dev/null 2>&1
+                OUT=$(kubectl logs -n ${NAMESPACE} metrics-check 2>&1)
+                UP=$(echo "${OUT}" | grep -c '^redis_up 1$')
+                STATUS=$(echo "${OUT}" | grep -cE '^redis_sentinel_master_status\{.*master_name="mymaster".*master_status="ok".*\} 1$')
+                SENTINELS=$(echo "${OUT}" | grep -cE '^redis_sentinel_master_sentinels\{.*master_name="mymaster".*\} 3$')
+                SLAVES=$(echo "${OUT}" | grep -cE '^redis_sentinel_master_slaves\{.*master_name="mymaster".*\} 2$')
+                if [ "${UP}" = "4" ] && [ "${STATUS}" = "4" ] && [ "${SENTINELS}" = "4" ] && [ "${SLAVES}" = "4" ]; then
+                  echo "every sentinel exporter reports the monitored master"
+                  exit 0
+                fi
+                echo "attempt ${i}: targets=${TARGETS} redis_up=${UP} master_status_ok=${STATUS} sentinels=${SENTINELS} slaves=${SLAVES}, want 4 of each"
+                sleep 5
+              done
+              echo "${OUT}" | grep -E '^redis_up|^redis_sentinel_master|^redis_exporter_last_scrape_error|failed'
+              exit 1
+            check:
+              (contains($stdout, 'every sentinel exporter reports the monitored master')): true
+      catch:
+        - script:
+            timeout: 30s
+            content: |
+              kubectl get pods,services,endpoints --namespace "${NAMESPACE}" -o wide
+              for S in 0 1 2; do
+                kubectl logs --namespace "${NAMESPACE}" redis-replication-tls-s-${S} -c redis-exporter --tail=20
+              done
+
     - name: Assert Sentinel refuses plain and certificate-less clients
       description: >
         tls-auth-clients yes overrides the entrypoint's "optional", so a client

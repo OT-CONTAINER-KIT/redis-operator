@@ -309,3 +309,26 @@ sentinel:
     minAvailable:
     # -- Maximum number of Sentinel pods that can be unavailable. Takes precedence over minAvailable.
     maxUnavailable:
+  redisExporter:
+    # -- Add a redis-exporter container to the Sentinel pods and expose it through the `<name>-s-metrics` Service. The top-level `redisExporter` covers only the Redis pods.
+    enabled: false
+    # -- Image of the Sentinel exporter container.
+    image: quay.io/opstree/redis-exporter
+    # -- Image tag of the Sentinel exporter container.
+    tag: "v1.44.0"
+    # -- Image pull policy of the Sentinel exporter container.
+    imagePullPolicy: IfNotPresent
+    # -- Resource requests and limits of the Sentinel exporter container.
+    resources: {}
+      # requests:
+      #   cpu: 100m
+      #   memory: 128Mi
+      # limits:
+      #   cpu: 100m
+      #   memory: 128Mi
+    # -- Additional environment variables for the Sentinel exporter container.
+    env: []
+      # - name: VAR_NAME
+      #   value: "value1"
+    # -- Container-level security context for the Sentinel exporter container.
+    securityContext: {}

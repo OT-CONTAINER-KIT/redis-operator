@@ -219,4 +219,21 @@ spec:
       {{- end }}
     {{- end }}
     {{- end }}
+    {{- with .Values.sentinel.redisExporter }}
+    {{- if .enabled }}
+    redisExporter:
+      enabled: true
+      image: "{{ .image }}:{{ .tag }}"
+      imagePullPolicy: "{{ .imagePullPolicy }}"
+      {{- if .resources }}
+      resources: {{ toYaml .resources | nindent 8 }}
+      {{- end }}
+      {{- if .env }}
+      env: {{ toYaml .env | nindent 8 }}
+      {{- end }}
+      {{- if .securityContext }}
+      securityContext: {{ toYaml .securityContext | nindent 8 }}
+      {{- end }}
+    {{- end }}
+    {{- end }}
   {{- end }}
