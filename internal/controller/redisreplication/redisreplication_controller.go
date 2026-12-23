@@ -364,6 +364,11 @@ func (r *Reconciler) sentinelMonitorsRetiredAddress(ctx context.Context, instanc
 	if !canEvaluateRetiredAddress(topology, obs) {
 		return false, nil
 	}
+	// Checked here as well as in unreadyStatefulSet because the election is read
+	// again before a repair, when a pod may have been replaced since.
+	if instance.EnableSentinel() && !r.replicationStatefulSetsReady(ctx, instance) {
+		return false, nil
+	}
 	pods, err := redishealer.PodsOfStatefulSet(ctx, r.K8sClient, instance.Namespace, instance.RedisStatefulSet())
 	if err != nil || len(pods) != int(ptr.Deref(instance.Spec.Size, 1)) {
 		return false, err
@@ -374,6 +379,11 @@ func (r *Reconciler) sentinelMonitorsRetiredAddress(ctx context.Context, instanc
 		}
 	}
 	return true, nil
+}
+
+func (r *Reconciler) replicationStatefulSetsReady(ctx context.Context, instance *rrvb2.RedisReplication) bool {
+	return r.statefulSetRolloutState(ctx, instance.Namespace, instance.SentinelStatefulSet()) == statefulSetReady &&
+		r.statefulSetRolloutState(ctx, instance.Namespace, instance.RedisStatefulSet()) == statefulSetReady
 }
 
 func initialStandaloneBootstrap(instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, obs *redishealer.SentinelObservation) bool {
@@ -641,7 +651,7 @@ func (r *Reconciler) unreadyStatefulSet(ctx context.Context, instance *rrvb2.Red
 	if !instance.EnableSentinel() {
 		return "", r.statefulSetRolloutState(ctx, instance.Namespace, instance.RedisStatefulSet()).isRolling()
 	}
-	verified := hasVerifiedSentinelElection(obs)
+	verified := hasVerifiedSentinelElection(obs) && r.electedHostIsCurrentPod(ctx, instance, obs)
 	sentinelUnready, sentinelRolling := r.checkSentinelStatefulSet(ctx, instance, obs, verified)
 	if sentinelUnready {
 		return instance.SentinelStatefulSet(), sentinelRolling
@@ -651,6 +661,19 @@ func (r *Reconciler) unreadyStatefulSet(ctx context.Context, instance *rrvb2.Red
 		return "", sentinelRolling || state.isRolling()
 	}
 	return instance.RedisStatefulSet(), state.isRolling()
+}
+
+// electedHostIsCurrentPod keeps recovery from a retired Sentinel address behind
+// the full readiness gate: there the operator picks the master itself, which is
+// not safe while pods are still being replaced.
+func (r *Reconciler) electedHostIsCurrentPod(ctx context.Context, instance *rrvb2.RedisReplication, obs *redishealer.SentinelObservation) bool {
+	pods, err := redishealer.PodsOfStatefulSet(ctx, r.K8sClient, instance.Namespace, instance.RedisStatefulSet())
+	if err != nil {
+		return false
+	}
+	return slices.ContainsFunc(pods, func(pod corev1.Pod) bool {
+		return redishealer.SentinelHostMatchesPod(obs.ElectedHost, instance.Namespace, &pod)
+	})
 }
 
 func (r *Reconciler) checkSentinelStatefulSet(ctx context.Context, instance *rrvb2.RedisReplication, obs *redishealer.SentinelObservation, verified bool) (unready, rolling bool) {

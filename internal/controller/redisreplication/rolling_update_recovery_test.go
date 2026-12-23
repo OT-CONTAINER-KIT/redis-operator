@@ -239,6 +239,58 @@ func TestRollingUpdateRefusesEmptyMasterHoldingZeroKeys(t *testing.T) {
 	require.Empty(t, f.configured)
 }
 
+func TestRollingUpdateDefersRetiredAddressRecoveryUntilReady(t *testing.T) {
+	for name, topology := range map[string]struct{ masters, slaves []string }{
+		"all masters": {masters: []string{pod0, pod1, pod2}},
+		"two masters": {masters: []string{pod0, pod2}, slaves: []string{pod1}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newRollingUpdateFixture(t)
+			// No pod holds the address the Sentinels agree on, and the recorded
+			// master holds keys, so the key-count guard does not stop recovery.
+			setSentinelIP(f, "10.0.0.99")
+			f.inst.Status.MasterNode = pod0
+			f.Checker = keyCountsOf(map[string]int64{pod0: 50, pod1: 100, pod2: 100})
+			f.RedisReplicationTopology = topologyOf(topology.masters, topology.slaves, nil)
+
+			require.Equal(t, rollingUpdateRequeueInterval, reconcileRolling(t, f).RequeueAfter)
+			require.Empty(t, f.writes)
+			require.Empty(t, f.configured)
+
+			rolling := appsv1.StatefulSetUpdateStrategy{Type: appsv1.RollingUpdateStatefulSetStrategyType}
+			setStatefulSetState(t, f, f.inst.RedisStatefulSet(), rolling, 2, rollingStatus(2, 3, 3, 3, "r-2", "r-2"))
+			reconcileRolling(t, f)
+			require.Len(t, f.writes, 1)
+		})
+	}
+}
+
+func TestRollingUpdateRefusesAddressRetiredBeforeRecheck(t *testing.T) {
+	for name, topology := range map[string]struct{ masters, slaves []string }{
+		"all masters": {masters: []string{pod0, pod1, pod2}},
+		"two masters": {masters: []string{pod0, pod2}, slaves: []string{pod1}},
+		"sole master": {masters: []string{pod0}, slaves: []string{pod1, pod2}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newRollingUpdateFixture(t)
+			f.Checker = keyCountsOf(map[string]int64{pod0: 50, pod1: 100, pod2: 100})
+			f.RedisReplicationAttachedSlaves = func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, string) int {
+				return 0
+			}
+			observed := topologyOf(topology.masters, topology.slaves, nil)
+			f.RedisReplicationTopology = func(ctx context.Context, c kubernetes.Interface, rr *rrvb2.RedisReplication) (k8sutils.RedisReplicationTopology, error) {
+				// The readiness gate has passed; the elected pod is replaced now.
+				setSentinelIP(f, "10.0.0.99")
+				return observed(ctx, c, rr)
+			}
+
+			require.NotZero(t, reconcileRolling(t, f).RequeueAfter)
+			require.Empty(t, f.writes)
+			require.Empty(t, f.configured)
+		})
+	}
+}
+
 func TestRollingUpdatePreservesSentinelSafetyGuards(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
