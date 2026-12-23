@@ -280,7 +280,22 @@ func (r *Reconciler) createRedisReplicationLink(ctx context.Context, instance *r
 	if r.CreateRedisReplicationLink != nil {
 		return r.CreateRedisReplicationLink(ctx, r.K8sClient, instance, targets, realMaster)
 	}
-	return k8sutils.CreateMasterSlaveReplication(ctx, r.K8sClient, instance, targets, realMaster)
+	linkByHostname, err := r.linkReplicationByHostname(ctx, instance)
+	if err != nil {
+		return err
+	}
+	return k8sutils.CreateMasterSlaveReplication(ctx, r.K8sClient, instance, targets, realMaster, linkByHostname)
+}
+
+func (r *Reconciler) linkReplicationByHostname(ctx context.Context, inst *rrvb2.RedisReplication) (bool, error) {
+	if inst.EnableSentinel() {
+		return inst.Spec.Sentinel.ResolveHostnames == "yes", nil
+	}
+	rs, err := r.linkedStandaloneSentinel(ctx, inst)
+	if err != nil || rs == nil || rs.Spec.RedisSentinelConfig == nil {
+		return false, err
+	}
+	return rs.Spec.RedisSentinelConfig.ResolveHostnames == "yes", nil
 }
 
 func (r *Reconciler) configureReplicationSentinel(ctx context.Context, instance *rrvb2.RedisReplication, masterPodName string, obs *redishealer.SentinelObservation) error {

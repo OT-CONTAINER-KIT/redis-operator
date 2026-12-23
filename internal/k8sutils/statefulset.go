@@ -547,13 +547,8 @@ func generateContainerDef(name string, containerParams containerParameters, clus
 	}
 
 	if features.Enabled(features.GenerateConfigInInitContainer) {
-		if sentinelCntr {
-			redis.Command = []string{"redis-sentinel"}
-			redis.Args = []string{"/etc/redis/sentinel.conf"}
-		} else {
-			redis.Command = []string{"redis-server"}
-			redis.Args = []string{"/etc/redis/redis.conf"}
-		}
+		cfg := initConfigFor(containerParams.Role)
+		redis.Command, redis.Args = cfg.Command, cfg.Args
 	}
 
 	setPreStopHook(&redis, containerParams)
@@ -1010,9 +1005,8 @@ func configInitContainer(role, name string, securityContext *corev1.SecurityCont
 		ptr.Deref(containerParams.AdditionalEnvVariable, []corev1.EnvVar{})...,
 	)
 
-	mounts := []corev1.VolumeMount{
-		generateConfigVolumeMount(common.VolumeNameConfig),
-	}
+	container := initConfigFor(role).InitContainer
+	mounts := container.VolumeMounts
 	if externalConfig != nil {
 		mounts = append(mounts, externalConfigMount)
 	}
@@ -1029,20 +1023,61 @@ func configInitContainer(role, name string, securityContext *corev1.SecurityCont
 		envVars = append(envVars, corev1.EnvVar{Name: consts.ENV_KEY_AOF_DATA_ROOT, Value: aofDataRoot})
 	}
 
-	args := []string{"bootstrap"}
+	container.Resources = ptr.Deref(containerParams.Resources, corev1.ResourceRequirements{})
+	container.SecurityContext = securityContext
+	container.Env = getEnvironmentVariables(containerParams, clusterVersion, envVars)
+	container.VolumeMounts = mounts
+	return container
+}
+
+// InitConfig is what a pod needs to start its server from a configuration
+// file that an init container renders, instead of through the image
+// entrypoint.
+type InitConfig struct {
+	// InitContainer renders the file into Volume. The caller adds what its
+	// pod needs beyond that: the environment the file is rendered from,
+	// further mounts, resources and the security context.
+	InitContainer corev1.Container
+	// Volume is the emptyDir that holds the file, and VolumeMount mounts it
+	// in the server container.
+	Volume      corev1.Volume
+	VolumeMount corev1.VolumeMount
+	// Command and Args start the server from the file.
+	Command []string
+	Args    []string
+}
+
+// SentinelInitConfig returns the InitConfig of a Sentinel pod.
+func SentinelInitConfig() InitConfig {
+	return newInitConfig("redis-sentinel", "sentinel.conf", "--sentinel")
+}
+
+func redisInitConfig() InitConfig {
+	return newInitConfig("redis-server", "redis.conf")
+}
+
+func initConfigFor(role string) InitConfig {
 	if role == "sentinel" {
-		args = append(args, "--sentinel")
+		return SentinelInitConfig()
 	}
-	return corev1.Container{
-		Args:            args,
-		Resources:       ptr.Deref(containerParams.Resources, corev1.ResourceRequirements{}),
-		Name:            "init-config",
-		Image:           envs.GetInitContainerImage(),
-		ImagePullPolicy: corev1.PullIfNotPresent,
-		Command:         []string{"/operator", "agent"},
-		SecurityContext: securityContext,
-		Env:             getEnvironmentVariables(containerParams, clusterVersion, envVars),
-		VolumeMounts:    mounts,
+	return redisInitConfig()
+}
+
+func newInitConfig(server, file string, bootstrapFlags ...string) InitConfig {
+	mount := generateConfigVolumeMount(common.VolumeNameConfig)
+	return InitConfig{
+		InitContainer: corev1.Container{
+			Name:            "init-config",
+			Image:           envs.GetInitContainerImage(),
+			ImagePullPolicy: corev1.PullIfNotPresent,
+			Command:         []string{"/operator", "agent"},
+			Args:            append([]string{"bootstrap"}, bootstrapFlags...),
+			VolumeMounts:    []corev1.VolumeMount{mount},
+		},
+		Volume:      generateConfigVolume(common.VolumeNameConfig),
+		VolumeMount: mount,
+		Command:     []string{server},
+		Args:        []string{path.Join(mount.MountPath, file)},
 	}
 }
 
@@ -1245,24 +1280,8 @@ func GetProbeInfo(probe *corev1.Probe, sentinel, enableTLS bool) *corev1.Probe {
 	if probe == nil {
 		probe = &corev1.Probe{}
 	}
-	if probe.Exec == nil && probe.HTTPGet == nil && probe.TCPSocket == nil && probe.GRPC == nil {
-		redisHealthCheck := []string{
-			"redis-cli",
-			"-h", "$(hostname)",
-		}
-		if sentinel {
-			redisHealthCheck = append(redisHealthCheck, "-p", "${SENTINEL_PORT}")
-		} else {
-			redisHealthCheck = append(redisHealthCheck, "-p", "${REDIS_PORT}")
-		}
-		if enableTLS {
-			redisHealthCheck = append(redisHealthCheck, "--tls", "--cert", "${REDIS_TLS_CERT}", "--key", "${REDIS_TLS_CERT_KEY}", "${REDIS_TLS_CA_CERT:+--cacert}", "${REDIS_TLS_CA_CERT}")
-		}
-		redisHealthCheck = append(redisHealthCheck, "ping")
-
-		redisHealthCheckSubshell := strings.Join(redisHealthCheck, " ")
-
-		healthCheckScript := redisCLIAuthSanitizer + "\n" + "RESP=\"$(" + redisHealthCheckSubshell + ")\"\n" + "[ \"$RESP\" = \"PONG\" ]"
+	if !probeHasHandler(probe) {
+		healthCheckScript := redisCLIAuthSanitizer + "\n" + "RESP=\"$(" + redisCLIProbeCommand(sentinel, enableTLS, "ping") + ")\"\n" + "[ \"$RESP\" = \"PONG\" ]"
 
 		// `-e` causes the shell to exit immediately if a (nontested) command fails
 		probe.ProbeHandler = corev1.ProbeHandler{
@@ -1272,6 +1291,42 @@ func GetProbeInfo(probe *corev1.Probe, sentinel, enableTLS bool) *corev1.Probe {
 		}
 	}
 	return probe
+}
+
+func probeHasHandler(probe *corev1.Probe) bool {
+	return probe.Exec != nil || probe.HTTPGet != nil || probe.TCPSocket != nil || probe.GRPC != nil
+}
+
+// redisCLIProbeCommand renders the redis-cli invocation the default probes run
+// against the local Redis or Sentinel, followed by args.
+func redisCLIProbeCommand(sentinel, enableTLS bool, args ...string) string {
+	command := []string{"redis-cli", "-h", "$(hostname)"}
+	if sentinel {
+		command = append(command, "-p", "${SENTINEL_PORT}")
+	} else {
+		command = append(command, "-p", "${REDIS_PORT}")
+	}
+	if enableTLS {
+		command = append(command, "--tls", "--cert", "${REDIS_TLS_CERT}", "--key", "${REDIS_TLS_CERT_KEY}", "${REDIS_TLS_CA_CERT:+--cacert}", "${REDIS_TLS_CA_CERT}")
+	}
+	return strings.Join(append(command, args...), " ")
+}
+
+// sentinelMasterReadinessScript reports a Sentinel ready only once it monitors
+// MASTER_GROUP_NAME at a real address. A Sentinel started from the image
+// entrypoint monitors 0.0.0.0 until the operator sends SENTINEL MONITOR, and
+// answers PING all along; clients that ask it for the master get 0.0.0.0.
+//
+// The reply must be exactly a host and a numeric port: a nil reply (unknown
+// group) or an error such as NOAUTH does not split into two words.
+func sentinelMasterReadinessScript(enableTLS bool) string {
+	return redisCLIAuthSanitizer + "\n" +
+		"set -f\n" +
+		"RESP=\"$(" + redisCLIProbeCommand(true, enableTLS, "sentinel", "get-master-addr-by-name", "\"${MASTER_GROUP_NAME}\"") + ")\"\n" +
+		"set -- $RESP\n" +
+		"[ \"$#\" -eq 2 ]\n" +
+		"case \"$1\" in 0.0.0.0|::) exit 1 ;; esac\n" +
+		"case \"$2\" in *[!0-9]*) exit 1 ;; esac"
 }
 
 // getEnvironmentVariables returns all the required Environment Variables

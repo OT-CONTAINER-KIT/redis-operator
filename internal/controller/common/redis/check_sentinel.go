@@ -101,6 +101,10 @@ type SentinelObservation struct {
 	Reports            []map[string]string
 	ElectedHost        string
 	agreedHost         string
+	// missingVoters records that fewer Sentinel pods exist than the spec asks for.
+	missingVoters bool
+	// unobservedVoters records that an existing Sentinel pod could not be read.
+	unobservedVoters bool
 	// TrackedReplicas records membership for each owned Redis pod in a completed replica lookup.
 	TrackedReplicas map[string]bool
 }
@@ -109,6 +113,21 @@ type SentinelObservation struct {
 // can join the group but the existing voters cannot yet elect a master.
 func (obs *SentinelObservation) InitializingHost() string {
 	if obs == nil || obs.ElectedHost != "" || obs.Incomplete || obs.FailoverInProgress || obs.Uninitialized == 0 {
+		return ""
+	}
+	return obs.agreedHost
+}
+
+// joiningHost returns the address every configured Sentinel monitors when the
+// only reason the observation is incomplete is Sentinel pods that do not exist
+// yet. An OrderedReady StatefulSet creates the next Sentinel only once the
+// previous one is Ready, and a Sentinel that still monitors the bootstrap
+// address may not be Ready, so these Sentinels must be configured before the
+// missing ones exist. Every existing pod must have been read, at least one must
+// monitor a master, all of them must agree and none may be failing over.
+func (obs *SentinelObservation) joiningHost() string {
+	if obs == nil || !obs.missingVoters || obs.unobservedVoters || obs.FailoverInProgress ||
+		obs.Monitored == 0 || obs.Uninitialized == 0 {
 		return ""
 	}
 	return obs.agreedHost
@@ -140,7 +159,8 @@ func ObserveSentinels(ctx context.Context, client redis.Client, voters *Sentinel
 
 func (voters *SentinelVoters) observeElection(ctx context.Context, client redis.Client, candidates []corev1.Pod) (SentinelObservation, []redis.Service, error) {
 	var obs SentinelObservation
-	obs.Incomplete = len(voters.Pods) < voters.ExpectedSize
+	obs.missingVoters = len(voters.Pods) < voters.ExpectedSize
+	obs.Incomplete = obs.missingVoters
 	var monitors []redis.Service
 	probeable := 0
 	var maxEpoch uint64
@@ -149,6 +169,7 @@ func (voters *SentinelVoters) observeElection(ctx context.Context, client redis.
 	for _, pod := range voters.Pods {
 		if !voters.canQuery(&pod) {
 			obs.Incomplete = true
+			obs.unobservedVoters = true
 			continue
 		}
 		probeable++
@@ -160,6 +181,7 @@ func (voters *SentinelVoters) observeElection(ctx context.Context, client redis.
 			}
 			log.FromContext(ctx).V(1).Info("could not read sentinel master", "pod", pod.Name, "error", err)
 			obs.Incomplete = true
+			obs.unobservedVoters = true
 			obs.UnreachablePods = append(obs.UnreachablePods, pod.Name)
 			continue
 		}
@@ -238,6 +260,7 @@ func (obs *SentinelObservation) countVote(fields map[string]string, maxEpoch uin
 	epoch, err := strconv.ParseUint(fields["config-epoch"], 10, 64)
 	if err != nil {
 		obs.Incomplete = true
+		obs.unobservedVoters = true
 		return maxEpoch
 	}
 	if epoch < maxEpoch {
@@ -354,6 +377,9 @@ func (c *checker) GetSentinelElectedMaster(ctx context.Context, rs *rsvb2.RedisS
 	if err != nil {
 		return corev1.Pod{}, fmt.Errorf("%w: %w", ErrSentinelLookup, err)
 	}
+	if host := obs.joiningHost(); host != "" {
+		return c.verifyJoiningMaster(ctx, rr, pods, host)
+	}
 	return c.masterFromObservation(ctx, rr, pods, &obs)
 }
 
@@ -376,6 +402,37 @@ func (c *checker) masterFromObservation(ctx context.Context, rr *rrvb2.RedisRepl
 		return corev1.Pod{}, ErrElectedMasterUnverified
 	}
 	return pod, nil
+}
+
+// verifyJoiningMaster checks the address that the configured Sentinels agree
+// on before uninitialized Sentinels are pointed at it: fewer Sentinels than a
+// quorum vouch for it, so the pod must report role:master and every other
+// Redis pod must report that it is not a master.
+func (c *checker) verifyJoiningMaster(ctx context.Context, rr *rrvb2.RedisReplication, pods []corev1.Pod, host string) (corev1.Pod, error) {
+	master, err := c.verifyElectedMaster(ctx, rr, pods, host)
+	if err != nil {
+		return corev1.Pod{}, fmt.Errorf("%w (%s): %w", ErrElectedMasterUnverified, host, err)
+	}
+	if master.Name == "" {
+		return corev1.Pod{}, fmt.Errorf("%w (%s): not a Redis master", ErrElectedMasterUnverified, host)
+	}
+	password, err := c.GetPassword(ctx, rr.Namespace, rr.Spec.KubernetesConfig.ExistingPasswordSecret)
+	if err != nil {
+		return corev1.Pod{}, err
+	}
+	for _, pod := range pods {
+		if pod.Name == master.Name {
+			continue
+		}
+		other, err := c.probeMasterRole(ctx, rr, pod, password)
+		if err != nil {
+			return corev1.Pod{}, fmt.Errorf("%w (%s): %w", ErrElectedMasterUnverified, host, err)
+		}
+		if other {
+			return corev1.Pod{}, fmt.Errorf("%w (%s): %s also reports role:master", ErrElectedMasterUnverified, host, pod.Name)
+		}
+	}
+	return master, nil
 }
 
 func (c *checker) verifyElectedMaster(ctx context.Context, rr *rrvb2.RedisReplication, pods []corev1.Pod, host string) (corev1.Pod, error) {
