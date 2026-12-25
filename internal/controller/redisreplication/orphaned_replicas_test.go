@@ -134,11 +134,14 @@ func TestReconcilePartiallyDisconnectedReplicas(t *testing.T) {
 		orphanKeys int64
 		wantWrite  bool
 		retry      time.Duration
+		probes     int
 	}{
-		{"embedded Sentinel with orphan", false, oldIP, 0, true, 30 * time.Second},
-		{"embedded Sentinel with reconnecting replica", false, masterIP, 0, false, 30 * time.Second},
-		{"standalone Sentinel with orphan", true, oldIP, 0, true, 30 * time.Second},
-		{"standalone Sentinel with empty master and orphan holding data", true, oldIP, 100, false, time.Minute},
+		{"embedded Sentinel with orphan", false, oldIP, 0, true, 30 * time.Second, 3},
+		{"embedded Sentinel with reconnecting replica", false, masterIP, 0, false, 30 * time.Second, 3},
+		{"standalone Sentinel with orphan", true, oldIP, 0, true, 30 * time.Second, 3},
+		// The empty master feeds a replica, so it is not a master that merely
+		// restarted: the survey reads every pod and the refusal stands.
+		{"standalone Sentinel with empty master and orphan holding data", true, oldIP, 100, false, time.Minute, 6},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newRecoveryFixture(t)
@@ -149,11 +152,16 @@ func TestReconcilePartiallyDisconnectedReplicas(t *testing.T) {
 			f.info["10.0.0.10"]["master_host"] = masterIP
 			f.info["10.0.0.10"]["master_link_status"] = "up"
 			f.info["10.0.0.12"]["master_host"] = tc.upstream
-			f.Checker = keyCountsOf(map[string]int64{pod1: 0, pod2: tc.orphanKeys})
+			f.Checker = keyCountsOf(map[string]int64{pod0: 0, pod1: 0, pod2: tc.orphanKeys})
+			for _, info := range f.info {
+				info["master_replid"], info["master_repl_offset"] = lostStream, "500"
+				info["master_replid2"], info["second_repl_offset"] = noStream, "-1"
+			}
+			f.info["10.0.0.10"]["connected_slaves"], f.info["10.0.0.12"]["connected_slaves"] = "0", "0"
 
 			require.Equal(t, tc.retry, f.reconcile(t))
 			require.Len(t, f.sentinelClient.(*fakeSentinelInfoClient).connections, 6)
-			require.Equal(t, 3, f.probes)
+			require.Equal(t, tc.probes, f.probes)
 			require.Empty(t, f.configured)
 			if tc.wantWrite {
 				require.Equal(t, [][]string{{pod2, pod1}}, f.writes)
