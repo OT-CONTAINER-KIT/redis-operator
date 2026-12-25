@@ -18,12 +18,17 @@ func (cr *RedisReplication) SentinelHLService() string {
 	return cr.Name + "-s-hl"
 }
 
+// DefaultSentinelMasterName is the master group name the embedded Sentinel
+// monitors unless spec.sentinel.masterGroupName sets another one.
+const DefaultSentinelMasterName = "mymaster"
+
 // SentinelMasterName returns the master group name monitored by the embedded
-// Sentinel. The embedded Sentinel always monitors a single group named
-// "mymaster" (see internal/agent/bootstrap/sentinel/config.go, which falls back
-// to "mymaster" because the embedded Sentinel env never sets MASTER_GROUP_NAME).
+// Sentinel.
 func (cr *RedisReplication) SentinelMasterName() string {
-	return "mymaster"
+	if cr.Spec.Sentinel != nil && cr.Spec.Sentinel.MasterGroupName != "" {
+		return cr.Spec.Sentinel.MasterGroupName
+	}
+	return DefaultSentinelMasterName
 }
 
 func (cr *RedisReplication) MasterService() string {

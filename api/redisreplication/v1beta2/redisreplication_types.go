@@ -59,6 +59,14 @@ type Sentinel struct {
 	// The top-level spec.pdb covers only the Redis pods.
 	// +optional
 	PodDisruptionBudget *common.RedisPodDisruptionBudget `json:"pdb,omitempty"`
+	// MasterGroupName is the name of the master group the embedded Sentinel
+	// monitors. Clients pass it as the Sentinel master name. It defaults to
+	// "mymaster" and cannot be changed once set.
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9_.-]+$`
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="masterGroupName is immutable"
+	MasterGroupName string `json:"masterGroupName,omitempty"`
 }
 
 func (cr *RedisReplicationSpec) GetReplicationCounts(t string) int32 {

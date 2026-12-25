@@ -30,7 +30,6 @@ import (
 
 const (
 	RedisReplicationFinalizer = "redisReplicationFinalizer"
-	masterGroupName           = "mymaster"
 )
 
 // Reconciler reconciles a RedisReplication object
@@ -525,13 +524,13 @@ func (r *Reconciler) configureSentinelPod(
 	if err := sentinelService.SentinelMonitor(
 		ctx,
 		master,
-		masterGroupName,
+		inst.SentinelMasterName(),
 		fmt.Sprintf("%d", quorum),
 	); err != nil {
 		return err
 	}
 
-	if err := redis.SentinelSetChanged(ctx, sentinelService, masterGroupName, map[string]string{
+	if err := redis.SentinelSetChanged(ctx, sentinelService, inst.SentinelMasterName(), map[string]string{
 		"down-after-milliseconds": inst.Spec.Sentinel.DownAfterMilliseconds,
 		"parallel-syncs":          inst.Spec.Sentinel.ParallelSyncs,
 		"failover-timeout":        inst.Spec.Sentinel.FailoverTimeout,
@@ -554,9 +553,9 @@ func (r *Reconciler) sentinelResetIfNeed(ctx context.Context, inst *rrvb2.RedisR
 		return fmt.Errorf("get sentinel info: %w", err)
 	}
 
-	masterInfo, ok := sentinelInfo.Master(masterGroupName)
+	masterInfo, ok := sentinelInfo.Master(inst.SentinelMasterName())
 	if !ok {
-		return fmt.Errorf("master group %s not found in sentinel info", masterGroupName)
+		return fmt.Errorf("master group %s not found in sentinel info", inst.SentinelMasterName())
 	}
 
 	expectedSlaves := int(inst.Spec.GetReplicationCounts("replication")) - 1
@@ -565,7 +564,7 @@ func (r *Reconciler) sentinelResetIfNeed(ctx context.Context, inst *rrvb2.RedisR
 	if !masterInfo.HasStaleEntries(expectedSlaves, expectedSentinels) {
 		return nil
 	}
-	fields, err := redisService.SentinelMaster(ctx, masterGroupName)
+	fields, err := redisService.SentinelMaster(ctx, inst.SentinelMasterName())
 	if err != nil {
 		return fmt.Errorf("read sentinel master: %w", err)
 	}
@@ -577,7 +576,7 @@ func (r *Reconciler) sentinelResetIfNeed(ctx context.Context, inst *rrvb2.RedisR
 		"slaves", masterInfo.Slaves,
 		"expectedSentinels", expectedSentinels,
 		"sentinels", masterInfo.Sentinels)
-	if err := redisService.SentinelReset(ctx, masterGroupName); err != nil {
+	if err := redisService.SentinelReset(ctx, inst.SentinelMasterName()); err != nil {
 		return fmt.Errorf("reset sentinel: %w", err)
 	}
 
