@@ -12,7 +12,10 @@ import (
 	rsvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redissentinel/v1beta2"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
@@ -65,7 +68,7 @@ func newRecoveryFixture(t *testing.T) *recoveryFixture {
 		f.info[ip] = map[string]string{"role": "slave", "master_host": oldIP, "master_link_status": "down"}
 		ip = fmt.Sprintf("10.0.1.%d", 10+i)
 		pods = append(pods, newRunningPodForTest(inst.Namespace, fmt.Sprintf("%s-%d", inst.SentinelStatefulSet(), i), ip, labels, true))
-		f.sentinel[ip] = map[string]string{"name": masterGroupName, "ip": masterIP, "port": "6379", "flags": "master", "config-epoch": "1"}
+		f.sentinel[ip] = map[string]string{"name": rrvb2.DefaultSentinelMasterName, "ip": masterIP, "port": "6379", "flags": "master", "config-epoch": "1"}
 	}
 	f.info[masterIP] = map[string]string{"role": "master", "connected_slaves": "0"}
 	f.Reconciler = &Reconciler{
@@ -86,7 +89,7 @@ func newRecoveryFixture(t *testing.T) *recoveryFixture {
 		ConfigureSentinel: func(_ context.Context, _ *rrvb2.RedisReplication, target string) error {
 			f.configured = append(f.configured, target)
 			for host := range f.sentinel {
-				f.sentinel[host] = map[string]string{"name": masterGroupName, "ip": masterIP, "port": "6379", "flags": "master", "config-epoch": "1"}
+				f.sentinel[host] = map[string]string{"name": rrvb2.DefaultSentinelMasterName, "ip": masterIP, "port": "6379", "flags": "master", "config-epoch": "1"}
 			}
 			return nil
 		},
@@ -274,4 +277,22 @@ func TestReconcileRetriesSoonWhenOrphanRecoveryLinkFails(t *testing.T) {
 
 	require.Equal(t, 10*time.Second, f.reconcile(t))
 	require.Empty(t, f.configured)
+}
+
+func TestSentinelConfirmsMasterUsesConfiguredGroupName(t *testing.T) {
+	inst := &rrvb2.RedisReplication{
+		ObjectMeta: metav1.ObjectMeta{Name: "rr", Namespace: "ns"},
+		Spec: rrvb2.RedisReplicationSpec{
+			Sentinel: &rrvb2.Sentinel{MasterGroupName: "cache-primary"},
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "rr-0", Namespace: "ns"},
+		Status:     corev1.PodStatus{PodIP: "10.0.0.10"},
+	}
+	report := func(name string) map[string]string {
+		return map[string]string{"name": name, "ip": "10.0.0.10", "port": "6379", "flags": "master"}
+	}
+	assert.True(t, sentinelConfirmsMaster(report("cache-primary"), inst, pod))
+	assert.False(t, sentinelConfirmsMaster(report("mymaster"), inst, pod))
 }

@@ -105,7 +105,7 @@ func sentinelRecoveryStateFor(inst *rrvb2.RedisReplication, pod *corev1.Pod, obs
 		return sentinelNeedsBootstrap
 	}
 	for _, fields := range obs.Reports {
-		if !sentinelConfirmsMaster(fields, inst.Namespace, pod) {
+		if !sentinelConfirmsMaster(fields, inst, pod) {
 			return sentinelUnconfirmed
 		}
 	}
@@ -115,9 +115,9 @@ func sentinelRecoveryStateFor(inst *rrvb2.RedisReplication, pod *corev1.Pod, obs
 	return sentinelConfirmed
 }
 
-func sentinelConfirmsMaster(fields map[string]string, namespace string, pod *corev1.Pod) bool {
-	return fields["name"] == masterGroupName && fields["flags"] == "master" && fields["port"] == "6379" &&
-		redishealer.SentinelHostMatchesPod(fields["ip"], namespace, pod)
+func sentinelConfirmsMaster(fields map[string]string, inst *rrvb2.RedisReplication, pod *corev1.Pod) bool {
+	return fields["name"] == inst.SentinelMasterName() && fields["flags"] == "master" && fields["port"] == "6379" &&
+		redishealer.SentinelHostMatchesPod(fields["ip"], inst.Namespace, pod)
 }
 
 func (r *Reconciler) orphanedReplicas(ctx context.Context, inst *rrvb2.RedisReplication, master *corev1.Pod, replicas []string, conn redis.ConnectionInfo, probe replicationProbe) ([]string, error) {

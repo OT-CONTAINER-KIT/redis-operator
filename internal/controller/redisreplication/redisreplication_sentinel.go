@@ -330,6 +330,11 @@ func buildSentinelEnv(rr *rrvb2.RedisReplication) []corev1.EnvVar {
 		// keeps the probes correct with images that do not.
 		{Name: "SENTINEL_PORT", Value: strconv.Itoa(common.SentinelPort)},
 	}
+	// Left unset for the default name: the image falls back to it, and a new
+	// env var would roll every existing Sentinel pod on operator upgrade.
+	if name := rr.Spec.Sentinel.MasterGroupName; name != "" {
+		envs = append(envs, corev1.EnvVar{Name: "MASTER_GROUP_NAME", Value: name})
+	}
 	if secret := rr.Spec.KubernetesConfig.ExistingPasswordSecret; secret != nil {
 		envs = append(envs, secretEnvVar("MASTER_PASSWORD", secret))
 	}
@@ -409,7 +414,7 @@ func (r *Reconciler) linkedSentinelVoters(ctx context.Context, inst *rrvb2.Redis
 	return &redishealer.SentinelVoters{
 		Pods:         pods,
 		ExpectedSize: int(inst.Spec.Sentinel.Size),
-		Group:        masterGroupName,
+		Group:        inst.SentinelMasterName(),
 		Password:     password,
 		TLS:          cfg,
 	}, nil
