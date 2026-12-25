@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/podtemplate"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/reconciler"
+	"github.com/OT-CONTAINER-KIT/redis-operator/internal/features"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/util/maps"
 	"github.com/banzaicloud/k8s-objectmatcher/patch"
 	appsv1 "k8s.io/api/apps/v1"
@@ -99,6 +101,7 @@ func rollingUpdatePartition(sts *appsv1.StatefulSet) int32 {
 
 // Reconcile creates a missing StatefulSet. Callers can hold updates to an existing workload while a required source is unavailable.
 func Reconcile(ctx context.Context, k8sClient client.Client, expected appsv1.StatefulSet, owner client.Object, updateExisting bool) (appsv1.StatefulSet, error) {
+	deferral := newTemplateDeferral(owner, &expected)
 	if err := recordAppliedSpec(&expected); err != nil {
 		return expected, fmt.Errorf("record the applied spec of statefulset %s/%s: %w", expected.Namespace, expected.Name, err)
 	}
@@ -111,9 +114,11 @@ func Reconcile(ctx context.Context, k8sClient client.Client, expected appsv1.Sta
 			if !updateExisting {
 				return false
 			}
+			existedSts := existed.(*appsv1.StatefulSet)
+			deferral.apply(ctx, &expected, existedSts)
 			var metadataChanged bool
 			var cmpErr error
-			metadataChanged, specMode, cmpErr = needUpdateMode(&expected, existed.(*appsv1.StatefulSet))
+			metadataChanged, specMode, cmpErr = needUpdateMode(&expected, existedSts)
 			if cmpErr != nil {
 				log.FromContext(ctx).Error(cmpErr, "Could not compare the statefulset spec, replacing it",
 					"namespace", expected.Namespace, "name", expected.Name)
@@ -140,6 +145,55 @@ func Reconcile(ctx context.Context, k8sClient client.Client, expected appsv1.Sta
 	}
 	warnIfMaxUnavailableDropped(ctx, &expected, sts)
 	return *sts, nil
+}
+
+// templateDeferral implements the DeferPodTemplateUpdates feature gate for
+// Reconcile. The zero value does nothing.
+type templateDeferral struct {
+	inputsKey string
+}
+
+// newTemplateDeferral computes the inputs key of owner and sets the annotations
+// of a newly created StatefulSet on expected when the feature gate is enabled.
+func newTemplateDeferral(owner client.Object, expected *appsv1.StatefulSet) templateDeferral {
+	if !features.Enabled(features.DeferPodTemplateUpdates) || owner == nil {
+		return templateDeferral{}
+	}
+	// The Secret versions stamped on the template are inputs that are not part
+	// of the resource.
+	key := podtemplate.WithSources(podtemplate.InputsKey(owner), &expected.Spec.Template)
+	podtemplate.SetCreated(expected, key)
+	return templateDeferral{inputsKey: key}
+}
+
+// apply keeps the pod template of existed in expected when the owner did not
+// change since it was written (see podtemplate.Reconcile), and records the
+// applied spec again, as the template may have changed.
+func (d templateDeferral) apply(ctx context.Context, expected, existed *appsv1.StatefulSet) {
+	if d.inputsKey == "" {
+		return
+	}
+	generated := expected.Spec.Template.DeepCopy()
+	podtemplate.Reconcile(expected, existed, lastAppliedPodTemplate(existed), d.inputsKey)
+	if err := recordAppliedSpec(expected); err != nil {
+		expected.Spec.Template = *generated
+		log.FromContext(ctx).Error(err, "Could not keep the stored pod template, applying the generated one",
+			"namespace", expected.Namespace, "name", expected.Name)
+	}
+}
+
+// lastAppliedPodTemplate returns the pod template recorded by recordAppliedSpec
+// on sts, without API server defaults, or nil if it is not available.
+func lastAppliedPodTemplate(sts *appsv1.StatefulSet) *corev1.PodTemplateSpec {
+	original, err := patch.DefaultAnnotator.GetOriginalConfiguration(sts)
+	if err != nil || len(original) == 0 {
+		return nil
+	}
+	var applied appsv1.StatefulSet
+	if err := json.Unmarshal(original, &applied); err != nil {
+		return nil
+	}
+	return &applied.Spec.Template
 }
 
 func warnIfMaxUnavailableDropped(ctx context.Context, expected, persisted *appsv1.StatefulSet) {
