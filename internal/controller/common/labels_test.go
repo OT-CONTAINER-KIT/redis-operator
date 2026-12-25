@@ -28,3 +28,23 @@ func TestGetRedisLabelsPreservesStableKeys(t *testing.T) {
 		"role":             "master",
 	}, GetRedisStableLabels("test-redis", SetupTypeCluster, "master"))
 }
+
+func TestPodTemplateLabels(t *testing.T) {
+	input := map[string]string{
+		"app":                        "test-redis",
+		"team":                       "payments",
+		"helm.sh/chart":              "redis-replication-0.17.1",
+		"app.kubernetes.io/version":  "0.17.1",
+		"app.kubernetes.io/instance": "my-redis",
+	}
+
+	got := PodTemplateLabels(input)
+
+	assert.Equal(t, map[string]string{
+		"app":                        "test-redis",
+		"team":                       "payments",
+		"app.kubernetes.io/instance": "my-redis",
+	}, got)
+	assert.Contains(t, input, "helm.sh/chart", "the input must not be modified")
+	assert.Empty(t, PodTemplateLabels(nil))
+}

@@ -131,7 +131,7 @@ func newSentinelStatefulSet(rr *rrvb2.RedisReplication, svcName string) appsv1.S
 		MinReadySeconds: ptr.Deref(rr.Spec.Sentinel.MinReadySeconds, 0),
 		ServiceName:     svcName,
 		SelectorLabels:  common.GetRedisStableLabels(rr.SentinelStatefulSet(), common.SetupTypeSentinel, "sentinel"),
-		PodTemplateSpec: buildSentinelPodTemplate(rr, labels),
+		PodTemplateSpec: buildSentinelPodTemplate(rr, common.PodTemplateLabels(labels)),
 		UpdateStrategy:  rr.Spec.Sentinel.UpdateStrategy,
 	})
 }
