@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/consts"
@@ -616,4 +617,40 @@ func Test_GenerateConfig_ACLMode_RejectsMissingDefaultUser(t *testing.T) {
 
 	require.Error(t, GenerateConfig())
 	assert.NoFileExists(t, confPath)
+}
+
+func TestGenerateConfigClusterReplicaAnnouncement(t *testing.T) {
+	for _, nodeport := range []string{"false", "true"} {
+		t.Run("nodeport="+nodeport, func(t *testing.T) {
+			dir := t.TempDir()
+			conf := filepath.Join(dir, "redis.conf")
+			external := filepath.Join(dir, "external.conf")
+			require.NoError(t, os.WriteFile(external, []byte("replica-announce-ip 192.0.2.99\n"), 0o600))
+			t.Setenv("REDIS_CONFIG_FILE", conf)
+			t.Setenv("EXTERNAL_CONFIG_FILE", external)
+			t.Setenv("EXPAND_EXTERNAL_CONFIG", "false")
+			t.Setenv("SETUP_MODE", "cluster")
+			t.Setenv("NODEPORT", nodeport)
+			t.Setenv("HOST_IP", "192.0.2.20")
+			t.Setenv("NODE_CONF_DIR", dir)
+
+			require.NoError(t, GenerateConfig())
+			raw, err := os.ReadFile(conf)
+			require.NoError(t, err)
+			before, _, found := strings.Cut(string(raw), "\ninclude "+external)
+			require.True(t, found)
+			if nodeport == "true" {
+				assert.Contains(t, before, "\ncluster-announce-ip 192.0.2.20")
+				assert.NotContains(t, before, "\nreplica-announce-ip ")
+				return
+			}
+			_, address, found := strings.Cut(before, "\ncluster-announce-ip ")
+			if !found {
+				assert.NotContains(t, before, "\nreplica-announce-ip ")
+				t.Skip("no local address available for positive announcement check")
+			}
+			ip, _, _ := strings.Cut(address, "\n")
+			assert.Contains(t, before, "\nreplica-announce-ip "+ip)
+		})
+	}
 }
