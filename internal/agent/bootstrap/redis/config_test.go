@@ -580,6 +580,13 @@ func Test_validateACLDefaultUser(t *testing.T) {
 		{name: "password mismatch", acl: "user default on >wrong ~* &* +@all\n", password: "secret", wantErr: "does not match"},
 		{name: "resetpass after password", acl: "user default on >secret resetpass ~* &* +@all\n", password: "secret", wantErr: "must define the default user as on with a password"},
 		{name: "password removed again", acl: "user default on >secret <secret ~* &* +@all\n", password: "secret", wantErr: "must define the default user as on with a password"},
+		{name: "reset before on and password", acl: "user default reset on >secret ~* &* +@all\n", password: "secret"},
+		{name: "off before on", acl: "user default off on >secret ~* &* +@all\n", password: "secret"},
+		{name: "nopass replaced by password", acl: "user default on nopass >secret ~* &* +@all\n", password: "secret"},
+		{name: "old password removed", acl: "user default on >secret <oldpass ~* &* +@all\n", password: "secret"},
+		{name: "on before trailing off", acl: "user default on >secret ~* &* +@all off\n", password: "secret", wantErr: "must define the default user as on with a password"},
+		{name: "nopass after password", acl: "user default on >secret nopass ~* &* +@all\n", password: "secret", wantErr: "must define the default user as on with a password"},
+		{name: "hash removed again", acl: "user default on #2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b !2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b ~* &* +@all\n", password: "secret", wantErr: "must define the default user as on with a password"},
 	}
 
 	for _, tt := range tests {

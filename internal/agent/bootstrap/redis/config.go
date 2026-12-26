@@ -409,17 +409,46 @@ func isDefaultACLRule(rules []string) bool {
 }
 
 func validateACLDefaultRuleLine(path, line string, rules []string, password, hash string) error {
-	if aclDefaultUserDisabled(rules) {
-		return fmt.Errorf("ACL file %s must define the default user as on with a password; the operator authenticates as default with the redisSecret password", path)
-	}
 	if strings.ContainsAny(line, `"'`) {
+		if aclDefaultUserDisabled(rules) {
+			return fmt.Errorf("ACL file %s must define the default user as on with a password; the operator authenticates as default with the redisSecret password", path)
+		}
 		log.Printf("Warning: ACL file %s defines the default user with quoted arguments; skipping password comparison", path)
 		return nil
 	}
-	if slices.Contains(rules, ">"+password) || slices.Contains(rules, hash) {
+	enabled, passwords := aclDefaultUserState(rules[2:])
+	if !enabled || len(passwords) == 0 {
+		return fmt.Errorf("ACL file %s must define the default user as on with a password; the operator authenticates as default with the redisSecret password", path)
+	}
+	if passwords[">"+password] || passwords[hash] {
 		return nil
 	}
 	return fmt.Errorf("ACL file %s defines the default user with a password that does not match redisSecret; add >password or #sha256 for the redisSecret password", path)
+}
+
+func aclDefaultUserState(rules []string) (bool, map[string]bool) {
+	enabled := false
+	passwords := map[string]bool{}
+	for _, r := range rules {
+		switch {
+		case r == "on":
+			enabled = true
+		case r == "off":
+			enabled = false
+		case r == "nopass", r == "resetpass":
+			clear(passwords)
+		case r == "reset":
+			enabled = false
+			clear(passwords)
+		case r[0] == '>', r[0] == '#':
+			passwords[r] = true
+		case r[0] == '<':
+			delete(passwords, ">"+r[1:])
+		case r[0] == '!':
+			delete(passwords, "#"+r[1:])
+		}
+	}
+	return enabled, passwords
 }
 
 func aclDefaultUserDisabled(rules []string) bool {
