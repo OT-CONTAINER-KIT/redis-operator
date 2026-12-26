@@ -1,7 +1,7 @@
 apiVersion: v2
 name: redis-cluster
 description: Provides easy redis setup definitions for Kubernetes services, and deployment.
-version: 0.17.11
+version: 0.17.12
 appVersion: "0.28.1"
 home: https://github.com/ot-container-kit/redis-operator
 sources:
