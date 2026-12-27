@@ -92,7 +92,11 @@ kubectl create secret tls <webhook-server-cert> --key tls.key --cert tls.crt -n 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | affinity | object | `{}` |  |
+| certificate.duration | string | `""` | Certificate duration when using cert-manager |
 | certificate.name | string | `"serving-cert"` |  |
+| certificate.privateKeyAlgorithm | string | `""` | Certificate private key algorithm |
+| certificate.privateKeySize | int | `nil` | Certificate private key size |
+| certificate.renewBefore | string | `""` | Time before expiration for cert-manager to trigger automatic renewal. |
 | certificate.secretName | string | `"webhook-server-cert"` |  |
 | certmanager.apiVersion | string | `"cert-manager.io/v1"` |  |
 | certmanager.enabled | bool | `false` |  |
