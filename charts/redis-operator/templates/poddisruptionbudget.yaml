@@ -1,0 +1,27 @@
+{{- if and (.Values.pdb.enabled) (gt (.Values.replicas | int) 1) }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ .Values.redisOperator.name }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "redisOperator.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels: {{- include "redisOperator.selectorLabels" . | nindent 6 }}
+  {{- if not (or (hasKey .Values.pdb "minAvailable") (hasKey .Values.pdb "maxUnavailable")) }}
+  minAvailable: 1
+  {{- end }}
+  {{- if and (hasKey .Values.pdb "minAvailable") (hasKey .Values.pdb "maxUnavailable") }}
+  {{- fail "You can't define both pdb.minAvailable and pdb.maxUnavailable" }}
+  {{- end }}
+  {{- if hasKey .Values.pdb "minAvailable" }}
+  minAvailable: {{ .Values.pdb.minAvailable }}
+  {{- end }}
+  {{- if hasKey .Values.pdb "maxUnavailable" }}
+  maxUnavailable: {{ .Values.pdb.maxUnavailable }}
+  {{- end }}
+  {{- with .Values.pdb.unhealthyPodEvictionPolicy }}
+  unhealthyPodEvictionPolicy: {{ . }}
+  {{- end }}
+{{- end }}
