@@ -98,7 +98,7 @@ helm delete <my-release> --namespace <namespace>
 | redisReplication.serviceType | string | `"ClusterIP"` |  |
 | redisReplication.tag | string | `"v7.0.15"` |  |
 | securityContext | object | `{}` |  |
-| sentinel | object | `{"affinity":{},"announceHostnames":"no","downAfterMilliseconds":"5000","enabled":false,"failoverTimeout":"10000","ignoreAnnotations":[],"image":"quay.io/opstree/redis-sentinel","imagePullPolicy":"IfNotPresent","minReadySeconds":0,"nodeSelector":{},"parallelSyncs":"1","pdb":{"enabled":false,"maxUnavailable":null,"minAvailable":null},"persistentVolumeClaimRetentionPolicy":{},"podSecurityContext":{},"priorityClassName":"","redisSecret":{"secretKey":"","secretName":""},"resolveHostnames":"no","resources":{},"securityContext":{},"serviceAccountName":"","size":3,"tag":"v7.0.15","terminationGracePeriodSeconds":null,"tolerations":[],"topologySpreadConstraints":[]}` | Sentinel configuration for automatic failover. When enabled, the operator creates a Sentinel StatefulSet alongside the replication pods. The operator queries Sentinel for the current master instead of forcing master-by-ordinal. |
+| sentinel | object | `{"affinity":{},"announceHostnames":"no","downAfterMilliseconds":"5000","enabled":false,"failoverTimeout":"10000","ignoreAnnotations":[],"image":"quay.io/opstree/redis-sentinel","imagePullPolicy":"IfNotPresent","minReadySeconds":0,"nodeSelector":{},"parallelSyncs":"1","pdb":{"enabled":false,"maxUnavailable":null,"minAvailable":null},"persistentVolumeClaimRetentionPolicy":{},"podSecurityContext":{},"priorityClassName":"","redisSecret":{"secretKey":"","secretName":""},"resolveHostnames":"no","resources":{},"securityContext":{},"serviceAccountName":"","size":3,"tag":"v7.0.15","terminationGracePeriodSeconds":null,"tlsAuthClients":"","tolerations":[],"topologySpreadConstraints":[]}` | Sentinel configuration for automatic failover. When enabled, the operator creates a Sentinel StatefulSet alongside the replication pods. The operator queries Sentinel for the current master instead of forcing master-by-ordinal. |
 | sentinel.affinity | object | `{}` | Affinity rules for Sentinel pods, e.g. anti-affinity to keep them off the Redis nodes. |
 | sentinel.announceHostnames | string | `"no"` | Whether Sentinel announces hostnames instead of IPs to clients |
 | sentinel.downAfterMilliseconds | string | `"5000"` | Time in milliseconds before master is considered down |
@@ -115,6 +115,7 @@ helm delete <my-release> --namespace <namespace>
 | sentinel.securityContext | object | `{}` | Container-level security context for the Sentinel container. |
 | sentinel.serviceAccountName | string | `""` | ServiceAccount name for Sentinel pods. |
 | sentinel.terminationGracePeriodSeconds | string | `nil` | Termination grace period (in seconds) for Sentinel pods. |
+| sentinel.tlsAuthClients | string | `""` | Sentinel tls-auth-clients when TLS is enabled: "yes" (the default when empty), "optional" or "no". Quote the value. With "optional" or "no", set sentinel.redisSecret. |
 | sentinel.tolerations | list | `[]` | Tolerations for Sentinel pods. |
 | sentinel.topologySpreadConstraints | list | `[]` | Topology spread constraints for Sentinel pods. |
 | serviceAccountName | string | `""` |  |

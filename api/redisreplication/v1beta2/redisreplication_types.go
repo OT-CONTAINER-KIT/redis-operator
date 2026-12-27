@@ -59,6 +59,15 @@ type Sentinel struct {
 	// The top-level spec.pdb covers only the Redis pods.
 	// +optional
 	PodDisruptionBudget *common.RedisPodDisruptionBudget `json:"pdb,omitempty"`
+	// TLSAuthClients sets tls-auth-clients on the Sentinel pods: whether a TLS
+	// client must present a certificate. "yes" (the default) requires one,
+	// "optional" verifies one if presented, "no" does not ask. Ignored without
+	// spec.TLS. With "optional" or "no", set spec.sentinel.redisSecret:
+	// otherwise any client that can reach the port can run Sentinel commands.
+	// Changing the value replaces the Sentinel pods.
+	// +optional
+	// +kubebuilder:validation:Enum=yes;optional;no
+	TLSAuthClients string `json:"tlsAuthClients,omitempty"`
 }
 
 func (cr *RedisReplicationSpec) GetReplicationCounts(t string) int32 {

@@ -480,7 +480,7 @@ func stampConfigSources(ctx context.Context, cl kubernetes.Interface, namespace 
 		if err != nil {
 			return err
 		}
-		annotations[common.AnnotationKeyExternalConfigChecksum] = computeConfigMapChecksum(cm)
+		annotations[common.AnnotationKeyExternalConfigChecksum] = ComputeConfigMapChecksum(cm)
 	}
 	var password *commonapi.ExistingPasswordSecret
 	if ptr.Deref(container.EnabledPassword, false) {
@@ -490,7 +490,9 @@ func stampConfigSources(ctx context.Context, cl kubernetes.Interface, namespace 
 	return refs.StampVersions(ctx, cl.CoreV1().Secrets(namespace), annotations)
 }
 
-func computeConfigMapChecksum(cm *corev1.ConfigMap) string {
+// ComputeConfigMapChecksum returns a checksum of the content of a ConfigMap,
+// the value of the AnnotationKeyExternalConfigChecksum pod template annotation.
+func ComputeConfigMapChecksum(cm *corev1.ConfigMap) string {
 	if cm == nil {
 		return ""
 	}
