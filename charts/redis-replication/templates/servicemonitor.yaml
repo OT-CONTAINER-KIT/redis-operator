@@ -30,3 +30,35 @@ spec:
     matchNames:
     - {{ .Release.Namespace }}
 {{- end }}
+{{- if and (eq .Values.serviceMonitor.enabled true) .Values.sentinel.enabled (eq .Values.sentinel.redisExporter.enabled true) }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ .Values.redisReplication.name | default .Release.Name }}-sentinel-prometheus-monitoring
+  namespace: {{ .Values.serviceMonitor.namespace | default .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: {{ .Values.redisReplication.name | default .Release.Name }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/instance: {{ .Values.redisReplication.name | default .Release.Name }}
+    app.kubernetes.io/version: {{ .Chart.AppVersion }}
+    app.kubernetes.io/component: middleware
+    {{- with .Values.serviceMonitor.extraLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      app: {{ .Values.redisReplication.name | default .Release.Name }}-s
+      app.kubernetes.io/component: metrics
+      redis_setup_type: sentinel
+      role: sentinel
+  endpoints:
+  - port: redis-exporter
+    interval: {{ .Values.serviceMonitor.interval }}
+    scrapeTimeout: {{ .Values.serviceMonitor.scrapeTimeout }}
+  namespaceSelector:
+    matchNames:
+    - {{ .Release.Namespace }}
+{{- end }}

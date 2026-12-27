@@ -158,5 +158,6 @@ spec:
 | `parallelSyncs` | "1" | Number of replicas that can sync with master in parallel during failover |
 | `failoverTimeout` | "10000" | Failover timeout in milliseconds |
 | `downAfterMilliseconds` | "5000" | Time in ms before a master is considered down |
+| `redisExporter` | - | Optional redis-exporter container on the Sentinel pods, with the same fields as `spec.redisExporter`. See [Embedded Sentinel Metrics]({{< relref "../../Configuration/RedisReplication/_index.md#embedded-sentinel-metrics" >}}) |
 
 Running the Sentinel pods with `readOnlyRootFilesystem: true` needs the `GenerateConfigInInitContainer` feature gate on the operator; see [Embedded Sentinel with a Read-Only Root Filesystem](../../configuration/redisreplication/#embedded-sentinel-with-a-read-only-root-filesystem).

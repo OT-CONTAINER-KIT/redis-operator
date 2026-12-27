@@ -88,6 +88,12 @@ spec:
     pdb:
       enabled: true
       maxUnavailable: 1
+    # Sentinel metrics (redis_sentinel_*), served through the
+    # <name>-s-metrics Service. spec.redisExporter covers only the Redis pods.
+    redisExporter:
+      enabled: true
+      image: quay.io/opstree/redis-exporter:v1.44.0
+      imagePullPolicy: IfNotPresent
     # Optional: pin Sentinels to dedicated nodes and tolerate their taint.
     # nodeSelector:
     #   node-role.kubernetes.io/redis-sentinel: "true"

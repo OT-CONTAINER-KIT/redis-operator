@@ -12,7 +12,9 @@ import (
 	"github.com/banzaicloud/k8s-objectmatcher/patch"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -25,6 +27,29 @@ func Reconcile(
 	expected corev1.Service,
 	owner client.Object,
 ) (corev1.Service, error) {
+	return reconcile(ctx, cli, expected, owner, false)
+}
+
+// ReconcileControlled is Reconcile for a Service whose name another workload
+// can plausibly use. An existing Service of that name that owner does not
+// control is never adopted or rewritten: ReconcileControlled returns an error
+// wrapping reconciler.ErrNotControlledByOwner instead.
+func ReconcileControlled(
+	ctx context.Context,
+	cli client.Client,
+	expected corev1.Service,
+	owner client.Object,
+) (corev1.Service, error) {
+	return reconcile(ctx, cli, expected, owner, true)
+}
+
+func reconcile(
+	ctx context.Context,
+	cli client.Client,
+	expected corev1.Service,
+	owner client.Object,
+	requireControlledByOwner bool,
+) (corev1.Service, error) {
 	if err := recordManagedAnnotations(&expected); err != nil {
 		return expected, err
 	}
@@ -33,9 +58,10 @@ func Reconcile(
 	}
 	var replaceSpec bool
 	reconciled, err := reconciler.Reconcile(ctx, reconciler.Params{
-		Client:   cli,
-		Owner:    owner,
-		Expected: &expected,
+		Client:                   cli,
+		Owner:                    owner,
+		Expected:                 &expected,
+		RequireControlledByOwner: requireControlledByOwner,
 		NeedUpdate: func(existed client.Object) bool {
 			metadataChanged, specChanged, err := needUpdate(&expected, existed.(*corev1.Service))
 			if err != nil {
@@ -58,6 +84,27 @@ func Reconcile(
 		return expected, err
 	}
 	return *svc, nil
+}
+
+// Delete removes the named Service when owner controls it. A missing Service,
+// or one owner does not control, is not an error.
+func Delete(ctx context.Context, cli client.Client, namespace, name string, owner client.Object) error {
+	existed := &corev1.Service{}
+	err := cli.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, existed)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("failed to get Service %s/%s: %w", namespace, name, err)
+	}
+	if !metav1.IsControlledBy(existed, owner) {
+		return nil
+	}
+	log.FromContext(ctx).Info("Deleting resource", "kind", "Service", "namespace", namespace, "name", name)
+	if err := cli.Delete(ctx, existed); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("failed to delete Service %s/%s: %w", namespace, name, err)
+	}
+	return nil
 }
 
 func recordManagedAnnotations(expected *corev1.Service) error {

@@ -87,6 +87,8 @@ Set `spec.namespaceSelector.matchNames` to the namespace containing the Redis Se
 
 When the exporter is enabled, the operator creates a dedicated `<name>-metrics` service labelled with `app.kubernetes.io/component: metrics`. For standalone, replication and sentinel setups the regular Redis service exposes the exporter port as well, so a selector that only matches `redis_setup_type` selects both services and Prometheus scrapes the exporter twice. Match on `app.kubernetes.io/component: metrics` as well to select only the metrics service. When the exporter is disabled again, the operator deletes the dedicated metrics service on the next reconcile so it does not remain orphaned without a backing exporter.
 
+The embedded Sentinel of a RedisReplication has its own exporter, `spec.sentinel.redisExporter`, because `spec.redisExporter` and `<name>-metrics` cover only the Redis pods. When it is enabled, the operator creates the metrics service `<name>-s-metrics` for the Sentinel pods, with the labels `redis_setup_type: sentinel` and `app.kubernetes.io/component: metrics`, and deletes it when the exporter is disabled or Sentinel is turned off. The Sentinel service `<name>-s-hl` does not expose the exporter port. See [Embedded Sentinel Metrics]({{< relref "../Configuration/RedisReplication/_index.md#embedded-sentinel-metrics" >}}).
+
 ServiceMonitor for Redis cluster setup:
 
 ```yaml

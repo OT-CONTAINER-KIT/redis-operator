@@ -59,6 +59,11 @@ type Sentinel struct {
 	// The top-level spec.pdb covers only the Redis pods.
 	// +optional
 	PodDisruptionBudget *common.RedisPodDisruptionBudget `json:"pdb,omitempty"`
+	// RedisExporter adds a redis-exporter container to the Sentinel pods and a
+	// metrics Service for it. The top-level spec.redisExporter covers only the
+	// Redis pods.
+	// +optional
+	RedisExporter *common.RedisExporter `json:"redisExporter,omitempty"`
 }
 
 func (cr *RedisReplicationSpec) GetReplicationCounts(t string) int32 {

@@ -98,7 +98,7 @@ helm delete <my-release> --namespace <namespace>
 | redisReplication.serviceType | string | `"ClusterIP"` |  |
 | redisReplication.tag | string | `"v7.0.15"` |  |
 | securityContext | object | `{}` |  |
-| sentinel | object | `{"affinity":{},"announceHostnames":"no","downAfterMilliseconds":"5000","enabled":false,"failoverTimeout":"10000","ignoreAnnotations":[],"image":"quay.io/opstree/redis-sentinel","imagePullPolicy":"IfNotPresent","minReadySeconds":0,"nodeSelector":{},"parallelSyncs":"1","pdb":{"enabled":false,"maxUnavailable":null,"minAvailable":null},"persistentVolumeClaimRetentionPolicy":{},"podSecurityContext":{},"priorityClassName":"","redisSecret":{"secretKey":"","secretName":""},"resolveHostnames":"no","resources":{},"securityContext":{},"serviceAccountName":"","size":3,"tag":"v7.0.15","terminationGracePeriodSeconds":null,"tolerations":[],"topologySpreadConstraints":[]}` | Sentinel configuration for automatic failover. When enabled, the operator creates a Sentinel StatefulSet alongside the replication pods. The operator queries Sentinel for the current master instead of forcing master-by-ordinal. |
+| sentinel | object | `{"affinity":{},"announceHostnames":"no","downAfterMilliseconds":"5000","enabled":false,"failoverTimeout":"10000","ignoreAnnotations":[],"image":"quay.io/opstree/redis-sentinel","imagePullPolicy":"IfNotPresent","minReadySeconds":0,"nodeSelector":{},"parallelSyncs":"1","pdb":{"enabled":false,"maxUnavailable":null,"minAvailable":null},"persistentVolumeClaimRetentionPolicy":{},"podSecurityContext":{},"priorityClassName":"","redisExporter":{"enabled":false,"env":[],"image":"quay.io/opstree/redis-exporter","imagePullPolicy":"IfNotPresent","resources":{},"securityContext":{},"tag":"v1.44.0"},"redisSecret":{"secretKey":"","secretName":""},"resolveHostnames":"no","resources":{},"securityContext":{},"serviceAccountName":"","size":3,"tag":"v7.0.15","terminationGracePeriodSeconds":null,"tolerations":[],"topologySpreadConstraints":[]}` | Sentinel configuration for automatic failover. When enabled, the operator creates a Sentinel StatefulSet alongside the replication pods. The operator queries Sentinel for the current master instead of forcing master-by-ordinal. |
 | sentinel.affinity | object | `{}` | Affinity rules for Sentinel pods, e.g. anti-affinity to keep them off the Redis nodes. |
 | sentinel.announceHostnames | string | `"no"` | Whether Sentinel announces hostnames instead of IPs to clients |
 | sentinel.downAfterMilliseconds | string | `"5000"` | Time in milliseconds before master is considered down |
@@ -110,6 +110,13 @@ helm delete <my-release> --namespace <namespace>
 | sentinel.pdb.minAvailable | string | `nil` | Minimum number of Sentinel pods that must stay available. With neither this nor maxUnavailable set, a majority of the Sentinels. |
 | sentinel.podSecurityContext | object | `{}` | Pod-level security context for Sentinel pods. |
 | sentinel.priorityClassName | string | `""` | PriorityClass name for Sentinel pods. |
+| sentinel.redisExporter.enabled | bool | `false` | Add a redis-exporter container to the Sentinel pods and expose it through the `<name>-s-metrics` Service. The top-level `redisExporter` covers only the Redis pods. |
+| sentinel.redisExporter.env | list | `[]` | Additional environment variables for the Sentinel exporter container. |
+| sentinel.redisExporter.image | string | `"quay.io/opstree/redis-exporter"` | Image of the Sentinel exporter container. |
+| sentinel.redisExporter.imagePullPolicy | string | `"IfNotPresent"` | Image pull policy of the Sentinel exporter container. |
+| sentinel.redisExporter.resources | object | `{}` | Resource requests and limits of the Sentinel exporter container. |
+| sentinel.redisExporter.securityContext | object | `{}` | Container-level security context for the Sentinel exporter container. |
+| sentinel.redisExporter.tag | string | `"v1.44.0"` | Image tag of the Sentinel exporter container. |
 | sentinel.redisSecret | object | `{"secretKey":"","secretName":""}` | Secret holding the Sentinel password (requirepass on port 26379). The password Sentinel uses towards Redis always comes from redisReplication.redisSecret. |
 | sentinel.resolveHostnames | string | `"no"` | Use hostnames instead of IPs for Sentinel monitoring. WARNING: the operator does not pass RESOLVE_HOSTNAMES env var to sentinel pods, so setting this to "yes" will cause SENTINEL MONITOR to fail. Keep as "no". |
 | sentinel.securityContext | object | `{}` | Container-level security context for the Sentinel container. |
