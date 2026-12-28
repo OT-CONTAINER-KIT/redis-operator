@@ -7,7 +7,9 @@ import (
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
 	rsvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redissentinel/v1beta2"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/utils/ptr"
@@ -61,17 +63,24 @@ func (service RedisSentinelSTS) CreateRedisSentinelSetup(ctx context.Context, cl
 	labels := getRedisLabels(stateFulName, sentinel, service.RedisStateFulType, cr.Labels)
 	annotations := generateStatefulSetsAnots(cr.ObjectMeta, cr.Spec.KubernetesConfig.IgnoreAnnotations)
 	objectMetaInfo := generateObjectMetaInformation(stateFulName, cr.Namespace, labels, annotations)
-	containerParams, err := generateRedisSentinelContainerParams(ctx, client, cr, service.ReadinessProbe, service.LivenessProbe, ctrlClient)
+	podManagementPolicy, err := sentinelPodManagementPolicy(ctx, cl, cr, stateFulName)
 	if err != nil {
 		return err
 	}
+	parallelPods := podManagementPolicy == appsv1.ParallelPodManagement
+	containerParams, err := generateRedisSentinelContainerParams(ctx, client, cr, service.ReadinessProbe, service.LivenessProbe, ctrlClient, parallelPods)
+	if err != nil {
+		return err
+	}
+	params := generateRedisSentinelParams(ctx, cr, service.getSentinelCount(cr), service.ExternalConfig, service.Affinity)
+	params.PodManagementPolicy = ptr.To(string(podManagementPolicy))
 
 	err = CreateOrUpdateStateFul(
 		ctx,
 		cl,
 		cr.GetNamespace(),
 		objectMetaInfo,
-		generateRedisSentinelParams(ctx, cr, service.getSentinelCount(cr), service.ExternalConfig, service.Affinity),
+		params,
 		redisSentinelAsOwner(cr),
 		generateRedisSentinelInitContainerParams(cr),
 		containerParams,
@@ -155,7 +164,7 @@ func generateRedisSentinelInitContainerParams(cr *rsvb2.RedisSentinel) initConta
 }
 
 // Create Redis Sentinel Statefulset Container Params
-func generateRedisSentinelContainerParams(ctx context.Context, client kubernetes.Interface, cr *rsvb2.RedisSentinel, readinessProbeDef *corev1.Probe, livenessProbeDef *corev1.Probe, ctrlClient client.Client) (containerParameters, error) {
+func generateRedisSentinelContainerParams(ctx context.Context, client kubernetes.Interface, cr *rsvb2.RedisSentinel, readinessProbeDef *corev1.Probe, livenessProbeDef *corev1.Probe, ctrlClient client.Client, parallelPods bool) (containerParameters, error) {
 	trueProperty := true
 	falseProperty := false
 	containerProp := containerParameters{
@@ -195,7 +204,7 @@ func generateRedisSentinelContainerParams(ctx context.Context, client kubernetes
 			containerProp.RedisExporterEnv = cr.Spec.RedisExporter.EnvVars
 		}
 	}
-	containerProp.ReadinessProbe = sentinelReadinessProbe(cr, readinessProbeDef)
+	containerProp.ReadinessProbe = sentinelReadinessProbe(cr, readinessProbeDef, parallelPods)
 	if livenessProbeDef != nil {
 		containerProp.LivenessProbe = livenessProbeDef
 	}
@@ -207,15 +216,20 @@ func generateRedisSentinelContainerParams(ctx context.Context, client kubernetes
 }
 
 // sentinelReadinessProbe returns the readiness probe of a standalone Sentinel.
-// When the Sentinel monitors a RedisReplication and the CR sets no probe
-// handler, the default probe also requires the master group to resolve to a
-// real address, so a Sentinel still at the 0.0.0.0 bootstrap address stays out
-// of the Service and the PodDisruptionBudget. The operator configures Sentinels
-// whether they are ready or not, including while later pods of an OrderedReady
-// StatefulSet do not exist yet, so this does not block bootstrap. Liveness
-// keeps the PING probe: an unconfigured Sentinel is not restarted.
-func sentinelReadinessProbe(cr *rsvb2.RedisSentinel, probe *corev1.Probe) *corev1.Probe {
-	if cr.Spec.RedisSentinelConfig == nil || (probe != nil && probeHasHandler(probe)) {
+// When the Sentinel monitors a RedisReplication, its pods start in parallel and
+// the CR sets no probe handler, the default probe also requires the master
+// group to resolve to a real address, so a Sentinel still at the 0.0.0.0
+// bootstrap address stays out of the Service and the PodDisruptionBudget.
+// Liveness keeps the PING probe: an unconfigured Sentinel is not restarted.
+//
+// A StatefulSet that starts its pods in order creates the next Sentinel only
+// once the previous one is Ready. With this probe that needs a master the
+// operator can verify, and when the Sentinel pods and the master pod are
+// replaced together it has none until every Sentinel exists: the group would
+// stay incomplete and the replication without a master. Such a StatefulSet
+// keeps the PING probe.
+func sentinelReadinessProbe(cr *rsvb2.RedisSentinel, probe *corev1.Probe, parallelPods bool) *corev1.Probe {
+	if !parallelPods || cr.Spec.RedisSentinelConfig == nil || (probe != nil && probeHasHandler(probe)) {
 		return probe
 	}
 	readiness := &corev1.Probe{}
@@ -224,6 +238,39 @@ func sentinelReadinessProbe(cr *rsvb2.RedisSentinel, probe *corev1.Probe) *corev
 	}
 	readiness.Exec = &corev1.ExecAction{Command: []string{"sh", "-ec", sentinelMasterReadinessScript(cr.Spec.TLS != nil)}}
 	return readiness
+}
+
+// sentinelPodManagementPolicy returns the pod management policy of the
+// Sentinel StatefulSet: the one it has, or the one it is created with.
+//
+// Sentinels need no start order, so a new StatefulSet starts its pods in
+// parallel unless the spec asks otherwise. The policy of a StatefulSet that
+// exists cannot be changed, so that one's policy counts, except when the spec
+// sets another and the recreate annotation lets the operator replace it.
+func sentinelPodManagementPolicy(ctx context.Context, cl kubernetes.Interface, cr *rsvb2.RedisSentinel, statefulSetName string) (appsv1.PodManagementPolicyType, error) {
+	desired := appsv1.PodManagementPolicyType(ptr.Deref(cr.Spec.PodManagementPolicy, ""))
+	if desired != "" && cr.GetAnnotations()[common.AnnotationKeyRecreateStatefulset] == "true" {
+		return desired, nil
+	}
+	stored, err := GetStatefulSet(ctx, cl, cr.GetNamespace(), statefulSetName)
+	if apierrors.IsNotFound(err) {
+		if desired != "" {
+			return desired, nil
+		}
+		return appsv1.ParallelPodManagement, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	current := stored.Spec.PodManagementPolicy
+	if current == "" {
+		current = appsv1.OrderedReadyPodManagement
+	}
+	if desired != "" && desired != current {
+		log.FromContext(ctx).V(1).Info("PodManagementPolicy change is being ignored because the field is immutable. Consider enabling recreating the statefulset option.",
+			"current", current, "desired", desired)
+	}
+	return current, nil
 }
 
 // Get the Count of the Sentinel
