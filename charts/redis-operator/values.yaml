@@ -113,6 +113,7 @@ certmanager:
 
 priorityClassName: ""
 nodeSelector: {}
+# -- Let the operator run on nodes with any taint. Takes precedence over `tolerations`.
 tolerateAllTaints: false
 tolerations: []
 affinity: {}

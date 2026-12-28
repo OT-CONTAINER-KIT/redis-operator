@@ -145,5 +145,5 @@ kubectl create secret tls <webhook-server-cert> --key tls.key --cert tls.crt -n 
 | service.namespace | string | `"redis-operator"` |  |
 | serviceAccount.automountServiceAccountToken | bool | `true` |  |
 | serviceAccountName | string | `"redis-operator"` |  |
-| tolerateAllTaints | bool | `false` |  |
+| tolerateAllTaints | bool | `false` | Let the operator run on nodes with any taint. Takes precedence over `tolerations`. |
 | tolerations | list | `[]` |  |
