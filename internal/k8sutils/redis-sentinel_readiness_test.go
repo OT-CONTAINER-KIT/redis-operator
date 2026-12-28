@@ -90,8 +90,8 @@ func TestSentinelPodManagementPolicy(t *testing.T) {
 		recreate bool
 		want     appsv1.PodManagementPolicyType
 	}{
-		{name: "a new StatefulSet starts its pods in parallel", want: appsv1.ParallelPodManagement},
-		{name: "a new StatefulSet follows the spec", spec: ptr.To("OrderedReady"), want: appsv1.OrderedReadyPodManagement},
+		{name: "a new StatefulSet starts its pods in order", want: appsv1.OrderedReadyPodManagement},
+		{name: "a new StatefulSet follows the spec", spec: ptr.To("Parallel"), want: appsv1.ParallelPodManagement},
 		{
 			name: "a StatefulSet that starts pods in order keeps doing so",
 			spec: ptr.To("Parallel"), stored: statefulSet(appsv1.OrderedReadyPodManagement), want: appsv1.OrderedReadyPodManagement,

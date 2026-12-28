@@ -1,7 +1,7 @@
 # Covers the loss of every Sentinel pod together with the master pod, as a node
 # or zone loss can cause. A Sentinel is Ready only once it monitors a master,
 # and the one Sentinel that was pointed at the master before it went monitors
-# an address no pod holds. The Sentinel StatefulSet starts its pods in
+# an address no pod holds. The Sentinel StatefulSet is set to start its pods in
 # parallel, so the other Sentinels exist anyway, and the set must come back to
 # one master with two replicas and three Sentinels that monitor it.
 ---

@@ -243,10 +243,10 @@ func sentinelReadinessProbe(cr *rsvb2.RedisSentinel, probe *corev1.Probe, parall
 // sentinelPodManagementPolicy returns the pod management policy of the
 // Sentinel StatefulSet: the one it has, or the one it is created with.
 //
-// Sentinels need no start order, so a new StatefulSet starts its pods in
-// parallel unless the spec asks otherwise. The policy of a StatefulSet that
-// exists cannot be changed, so that one's policy counts, except when the spec
-// sets another and the recreate annotation lets the operator replace it.
+// The policy of a StatefulSet that exists cannot be changed, so that one's
+// policy counts, except when the spec sets another and the recreate annotation
+// lets the operator replace it. A new StatefulSet follows the spec, and starts
+// its pods in order when the spec does not say.
 func sentinelPodManagementPolicy(ctx context.Context, cl kubernetes.Interface, cr *rsvb2.RedisSentinel, statefulSetName string) (appsv1.PodManagementPolicyType, error) {
 	desired := appsv1.PodManagementPolicyType(ptr.Deref(cr.Spec.PodManagementPolicy, ""))
 	if desired != "" && cr.GetAnnotations()[common.AnnotationKeyRecreateStatefulset] == "true" {
@@ -257,7 +257,7 @@ func sentinelPodManagementPolicy(ctx context.Context, cl kubernetes.Interface, c
 		if desired != "" {
 			return desired, nil
 		}
-		return appsv1.ParallelPodManagement, nil
+		return appsv1.OrderedReadyPodManagement, nil
 	}
 	if err != nil {
 		return "", err
