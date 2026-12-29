@@ -60,9 +60,15 @@ spec:
         - script:
             shell: bash
             timeout: 1m
-            content: ../check-archive.sh standalone-backup Redis 1
+            content: |
+              set -euo pipefail
+              ../check-archive.sh standalone-backup Redis 1
+              # Automatic AOF rewrites were paused for the copy and must be back.
+              echo "auto-rewrite=$(kubectl -n "$NAMESPACE" exec redis-standalone-0 -c redis-standalone -- \
+                redis-cli CONFIG GET auto-aof-rewrite-percentage | tail -1 | tr -d '\r')"
             check:
               (contains($stdout, 'archive ok')): true
+              (contains($stdout, 'auto-rewrite=100')): true
               # Both databases counted; nothing changed during the snapshot, so exact.
               (contains($stdout, 'shard-0 pod=redis-standalone-0 keys=1006 exact=true')): true
 
@@ -193,8 +199,28 @@ spec:
               (contains($stdout, 'appendonly=yes')): true
               (contains($stdout, 'skip-reconcile')): false
 
-    - name: Deleting the backup removes its objects
+    - name: Deleting the backup removes the objects it uploaded
       try:
+        # Cleanup must follow the recorded location, not a spec edited since.
+        - patch:
+            resource:
+              apiVersion: redis.redis.opstreelabs.in/v1alpha1
+              kind: RedisBackup
+              metadata:
+                name: standalone-backup
+              spec:
+                redisClusterName: renamed
+                s3:
+                  bucket: another-bucket
+        - assert:
+            resource:
+              apiVersion: redis.redis.opstreelabs.in/v1alpha1
+              kind: RedisBackup
+              metadata:
+                name: standalone-backup
+              status:
+                phase: Completed
+                (starts_with(backupLocation || '', 's3://redis-backups/backups/redis-standalone/standalone-backup-')): true
         - delete:
             ref:
               apiVersion: redis.redis.opstreelabs.in/v1alpha1

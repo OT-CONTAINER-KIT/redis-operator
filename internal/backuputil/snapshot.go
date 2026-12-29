@@ -33,6 +33,8 @@ type bgJob struct {
 	cmd     []string
 	counter string // monotonic INFO counter (Redis 7+)
 	status  string // INFO field that is "ok" after success
+	// prepare runs once the server is idle, just before the command.
+	prepare func(ctx context.Context) error
 	// fallback decides completion on servers without the counter; nil means
 	// done as soon as the server is idle.
 	fallback func(ctx context.Context) (bool, error)
@@ -51,20 +53,46 @@ func (x *Executor) Snapshot(ctx context.Context, t Target, l Layout, timeout tim
 	return x.saveRDB(ctx, t, timeout)
 }
 
-// saveRDB falls back to LASTSAVE on servers without rdb_saves; it has second
-// resolution, which is why the counter is preferred.
+// saveRDB falls back to LASTSAVE on servers without rdb_saves. LASTSAVE has
+// second resolution, so the save is started only once the server clock has
+// passed the baseline second: a save finishing in that same second would
+// leave LASTSAVE unchanged and look like it never ran.
 func (x *Executor) saveRDB(ctx context.Context, t Target, timeout time.Duration) error {
-	baseline, err := x.lastSave(ctx, t)
-	if err != nil {
-		return fmt.Errorf("failed to read LASTSAVE baseline: %w", err)
-	}
+	var baseline int64
 	return x.runBackground(ctx, t, bgJob{
 		name: "BGSAVE", cmd: []string{"BGSAVE", "SCHEDULE"}, counter: "rdb_saves", status: "rdb_last_bgsave_status",
+		prepare: func(ctx context.Context) error {
+			var err error
+			if baseline, err = x.lastSave(ctx, t); err != nil {
+				return fmt.Errorf("failed to read LASTSAVE baseline: %w", err)
+			}
+			return x.waitServerSecondAfter(ctx, t, baseline)
+		},
 		fallback: func(ctx context.Context) (bool, error) {
 			now, err := x.lastSave(ctx, t)
 			return err == nil && now > baseline, nil
 		},
 	}, timeout)
+}
+
+// waitServerSecondAfter waits until the server's own clock (TIME) is past
+// the given Unix second.
+func (x *Executor) waitServerSecondAfter(ctx context.Context, t Target, second int64) error {
+	err := Poll(ctx, 200*time.Millisecond, 5*time.Second, func() (bool, error) {
+		out, err := x.RedisCLI(ctx, t, "TIME")
+		if err != nil {
+			return false, fmt.Errorf("failed to read TIME on %s: %w", t.Pod, err)
+		}
+		now, err := strconv.ParseInt(strings.TrimSpace(strings.SplitN(out, "\n", 2)[0]), 10, 64)
+		if err != nil {
+			return false, fmt.Errorf("unexpected TIME reply %q on %s", out, t.Pod)
+		}
+		return now > second, nil
+	})
+	if errors.Is(err, ErrPollTimeout) {
+		return fmt.Errorf("server clock on %s did not pass LASTSAVE %d; refusing to start a save that could not be detected", t.Pod, second)
+	}
+	return err
 }
 
 // runBackground waits for the server to be idle (Redis runs one persistence
@@ -77,6 +105,11 @@ func (x *Executor) runBackground(ctx context.Context, t Target, job bgJob, timeo
 		return err
 	}
 	baseline, haveCounter := counter(before, job.counter)
+	if job.prepare != nil {
+		if err := job.prepare(ctx); err != nil {
+			return err
+		}
+	}
 	if _, err := x.RedisCLI(ctx, t, job.cmd...); err != nil {
 		return fmt.Errorf("failed to trigger %s: %w", job.name, err)
 	}
@@ -136,6 +169,38 @@ func (x *Executor) waitPersistenceIdle(ctx context.Context, t Target, deadline t
 			t.Pod, info["rdb_bgsave_in_progress"], info["aof_rewrite_in_progress"], info["aof_rewrite_scheduled"])
 	}
 	return info, err
+}
+
+// PinAOF stops automatic AOF rewrites until release is called. A Redis 7
+// multi-part AOF only rotates on a rewrite, which replaces its manifest and
+// deletes the files the old one listed; pinned, the directory a copy has
+// started walking stays loadable.
+func (x *Executor) PinAOF(ctx context.Context, t Target) (release func(context.Context) error, err error) {
+	pct, err := x.ConfigGet(ctx, t, "auto-aof-rewrite-percentage")
+	if err != nil {
+		return nil, fmt.Errorf("failed to read auto-aof-rewrite-percentage on %s: %w", t.Pod, err)
+	}
+	if _, err := x.RedisCLI(ctx, t, "CONFIG", "SET", "auto-aof-rewrite-percentage", "0"); err != nil {
+		return nil, fmt.Errorf("failed to pause AOF rewrites on %s: %w", t.Pod, err)
+	}
+	return func(ctx context.Context) error {
+		if _, err := x.RedisCLI(ctx, t, "CONFIG", "SET", "auto-aof-rewrite-percentage", pct); err != nil {
+			return fmt.Errorf("failed to restore auto-aof-rewrite-percentage %s on %s: %w", pct, t.Pod, err)
+		}
+		return nil
+	}, nil
+}
+
+// AOFGeneration identifies the AOF a server is writing: it changes whenever a
+// rewrite starts or finishes. ok is false on servers without the aof_rewrites
+// counter (Redis 6), whose single AOF file is replaced atomically anyway.
+func (x *Executor) AOFGeneration(ctx context.Context, t Target) (gen string, ok bool, err error) {
+	info, err := x.InfoSection(ctx, t, "persistence")
+	if err != nil {
+		return "", false, fmt.Errorf("failed to read INFO persistence on %s: %w", t.Pod, err)
+	}
+	n, ok := counter(info, "aof_rewrites")
+	return fmt.Sprintf("%d/%s", n, info["aof_rewrite_in_progress"]), ok, nil
 }
 
 func counter(info map[string]string, key string) (int64, bool) {

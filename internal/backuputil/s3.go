@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
@@ -206,13 +207,30 @@ func DeletePrefix(ctx context.Context, c *s3.Client, bucket, prefix string) (int
 			ids = append(ids, types.ObjectIdentifier{Key: obj.Key})
 		}
 		quiet := true
-		if _, err := c.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+		out, err := c.DeleteObjects(ctx, &s3.DeleteObjectsInput{
 			Bucket: &bucket,
 			Delete: &types.Delete{Objects: ids, Quiet: &quiet},
-		}); err != nil {
+		})
+		if err != nil {
 			return deleted, fmt.Errorf("failed to delete objects under s3://%s/%s: %w", bucket, p, err)
+		}
+		if err := rejectedDeletes(out); err != nil {
+			return deleted + len(ids) - len(out.Errors), fmt.Errorf("failed to delete objects under s3://%s/%s: %w", bucket, p, err)
 		}
 		deleted += len(ids)
 	}
 	return deleted, nil
+}
+
+// rejectedDeletes reports the keys a successful DeleteObjects call did not
+// delete. Quiet mode omits the deleted keys but still lists the failures.
+func rejectedDeletes(out *s3.DeleteObjectsOutput) error {
+	if out == nil || len(out.Errors) == 0 {
+		return nil
+	}
+	failed := make([]string, 0, len(out.Errors))
+	for _, e := range out.Errors {
+		failed = append(failed, fmt.Sprintf("%s (%s: %s)", aws.ToString(e.Key), aws.ToString(e.Code), aws.ToString(e.Message)))
+	}
+	return fmt.Errorf("%d object(s) were not deleted: %s", len(failed), strings.Join(failed, "; "))
 }

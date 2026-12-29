@@ -61,14 +61,24 @@ func (x *Executor) ReplicationRole(ctx context.Context, t Target) (role string, 
 	return info["role"], n, nil
 }
 
-// DisablePersistence stops Redis writing to disk, so terminating the pod
-// cannot flush memory back over files a restore just placed.
+// persistenceQuiesceTimeout bounds the wait for a save already running when
+// persistence is disabled.
+const persistenceQuiesceTimeout = 10 * time.Minute
+
+// DisablePersistence stops Redis writing to disk, so neither a running save
+// nor terminating the pod can put the old dataset back over files a restore
+// is about to place. CONFIG SET only stops future saves: a BGSAVE already
+// running would later rename its snapshot over the restored dump.rdb, so this
+// also waits for it to finish.
 func (x *Executor) DisablePersistence(ctx context.Context, t Target) error {
 	if _, err := x.RedisCLI(ctx, t, "CONFIG", "SET", "appendonly", "no"); err != nil {
 		return fmt.Errorf("failed to disable AOF on %s: %w", t.Pod, err)
 	}
 	if _, err := x.RedisCLI(ctx, t, "CONFIG", "SET", "save", ""); err != nil {
 		return fmt.Errorf("failed to disable RDB snapshots on %s: %w", t.Pod, err)
+	}
+	if _, err := x.waitPersistenceIdle(ctx, t, time.Now().Add(persistenceQuiesceTimeout)); err != nil {
+		return fmt.Errorf("persistence on %s did not go idle after being disabled: %w", t.Pod, err)
 	}
 	return nil
 }

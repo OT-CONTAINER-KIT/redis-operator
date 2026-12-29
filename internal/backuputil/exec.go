@@ -174,32 +174,34 @@ func resetDir(ctx context.Context, dir string, backoff time.Duration) error {
 
 func (x *Executor) copyFromOnce(ctx context.Context, t Target, remoteDir string, entries []string, localDir string) error {
 	cmd := append([]string{"tar", "cf", "-", "-C", remoteDir}, entries...)
-	pr, pw := io.Pipe()
-	var stderr bytes.Buffer
-	var streamErr error
-	done := make(chan struct{})
+	return receiveTar(localDir, func(w io.Writer) error {
+		var stderr bytes.Buffer
+		err := x.stream(ctx, t, cmd, remotecommand.StreamOptions{Stdout: w, Stderr: &stderr})
+		if err == nil || tarFileChangedOnly(err, stderr.String()) {
+			return nil
+		}
+		return fmt.Errorf("tar create in %s failed (stderr: %s): %w", t.Pod, strings.TrimSpace(stderr.String()), err)
+	})
+}
 
+func receiveTar(localDir string, produce func(w io.Writer) error) error {
+	pr, pw := io.Pipe()
+	var produceErr error
+	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		streamErr = x.stream(ctx, t, cmd, remotecommand.StreamOptions{Stdout: pw, Stderr: &stderr})
-		// GNU tar exits 1 when a live file (the incr AOF) grows while read;
-		// the archive is still complete and loadable.
-		if streamErr != nil && tarFileChangedOnly(streamErr, stderr.String()) {
-			streamErr = nil
-		}
-		if streamErr != nil {
-			streamErr = fmt.Errorf("tar create in %s failed (stderr: %s): %w", t.Pod, strings.TrimSpace(stderr.String()), streamErr)
-		}
-		_ = pw.CloseWithError(streamErr)
+		produceErr = produce(pw)
+		_ = pw.CloseWithError(produceErr)
 	}()
 
 	extractErr := extractTar(pr, localDir)
-	if extractErr != nil {
-		_ = pr.CloseWithError(extractErr)
+	if extractErr == nil {
+		_, _ = io.Copy(io.Discard, pr)
 	}
+	_ = pr.CloseWithError(extractErr)
 	<-done
-	if streamErr != nil {
-		return streamErr
+	if produceErr != nil {
+		return produceErr
 	}
 	return extractErr
 }
@@ -224,6 +226,8 @@ func (x *Executor) CopyTo(ctx context.Context, t Target, localDir, remoteDir str
 	var stderr bytes.Buffer
 	err := x.stream(ctx, t, []string{"tar", "xf", "-", "-C", remoteDir},
 		remotecommand.StreamOptions{Stdin: pr, Stdout: io.Discard, Stderr: &stderr})
+	// If the remote tar stopped reading early, the writer is blocked on the pipe.
+	_ = pr.Close()
 	if err != nil {
 		return fmt.Errorf("tar extract in %s failed (stderr: %s): %w", t.Pod, strings.TrimSpace(stderr.String()), err)
 	}

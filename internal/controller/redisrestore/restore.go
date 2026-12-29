@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	redisv1alpha1 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisbackup/v1alpha1"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/backuputil"
@@ -51,6 +52,8 @@ type restoreRun struct {
 	// gone a failure must not hand a half-rebuilt workload back to its
 	// controller, whose recovery path can reset it.
 	keepSuspended bool
+	// kept lists the rollback steps skipped because keepSuspended was set.
+	kept []string
 }
 
 // performRestore downloads and validates the archive, then restores it with
@@ -170,6 +173,12 @@ func (run *restoreRun) shardDataDir(shard int) string {
 // execute suspends everything that could act on the target, restores, and
 // undoes the suspension and scaling on the way out.
 func (run *restoreRun) execute(ctx context.Context) (err error) {
+	// Registered first, so it runs after every other rollback step below.
+	defer func() {
+		if len(run.kept) > 0 {
+			err = fmt.Errorf("%w; also left in place for manual recovery: %s", err, strings.Join(run.kept, "; "))
+		}
+	}()
 	var sentinels *sentinelSuspension
 	if run.kind == backuputil.KindRedisReplication {
 		// Before the replication is annotated: that write emits an event the
@@ -177,7 +186,7 @@ func (run *restoreRun) execute(ctx context.Context) (err error) {
 		if sentinels, err = run.r.pauseSentinelControllers(ctx, run.ns, run.name, run.owner); err != nil {
 			return err
 		}
-		defer run.onExit(ctx, &err, "resume sentinels", sentinels.resume)
+		defer run.undo(ctx, &err, "sentinels stay paused (skip-reconcile) with their StatefulSets at zero", sentinels.resume)
 		if err = run.checkpoint(ctx, func(rb *redisv1alpha1.RestoreRollbackState) {
 			rb.SentinelsAnnotated = append([]string(nil), sentinels.annotated...)
 		}); err != nil {
@@ -196,12 +205,26 @@ func (run *restoreRun) execute(ctx context.Context) (err error) {
 	if err = run.recordReplicas(ctx); err != nil {
 		return err
 	}
-	defer run.onExit(ctx, &err, "restore replica counts", run.restoreReplicaCounts)
+	defer run.undo(ctx, &err, fmt.Sprintf("StatefulSets stay as the restore scaled them (original replicas %v)", run.original),
+		run.restoreReplicaCounts)
 
 	if run.kind == backuputil.KindRedisCluster {
 		return run.restoreCluster(ctx)
 	}
 	return run.restoreInPlace(ctx)
+}
+
+// undo runs a rollback step unless the restore failed past its point of no
+// return. Then the old data is gone or half-replaced, and bringing back
+// anything that was stopped (followers still holding their old volumes,
+// sentinels that would fail over onto them) could let stale data win, so the
+// step is skipped and named in the error instead.
+func (run *restoreRun) undo(ctx context.Context, err *error, kept string, step func(context.Context) error) {
+	if *err != nil && run.keepSuspended {
+		run.kept = append(run.kept, kept)
+		return
+	}
+	run.onExit(ctx, err, kept, step)
 }
 
 // onExit runs a rollback step detached from ctx's cancellation, so it still

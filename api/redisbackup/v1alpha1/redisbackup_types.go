@@ -120,7 +120,9 @@ type RedisBackupStatus struct {
 	// +optional
 	Message string `json:"message,omitempty"`
 
-	// BackupLocation is the S3 prefix holding the archive, to pass to a RedisRestore.
+	// BackupLocation is the S3 prefix holding the archive, to pass to a
+	// RedisRestore once the phase is Completed. It is recorded when the upload
+	// starts, and retention and cleanup delete exactly this prefix.
 	// Example: s3://my-bucket/backups/redis-cluster/my-backup-<uid>
 	// +optional
 	BackupLocation string `json:"backupLocation,omitempty"`

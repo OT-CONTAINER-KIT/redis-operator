@@ -19,6 +19,7 @@ package redisbackup
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -47,6 +48,7 @@ const (
 
 	snapshotTimeout      = 10 * time.Minute
 	validationRetryDelay = 30 * time.Second
+	releaseTimeout       = 30 * time.Second
 )
 
 // Reconciler reconciles a RedisBackup object.
@@ -131,7 +133,9 @@ func (r *Reconciler) runBackup(ctx context.Context, instance *redisv1alpha1.Redi
 		return intctrlutil.RequeueE(ctx, err, "failed to update status to Completed")
 	}
 	logger.Info("RedisBackup completed successfully", "location", location)
-	return intctrlutil.Reconciled()
+	// The Completed status write is filtered by the generation predicate, so
+	// this is the only chance to schedule the retention expiry.
+	return r.reconcileRetention(ctx, instance)
 }
 
 // reconcileRetention deletes a completed backup's objects once retentionDays
@@ -180,15 +184,24 @@ func (r *Reconciler) cleanup(ctx context.Context, instance *redisv1alpha1.RedisB
 	return err
 }
 
+// deleteObjects deletes the archive status records, if any was written.
 func (r *Reconciler) deleteObjects(ctx context.Context, instance *redisv1alpha1.RedisBackup) (int, error) {
-	if instance.Spec.S3 == nil || instance.Spec.S3.Bucket == "" {
+	if instance.Status.BackupLocation == "" || instance.Spec.S3 == nil {
 		return 0, nil
+	}
+	return r.deleteLocation(ctx, instance, instance.Status.BackupLocation)
+}
+
+func (r *Reconciler) deleteLocation(ctx context.Context, instance *redisv1alpha1.RedisBackup, location string) (int, error) {
+	bucket, prefix, err := backuputil.ParseS3URI(location, "")
+	if err != nil {
+		return 0, err
 	}
 	s3c, err := r.s3Client(ctx, instance)
 	if err != nil {
 		return 0, err
 	}
-	return backuputil.DeletePrefix(ctx, s3c, instance.Spec.S3.Bucket, destinationPrefix(instance))
+	return backuputil.DeletePrefix(ctx, s3c, bucket, prefix)
 }
 
 func (r *Reconciler) validateSpec(ctx context.Context, instance *redisv1alpha1.RedisBackup) error {
@@ -322,26 +335,62 @@ func backupSources(ctx context.Context, x *backuputil.Executor, targets []backup
 }
 
 // backupShard snapshots one pod and copies its persistence files into dataDir.
-func backupShard(ctx context.Context, x *backuputil.Executor, t backuputil.Target, dataDir string) (backuputil.Layout, error) {
-	if err := os.MkdirAll(dataDir, 0o750); err != nil {
-		return backuputil.Layout{}, err
-	}
-	layout, err := x.DiscoverLayout(ctx, t)
-	if err != nil {
+func backupShard(ctx context.Context, x *backuputil.Executor, t backuputil.Target, dataDir string) (layout backuputil.Layout, err error) {
+	if err = os.MkdirAll(dataDir, 0o750); err != nil {
 		return layout, err
 	}
-	if err := x.Snapshot(ctx, t, layout, snapshotTimeout); err != nil {
+	if layout, err = x.DiscoverLayout(ctx, t); err != nil {
 		return layout, err
 	}
-	present, err := presentEntries(ctx, x, t, layout)
-	if err != nil {
+	if layout.AppendOnly {
+		release, pinErr := x.PinAOF(ctx, t)
+		if pinErr != nil {
+			return layout, pinErr
+		}
+		// Leaving automatic rewrites off on a live server is worse than a
+		// failed backup, so a failed release fails the backup.
+		defer func() {
+			relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
+			defer cancel()
+			err = errors.Join(err, release(relCtx))
+		}()
+	}
+	if err = x.Snapshot(ctx, t, layout, snapshotTimeout); err != nil {
 		return layout, err
 	}
-	if err := x.CopyFrom(ctx, t, layout.Dir, present, dataDir); err != nil {
+	if err = copyShardFiles(ctx, x, t, layout, dataDir); err != nil {
 		return layout, err
 	}
 	err = x.CaptureShardInfo(ctx, t, &layout)
 	return layout, err
+}
+
+// copyShardFiles copies the persistence files, and fails if the AOF was
+// rewritten while they were read: the copied manifest may then list files
+// the copy does not hold. A failed backup is retried.
+func copyShardFiles(ctx context.Context, x *backuputil.Executor, t backuputil.Target, l backuputil.Layout, dataDir string) error {
+	before, tracked, err := x.AOFGeneration(ctx, t)
+	if err != nil {
+		return err
+	}
+	present, err := presentEntries(ctx, x, t, l)
+	if err != nil {
+		return err
+	}
+	if err := x.CopyFrom(ctx, t, l.Dir, present, dataDir); err != nil {
+		return err
+	}
+	if !l.AppendOnly || !tracked {
+		return nil
+	}
+	after, _, err := x.AOFGeneration(ctx, t)
+	if err != nil {
+		return err
+	}
+	if after != before {
+		return fmt.Errorf("the AOF was rewritten while it was being copied (aof_rewrites/in_progress %s -> %s)", before, after)
+	}
+	return nil
 }
 
 // presentEntries returns the persistence files that exist. A missing AOF is
@@ -377,6 +426,10 @@ func (r *Reconciler) upload(ctx context.Context, instance *redisv1alpha1.RedisBa
 	}
 
 	bucket, prefix := instance.Spec.S3.Bucket, destinationPrefix(instance)
+	location := fmt.Sprintf("s3://%s/%s", bucket, prefix)
+	if err := r.recordDestination(ctx, instance, location); err != nil {
+		return "", err
+	}
 	s3c, err := r.s3Client(ctx, instance)
 	if err != nil {
 		return "", err
@@ -384,14 +437,31 @@ func (r *Reconciler) upload(ctx context.Context, instance *redisv1alpha1.RedisBa
 	// A stale manifest from an earlier attempt would make a half-written
 	// retry look complete.
 	if _, err := backuputil.DeletePrefix(ctx, s3c, bucket, prefix); err != nil {
-		return "", fmt.Errorf("failed to clear the previous attempt at s3://%s/%s: %w", bucket, prefix, err)
+		return "", fmt.Errorf("failed to clear the previous attempt at %s: %w", location, err)
 	}
 	if err := backuputil.UploadDir(ctx, s3c, bucket, prefix, tmpDir, backuputil.ManifestFile); err != nil {
 		return "", err
 	}
-	location := fmt.Sprintf("s3://%s/%s", bucket, prefix)
 	log.FromContext(ctx).Info("Backup uploaded", "location", location, "shards", manifest.Shards)
 	return location, nil
+}
+
+// recordDestination stores where this attempt uploads before it starts, so
+// retention and cleanup delete what was written rather than a prefix
+// recomputed from a spec edited since. A failed earlier attempt under a
+// different destination is removed first.
+func (r *Reconciler) recordDestination(ctx context.Context, instance *redisv1alpha1.RedisBackup, location string) error {
+	if prev := instance.Status.BackupLocation; prev != "" && prev != location {
+		if _, err := r.deleteLocation(ctx, instance, prev); err != nil {
+			return fmt.Errorf("failed to clear the previous attempt at %s: %w", prev, err)
+		}
+	}
+	if err := r.updateStatus(ctx, instance, func(cur *redisv1alpha1.RedisBackup) {
+		cur.Status.BackupLocation = location
+	}); err != nil {
+		return fmt.Errorf("failed to record the backup destination: %w", err)
+	}
+	return nil
 }
 
 // updateStatus re-reads the resource first, so a long reconcile does not fail

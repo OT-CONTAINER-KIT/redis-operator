@@ -205,11 +205,18 @@ func resolveCluster(ctx context.Context, c client.Client, namespace, name string
 	for i := range n {
 		targets = append(targets, newTarget(KindRedisCluster, namespace, name, leaderSts, int(i), i, true))
 	}
+	// A cluster without followers is valid; failing to look them up is not,
+	// or a restore would leave running followers holding the old data.
 	followerSts := name + "-follower"
-	if followers, ferr := getSts(ctx, c, namespace, followerSts); ferr == nil {
-		for i := range replicas(followers) {
-			targets = append(targets, newTarget(KindRedisCluster, namespace, name, followerSts, int(i), i, false))
-		}
+	followers, err := getSts(ctx, c, namespace, followerSts)
+	if apierrors.IsNotFound(err) {
+		return targets, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	for i := range replicas(followers) {
+		targets = append(targets, newTarget(KindRedisCluster, namespace, name, followerSts, int(i), i, false))
 	}
 	return targets, nil
 }
@@ -267,7 +274,7 @@ func getSts(ctx context.Context, c client.Client, namespace, name string) (*apps
 	sts := &appsv1.StatefulSet{}
 	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, sts); err != nil {
 		if apierrors.IsNotFound(err) {
-			return nil, fmt.Errorf("statefulset %q not found in namespace %q", name, namespace)
+			return nil, fmt.Errorf("statefulset %q not found in namespace %q: %w", name, namespace, err)
 		}
 		return nil, fmt.Errorf("failed to get statefulset %q: %w", name, err)
 	}
