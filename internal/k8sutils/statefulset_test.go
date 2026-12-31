@@ -285,6 +285,42 @@ func TestGenerateClusterPreStopThreadsTLSIntoEveryCall(t *testing.T) {
 	assert.Equal(t, 4, strings.Count(script, "--tls --cert"), "every redis-cli call should be TLS-enabled")
 }
 
+// TestClusterPreStopFailsOverToBestReplica runs the cluster hook in a real shell
+// against a fake redis-cli that records which replica receives CLUSTER FAILOVER.
+func TestClusterPreStopFailsOverToBestReplica(t *testing.T) {
+	tests := []struct {
+		name  string
+		other string
+		best  string
+	}{
+		{"IPv4", "10.244.1.15", "10.244.2.7"},
+		{"IPv6", "fd00:10:96::a", "fd00:10:96::b"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			binDir, state := t.TempDir(), t.TempDir()
+			writeFakeShellTool(t, binDir, "redis-cli", fmt.Sprintf(`#!/bin/sh
+case "$*" in
+  *"info replication"*)
+    if [ -f "$STATE/failovers" ]; then printf 'role:slave\r\n'; exit 0; fi
+    printf 'role:master\r\nconnected_slaves:2\r\n'
+    printf 'slave0:ip=%s,port=6379,state=online,offset=100,lag=0\r\n'
+    printf 'slave1:ip=%s,port=6379,state=online,offset=200,lag=0\r\n'
+    ;;
+  *"cluster failover"*) echo "$2" >> "$STATE/failovers"; echo OK ;;
+esac
+`, tt.other, tt.best))
+
+			out, err := runPreStopScript(t, binDir, state, GeneratePreStopCommand(PreStopConfig{Role: "cluster", WaitSeconds: 5}))
+
+			require.NoError(t, err, string(out))
+			failovers, readErr := os.ReadFile(filepath.Join(state, "failovers"))
+			require.NoError(t, readErr)
+			assert.Equal(t, tt.best+"\n", string(failovers), "the failover must go to the replica with the highest offset")
+		})
+	}
+}
+
 func TestGenerateReplicationPreStopTLS(t *testing.T) {
 	tests := []struct {
 		name         string
