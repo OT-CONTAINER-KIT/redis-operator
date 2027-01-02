@@ -3749,6 +3749,17 @@ spec:
                       type: object
                       x-kubernetes-map-type: atomic
                     type: array
+                  masterGroupName:
+                    description: |-
+                      MasterGroupName is the name of the master group the embedded Sentinel
+                      monitors. Clients pass it as the Sentinel master name. It defaults to
+                      "mymaster" and cannot be changed once set.
+                    maxLength: 64
+                    pattern: ^[A-Za-z0-9_.-]+$
+                    type: string
+                    x-kubernetes-validations:
+                    - message: masterGroupName is immutable
+                      rule: self == oldSelf
                   minReadySeconds:
                     format: int32
                     type: integer

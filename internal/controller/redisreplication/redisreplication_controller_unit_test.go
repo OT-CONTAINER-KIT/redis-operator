@@ -1172,7 +1172,7 @@ func testObservation(master string) *redischecker.SentinelObservation {
 }
 
 func sentinelInfoMonitoring(address string) map[string]string {
-	return standaloneSentinelInfo(masterGroupName, address)
+	return standaloneSentinelInfo(rrvb2.DefaultSentinelMasterName, address)
 }
 
 func newRunningPodForTest(namespace, name, podIP string, labels map[string]string, ready bool) *corev1.Pod {

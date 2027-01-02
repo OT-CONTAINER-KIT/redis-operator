@@ -302,6 +302,17 @@ func TestBuildSentinelEnv(t *testing.T) {
 		assert.False(t, ok, "REDISCLI_AUTH must stay unset without a sentinel password")
 	})
 
+	t.Run("master group name is passed only when the spec sets it", func(t *testing.T) {
+		rr := sentinelWithPasswords(nil, nil)
+		_, ok := envValue(buildSentinelEnv(rr), "MASTER_GROUP_NAME")
+		assert.False(t, ok, "an unset name must not change the pod template")
+
+		rr.Spec.Sentinel.MasterGroupName = "cache-primary"
+		v, ok := envValue(buildSentinelEnv(rr), "MASTER_GROUP_NAME")
+		require.True(t, ok, "MASTER_GROUP_NAME must reach the embedded Sentinel")
+		assert.Equal(t, "cache-primary", v)
+	})
+
 	t.Run("hostname knobs are propagated from the spec", func(t *testing.T) {
 		rr := sentinelWithPasswords(nil, nil)
 		rr.Spec.Sentinel.ResolveHostnames = "yes"
@@ -872,7 +883,7 @@ func (f *fakeSentinelRedisService) SentinelReset(context.Context, string) error 
 func (f *fakeSentinelRedisService) GetInfoSentinel(context.Context) (*redis.InfoSentinelResult, error) {
 	return &redis.InfoSentinelResult{
 		Masters: []redis.SentinelMasterInfo{
-			{Name: masterGroupName, Slaves: f.slaves, Sentinels: f.sentinels},
+			{Name: rrvb2.DefaultSentinelMasterName, Slaves: f.slaves, Sentinels: f.sentinels},
 		},
 	}, nil
 }

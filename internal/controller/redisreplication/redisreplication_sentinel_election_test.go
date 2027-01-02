@@ -157,9 +157,9 @@ func TestQuerySentinelMonitoredMasterAsksTheLinkedStandaloneSentinel(t *testing.
 func TestQuerySentinelMonitoredMasterUsesTheMasterGroupOfTheStandaloneSentinel(t *testing.T) {
 	rs := newStandaloneSentinelForTest("redis-sentinel", "example-replication")
 	redisClient := &fakeSentinelInfoClient{infoByHost: map[string]map[string]string{
-		"10.0.1.10": standaloneSentinelInfo(masterGroupName, "10.0.0.10:6379"),
-		"10.0.1.11": standaloneSentinelInfo(masterGroupName, "10.0.0.10:6379"),
-		"10.0.1.12": standaloneSentinelInfo(masterGroupName, "10.0.0.10:6379"),
+		"10.0.1.10": standaloneSentinelInfo(rrvb2.DefaultSentinelMasterName, "10.0.0.10:6379"),
+		"10.0.1.11": standaloneSentinelInfo(rrvb2.DefaultSentinelMasterName, "10.0.0.10:6379"),
+		"10.0.1.12": standaloneSentinelInfo(rrvb2.DefaultSentinelMasterName, "10.0.0.10:6379"),
 	}}
 	r := &Reconciler{
 		Client:    ctrlClientWith(t, rs),

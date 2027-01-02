@@ -50,3 +50,15 @@ func TestRedisReplicationSpec_GetRedisDynamicConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestRedisReplication_SentinelMasterName(t *testing.T) {
+	rr := &v1beta2.RedisReplication{}
+	assert.Equal(t, "mymaster", rr.SentinelMasterName())
+
+	rr.Spec.Sentinel = &v1beta2.Sentinel{Size: 3}
+	assert.Equal(t, "mymaster", rr.SentinelMasterName())
+
+	rr.Spec.Sentinel.MasterGroupName = "cache-primary"
+	assert.Equal(t, "cache-primary", rr.SentinelMasterName())
+	assert.Equal(t, "cache-primary", rr.GetConnectionInfo("cluster.local").MasterName)
+}
