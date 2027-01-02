@@ -10,7 +10,154 @@ description: >
 # API Reference
 
 ## Packages
+- [redis.redis.opstreelabs.in/v1alpha1](#redisredisopstreelabsinv1alpha1)
 - [redis.redis.opstreelabs.in/v1beta2](#redisredisopstreelabsinv1beta2)
+
+
+## redis.redis.opstreelabs.in/v1alpha1
+
+Package v1alpha1 contains API Schema definitions for the redis v1alpha1 API group.
+
+### Resource Types
+- [RedisBackup](#redisbackup)
+- [RedisRestore](#redisrestore)
+
+
+
+
+
+#### CleanupPolicy
+
+_Underlying type:_ _string_
+
+CleanupPolicy controls whether stored backup objects outlive the resource.
+
+_Validation:_
+- Enum: [Retain Delete]
+
+_Appears in:_
+- [RedisBackupSpec](#redisbackupspec)
+
+
+
+#### RedisBackup
+
+
+
+RedisBackup snapshots a Redis, RedisReplication or RedisCluster once and
+uploads the archive to S3.
+
+
+
+
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `apiVersion` _string_ | `redis.redis.opstreelabs.in/v1alpha1` | | |
+| `kind` _string_ | `RedisBackup` | | |
+| `metadata` _[ObjectMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.31/#objectmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  |  |
+| `spec` _[RedisBackupSpec](#redisbackupspec)_ |  |  |  |
+
+
+#### RedisBackupSpec
+
+
+
+RedisBackupSpec defines what the user wants — the desired state
+
+
+
+_Appears in:_
+- [RedisBackup](#redisbackup)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `redisClusterName` _string_ | RedisClusterName is the name of the Redis resource in the same namespace<br />that this backup targets. Must match an existing Redis, RedisReplication<br />or RedisCluster resource. |  | MinLength: 1 <br />Required: \{\} <br /> |
+| `targetKind` _string_ | TargetKind is the kind of the referenced resource. Discovered when empty. |  | Enum: [Redis RedisReplication RedisCluster] <br /> |
+| `storageType` _[StorageType](#storagetype)_ | StorageType is the backend storage provider. Currently supported: s3 |  | Enum: [s3] <br />Required: \{\} <br /> |
+| `s3` _[S3StorageConfig](#s3storageconfig)_ | S3 holds configuration specific to AWS S3 storage.<br />Required when storageType is "s3". |  |  |
+| `schedule` _string_ | Schedule is reserved and not implemented; setting it is rejected. Create<br />RedisBackup resources from a CronJob instead. |  |  |
+| `retentionDays` _integer_ | RetentionDays deletes the stored objects this many days after completion.<br />Zero (the default) keeps them indefinitely. |  | Minimum: 0 <br /> |
+| `cleanupPolicy` _[CleanupPolicy](#cleanuppolicy)_ | CleanupPolicy is what happens to the stored objects when this resource is<br />deleted: Retain (default) keeps them, Delete removes them. | Retain | Enum: [Retain Delete] <br /> |
+
+
+#### RedisRestore
+
+
+
+RedisRestore loads a RedisBackup archive into a Redis, RedisReplication or
+RedisCluster, replacing its data and rebuilding its topology.
+
+
+
+
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `apiVersion` _string_ | `redis.redis.opstreelabs.in/v1alpha1` | | |
+| `kind` _string_ | `RedisRestore` | | |
+| `metadata` _[ObjectMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.31/#objectmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  |  |
+| `spec` _[RedisRestoreSpec](#redisrestorespec)_ |  |  |  |
+
+
+#### RedisRestoreSpec
+
+
+
+RedisRestoreSpec defines the desired state of a Redis restore operation
+
+
+
+_Appears in:_
+- [RedisRestore](#redisrestore)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `redisClusterName` _string_ | RedisClusterName is the name of the target Redis resource to restore to |  | MinLength: 1 <br />Required: \{\} <br /> |
+| `targetKind` _string_ | TargetKind is the kind of the referenced resource. Discovered when empty. |  | Enum: [Redis RedisReplication RedisCluster] <br /> |
+| `storageType` _[StorageType](#storagetype)_ | StorageType is the backend storage provider where the backup is stored |  | Enum: [s3] <br />Required: \{\} <br /> |
+| `s3` _[S3StorageConfig](#s3storageconfig)_ | S3 holds configuration specific to AWS S3 storage |  |  |
+| `backupLocation` _string_ | BackupLocation is a RedisBackup's status.backupLocation.<br />Example: s3://my-bucket/backups/redis-cluster/my-backup-<uid> |  | Required: \{\} <br /> |
+
+
+
+
+
+
+#### S3StorageConfig
+
+
+
+S3StorageConfig holds all configuration needed to upload a backup to AWS S3
+
+
+
+_Appears in:_
+- [RedisBackupSpec](#redisbackupspec)
+- [RedisRestoreSpec](#redisrestorespec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `bucket` _string_ | Bucket is the name of the S3 bucket where backups will be stored |  | MinLength: 3 <br />Required: \{\} <br /> |
+| `region` _string_ | Region is the AWS region where the S3 bucket lives (e.g. ap-south-1) |  | Required: \{\} <br /> |
+| `endpoint` _string_ | Endpoint is an optional custom S3-compatible endpoint URL (e.g. for MinIO) |  |  |
+| `secretName` _string_ | SecretName is the name of the Kubernetes Secret in the same namespace<br />that contains AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY keys |  | Required: \{\} <br /> |
+
+
+#### StorageType
+
+_Underlying type:_ _string_
+
+StorageType defines the backend storage provider for backups
+
+_Validation:_
+- Enum: [s3]
+
+_Appears in:_
+- [RedisBackupSpec](#redisbackupspec)
+- [RedisRestoreSpec](#redisrestorespec)
+
+
 
 
 ## redis.redis.opstreelabs.in/v1beta2

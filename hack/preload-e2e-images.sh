@@ -16,6 +16,7 @@ IMAGES=(
   redis:alpine
   busybox:latest
   busybox:1.36
+  bitnamilegacy/minio:2025.4.22
 )
 
 # Docker Hub rate-limits anonymous pulls from shared runner IPs, so a pull can

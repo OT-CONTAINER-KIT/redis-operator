@@ -1,0 +1,15 @@
+---
+# Taken from whichever pod is currently the master.
+apiVersion: redis.redis.opstreelabs.in/v1alpha1
+kind: RedisBackup
+metadata:
+  name: redis-replication-backup
+spec:
+  redisClusterName: redis-replication
+  targetKind: RedisReplication
+  storageType: s3
+  s3:
+    bucket: redis-backups
+    region: us-east-1
+    endpoint: http://minio.default.svc:9000
+    secretName: s3-credentials

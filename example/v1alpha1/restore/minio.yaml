@@ -1,0 +1,100 @@
+# In-cluster MinIO used as the S3 backend by every example in this directory.
+# Apply it in the namespace of the Redis workload; the backup and restore
+# examples reach it at minio.default.svc, so change that host if you use
+# another namespace.
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: minio-root
+type: Opaque
+stringData:
+  MINIO_ROOT_USER: minioadmin
+  MINIO_ROOT_PASSWORD: minioadmin123
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: minio-data
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: minio
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: minio
+  template:
+    metadata:
+      labels:
+        app: minio
+    spec:
+      containers:
+        - name: minio
+          image: bitnamilegacy/minio:2025.4.22
+          command: ["/opt/bitnami/minio/bin/minio", "server", "/data", "--console-address", ":9001"]
+          securityContext:
+            runAsUser: 0
+          envFrom:
+            - secretRef:
+                name: minio-root
+          ports:
+            - containerPort: 9000
+          readinessProbe:
+            httpGet:
+              path: /minio/health/ready
+              port: 9000
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: minio-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: minio
+spec:
+  selector:
+    app: minio
+  ports:
+    - port: 9000
+      targetPort: 9000
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: create-bucket
+spec:
+  backoffLimit: 10
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: mc
+          image: bitnamilegacy/minio:2025.4.22
+          command: ["/opt/bitnami/minio-client/bin/mc", "mb", "--ignore-existing", "local/redis-backups"]
+          env:
+            - name: HOME
+              value: /tmp
+            - name: MC_HOST_local
+              value: http://minioadmin:minioadmin123@minio:9000
+---
+# Credentials the RedisBackup/RedisRestore resources read.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: s3-credentials
+type: Opaque
+stringData:
+  AWS_ACCESS_KEY_ID: minioadmin
+  AWS_SECRET_ACCESS_KEY: minioadmin123

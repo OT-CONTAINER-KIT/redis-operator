@@ -1,0 +1,15 @@
+---
+# One archive per leader, plus each shard's slot ranges in the manifest.
+apiVersion: redis.redis.opstreelabs.in/v1alpha1
+kind: RedisBackup
+metadata:
+  name: redis-cluster-backup
+spec:
+  redisClusterName: redis-cluster
+  targetKind: RedisCluster
+  storageType: s3
+  s3:
+    bucket: redis-backups
+    region: us-east-1
+    endpoint: http://minio.default.svc:9000
+    secretName: s3-credentials
