@@ -499,7 +499,7 @@ _Appears in:_
 | `volumeMount` _[AdditionalVolume](#additionalvolume)_ |  |  |  |
 | `topologySpreadConstraints` _[TopologySpreadConstraint](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.31/#topologyspreadconstraint-v1-core) array_ |  |  |  |
 | `hostPort` _integer_ |  |  |  |
-| `podManagementPolicy` _string_ | PodManagementPolicy controls how pods are created during initial scale up,<br />when replacing pods on nodes, or when scaling down. This field is immutable<br />on an existing StatefulSet; changing it for a running cluster requires<br />recreating the StatefulSet (e.g. via the<br />redis.opstreelabs.in/recreate-statefulset annotation), otherwise the change<br />is ignored. |  | Enum: [OrderedReady Parallel] <br /> |
+| `podManagementPolicy` _string_ | PodManagementPolicy controls how pods are created during initial scale up,<br />when replacing pods on nodes, or when scaling down. This field is immutable<br />on an existing StatefulSet; changing it for a running cluster requires<br />recreating the StatefulSet (e.g. via the<br />redis.opstreelabs.in/recreate-statefulset annotation), otherwise the change<br />is ignored.<br />With Parallel, the default readiness probe of a Sentinel that monitors a<br />RedisReplication also requires it to monitor a master, so a Sentinel that<br />is not configured yet gets no clients and does not count for the<br />PodDisruptionBudget. With OrderedReady, which is the default, the probe is<br />PING alone: the next Sentinel pod is created only once this one is Ready,<br />and a Sentinel that waits for a master would keep the others from<br />starting. |  | Enum: [OrderedReady Parallel] <br /> |
 
 
 #### RedisSpec

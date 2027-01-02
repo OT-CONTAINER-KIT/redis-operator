@@ -1,0 +1,92 @@
+# Covers the loss of every Sentinel pod together with the master pod, as a node
+# or zone loss can cause. A Sentinel is Ready only once it monitors a master,
+# and the one Sentinel that was pointed at the master before it went monitors
+# an address no pod holds. The Sentinel StatefulSet is set to start its pods in
+# parallel, so the other Sentinels exist anyway, and the set must come back to
+# one master with two replicas and three Sentinels that monitor it.
+---
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: sentinel-pods-replaced
+  labels:
+    e2e.redis.opstreelabs.in/scope: sentinel
+spec:
+  steps:
+    - name: Create the replication and three Sentinels
+      try:
+        - apply:
+            file: ha.yaml
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: StatefulSet
+              metadata:
+                name: redis-replication
+              status:
+                readyReplicas: 3
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: StatefulSet
+              metadata:
+                name: redis-sentinel-sentinel
+              spec:
+                podManagementPolicy: Parallel
+              status:
+                readyReplicas: 3
+
+    - name: Replace every Sentinel pod, then the master pod
+      try:
+        - script:
+            timeout: 420s
+            content: |
+              set -e
+              labelled_master() {
+                kubectl --namespace "${NAMESPACE}" get pod --selector app=redis-replication,redis-role=master \
+                  --output jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null || true
+              }
+              # converged: one pod is labelled as the master and reports two
+              # replicas, and three Ready Sentinels monitor its address.
+              converged() {
+                master=$(labelled_master)
+                [ -n "${master}" ] && [ "$(printf '%s\n' "${master}" | wc -l | tr -d ' ')" = "1" ] || return 1
+                master_ip=$(kubectl --namespace "${NAMESPACE}" get pod "${master}" --output jsonpath='{.status.podIP}')
+                replicas=$(kubectl --namespace "${NAMESPACE}" exec "${master}" -- redis-cli info replication 2>/dev/null |
+                  tr -d '\r' | sed -n 's/^connected_slaves://p')
+                [ "${replicas}" = "2" ] || return 1
+                ready=$(kubectl --namespace "${NAMESPACE}" get statefulset redis-sentinel-sentinel \
+                  --output jsonpath='{.status.readyReplicas}')
+                [ "${ready}" = "3" ] || return 1
+                for sentinel in redis-sentinel-sentinel-0 redis-sentinel-sentinel-1 redis-sentinel-sentinel-2; do
+                  monitored=$(kubectl --namespace "${NAMESPACE}" exec "${sentinel}" -- \
+                    redis-cli -p 26379 sentinel get-master-addr-by-name myMaster 2>/dev/null | head -n 1 | tr -d '\r')
+                  [ "${monitored}" = "${master_ip}" ] || return 1
+                done
+              }
+              wait_converged() {
+                deadline=$((SECONDS + $1))
+                until converged; do
+                  if [ "${SECONDS}" -ge "${deadline}" ]; then
+                    kubectl --namespace "${NAMESPACE}" get pod --show-labels --output wide >&2
+                    exit 1
+                  fi
+                  sleep 3
+                done
+              }
+
+              wait_converged 120
+              old_master=$(labelled_master)
+
+              kubectl --namespace "${NAMESPACE}" delete pod --wait=false \
+                redis-sentinel-sentinel-0 redis-sentinel-sentinel-1 redis-sentinel-sentinel-2
+              # Long enough for the first Sentinel to be back and pointed at
+              # the master that is about to go.
+              sleep 10
+              kubectl --namespace "${NAMESPACE}" delete pod --wait=false "${old_master}"
+              sleep 20
+
+              wait_converged 240
+              echo "converged on $(labelled_master)"
+            check:
+              (contains($stdout, 'converged on')): true

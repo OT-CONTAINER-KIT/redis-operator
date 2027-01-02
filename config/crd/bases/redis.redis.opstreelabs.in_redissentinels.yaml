@@ -1869,6 +1869,14 @@ spec:
                   recreating the StatefulSet (e.g. via the
                   redis.opstreelabs.in/recreate-statefulset annotation), otherwise the change
                   is ignored.
+
+                  With Parallel, the default readiness probe of a Sentinel that monitors a
+                  RedisReplication also requires it to monitor a master, so a Sentinel that
+                  is not configured yet gets no clients and does not count for the
+                  PodDisruptionBudget. With OrderedReady, which is the default, the probe is
+                  PING alone: the next Sentinel pod is created only once this one is Ready,
+                  and a Sentinel that waits for a master would keep the others from
+                  starting.
                 enum:
                 - OrderedReady
                 - Parallel

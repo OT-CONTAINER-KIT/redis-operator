@@ -12,7 +12,11 @@ import (
 	rsvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redissentinel/v1beta2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sClientFake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/utils/ptr"
 )
 
 func sentinelWithConfig() *rsvb2.RedisSentinel {
@@ -28,9 +32,16 @@ func sentinelWithConfig() *rsvb2.RedisSentinel {
 	}
 }
 
+// renderedSentinelProbes returns the probes of a Sentinel whose StatefulSet
+// starts its pods in parallel.
 func renderedSentinelProbes(t *testing.T, sentinel *rsvb2.RedisSentinel) (*corev1.Probe, *corev1.Probe) {
 	t.Helper()
-	params, err := generateRedisSentinelContainerParams(context.TODO(), nil, sentinel, sentinel.Spec.ReadinessProbe, sentinel.Spec.LivenessProbe, nil)
+	return renderedSentinelProbesFor(t, sentinel, true)
+}
+
+func renderedSentinelProbesFor(t *testing.T, sentinel *rsvb2.RedisSentinel, parallelPods bool) (*corev1.Probe, *corev1.Probe) {
+	t.Helper()
+	params, err := generateRedisSentinelContainerParams(context.TODO(), nil, sentinel, sentinel.Spec.ReadinessProbe, sentinel.Spec.LivenessProbe, nil, parallelPods)
 	require.NoError(t, err)
 	containers := generateContainerDef("sentinel", params, false, false, false, nil, nil, nil, nil)
 	return containers[0].ReadinessProbe, containers[0].LivenessProbe
@@ -50,6 +61,77 @@ func TestSentinelDefaultReadinessChecksMonitoredMaster(t *testing.T) {
 	assert.Contains(t, probeScript(t, readiness), `sentinel get-master-addr-by-name "${MASTER_GROUP_NAME}"`)
 	assert.Contains(t, probeScript(t, liveness), `[ "$RESP" = "PONG" ]`)
 	assert.NotContains(t, probeScript(t, liveness), "get-master-addr-by-name")
+}
+
+// A StatefulSet that starts its pods in order would not create the next
+// Sentinel while this one waits for a master, so it keeps the PING probe.
+func TestSentinelStartedInOrderKeepsPingReadiness(t *testing.T) {
+	sentinel := sentinelWithConfig()
+	sentinel.Spec.ReadinessProbe = &corev1.Probe{InitialDelaySeconds: 5, PeriodSeconds: 7}
+
+	readiness, _ := renderedSentinelProbesFor(t, sentinel, false)
+
+	assert.Equal(t, int32(5), readiness.InitialDelaySeconds)
+	assert.Contains(t, probeScript(t, readiness), `[ "$RESP" = "PONG" ]`)
+	assert.NotContains(t, probeScript(t, readiness), "get-master-addr-by-name")
+}
+
+func TestSentinelPodManagementPolicy(t *testing.T) {
+	statefulSet := func(policy appsv1.PodManagementPolicyType) *appsv1.StatefulSet {
+		return &appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "redis-sentinel-sentinel", Namespace: "default"},
+			Spec:       appsv1.StatefulSetSpec{PodManagementPolicy: policy},
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		spec     *string
+		stored   *appsv1.StatefulSet
+		recreate bool
+		want     appsv1.PodManagementPolicyType
+	}{
+		{name: "a new StatefulSet starts its pods in order", want: appsv1.OrderedReadyPodManagement},
+		{name: "a new StatefulSet follows the spec", spec: ptr.To("Parallel"), want: appsv1.ParallelPodManagement},
+		{
+			name: "a StatefulSet that starts pods in order keeps doing so",
+			spec: ptr.To("Parallel"), stored: statefulSet(appsv1.OrderedReadyPodManagement), want: appsv1.OrderedReadyPodManagement,
+		},
+		{name: "a StatefulSet without a policy starts pods in order", stored: statefulSet(""), want: appsv1.OrderedReadyPodManagement},
+		{
+			name: "a StatefulSet that starts pods in parallel keeps doing so",
+			spec: ptr.To("OrderedReady"), stored: statefulSet(appsv1.ParallelPodManagement), want: appsv1.ParallelPodManagement,
+		},
+		{
+			name: "recreate replaces the StatefulSet by one with the spec's policy",
+			spec: ptr.To("Parallel"), stored: statefulSet(appsv1.OrderedReadyPodManagement), recreate: true, want: appsv1.ParallelPodManagement,
+		},
+		{
+			name: "recreate back to pods in order",
+			spec: ptr.To("OrderedReady"), stored: statefulSet(appsv1.ParallelPodManagement), recreate: true, want: appsv1.OrderedReadyPodManagement,
+		},
+		{
+			name:   "recreate without a policy in the spec keeps the StatefulSet's",
+			stored: statefulSet(appsv1.OrderedReadyPodManagement), recreate: true, want: appsv1.OrderedReadyPodManagement,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sentinel := sentinelWithConfig()
+			sentinel.Name, sentinel.Namespace = "redis-sentinel", "default"
+			sentinel.Spec.PodManagementPolicy = tc.spec
+			if tc.recreate {
+				sentinel.Annotations = map[string]string{"redis.opstreelabs.in/recreate-statefulset": "true"}
+			}
+			client := k8sClientFake.NewSimpleClientset()
+			if tc.stored != nil {
+				client = k8sClientFake.NewSimpleClientset(tc.stored)
+			}
+
+			got, err := sentinelPodManagementPolicy(context.TODO(), client, sentinel, "redis-sentinel-sentinel")
+
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
 }
 
 func TestSentinelReadinessKeepsUserProbeTimings(t *testing.T) {

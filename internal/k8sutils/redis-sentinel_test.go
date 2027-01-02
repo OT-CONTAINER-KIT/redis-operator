@@ -168,7 +168,7 @@ func Test_generateRedisSentinelContainerParams(t *testing.T) {
 		AdditionalMountPath: []corev1.VolumeMount{{Name: "redis-config", MountPath: "/etc/redis"}},
 	}
 
-	actual, err := generateRedisSentinelContainerParams(context.TODO(), nil, input, nil, nil, nil)
+	actual, err := generateRedisSentinelContainerParams(context.TODO(), nil, input, nil, nil, nil, false)
 	require.NoError(t, err)
 	assert.EqualValues(t, expected, actual, "Expected %+v, got %+v", expected, actual)
 }
