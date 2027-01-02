@@ -87,6 +87,21 @@ func TestSentinelPodDisruptionBudgetSelectsSentinelPods(t *testing.T) {
 	assert.True(t, selector.Matches(labels.Set(sts.Spec.Template.Labels)))
 }
 
+func TestSentinelPodTemplateExcludesChartLabels(t *testing.T) {
+	rr := newSentinelReplicationInstanceForTest()
+	rr.Labels = map[string]string{
+		"team":                      "payments",
+		"helm.sh/chart":             "redis-replication-0.17.1",
+		"app.kubernetes.io/version": "0.17.1",
+	}
+
+	sts := newSentinelStatefulSet(rr, rr.SentinelHLService())
+
+	assert.Equal(t, "payments", sts.Spec.Template.Labels["team"])
+	assert.NotContains(t, sts.Spec.Template.Labels, "helm.sh/chart")
+	assert.NotContains(t, sts.Spec.Template.Labels, "app.kubernetes.io/version")
+}
+
 func TestReconcileSentinelPodDisruptionBudget(t *testing.T) {
 	require.NoError(t, rrvb2.AddToScheme(scheme.Scheme))
 

@@ -360,7 +360,7 @@ func generateStatefulSetsDef(stsMeta metav1.ObjectMeta, params statefulSetParame
 			MinReadySeconds:                      params.MinReadySeconds,
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
-					Labels:      stsMeta.GetLabels(),
+					Labels:      common.PodTemplateLabels(stsMeta.GetLabels()),
 					Annotations: generateStatefulSetsAnots(stsMeta, params.IgnoreAnnotations),
 				},
 				Spec: corev1.PodSpec{
