@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"testing"
 	"time"
 
@@ -225,6 +226,8 @@ func TestReconcileSentinelDefersWhenElectedMasterProbeTimesOut(t *testing.T) {
 }
 
 type electionClient struct {
+	keysByHost     map[string]int64
+	knownReplicas  int
 	reports        map[string]string
 	redisIP        string
 	fallbackProbes int
@@ -242,7 +245,10 @@ type electionService struct {
 
 func (s *electionService) SentinelMaster(context.Context, string) (map[string]string, error) {
 	if master := s.client.reports[s.host]; master != "" {
-		return map[string]string{"ip": master, "config-epoch": "1", "flags": "master", "port": "6379"}, nil
+		return map[string]string{
+			"ip": master, "config-epoch": "1", "flags": "master", "port": "6379",
+			"num-slaves": strconv.Itoa(s.client.knownReplicas),
+		}, nil
 	}
 	return nil, nil
 }
@@ -254,6 +260,10 @@ func (s *electionService) IsMaster(context.Context) (bool, error) {
 func (s *electionService) GetAttachedReplicaCount(context.Context) (int, error) {
 	s.client.fallbackProbes++
 	return 0, nil
+}
+
+func (s *electionService) GetKeyCount(context.Context) (int64, error) {
+	return s.client.keysByHost[s.host], nil
 }
 
 func TestReconcileSentinelRepairsMonitoring(t *testing.T) {

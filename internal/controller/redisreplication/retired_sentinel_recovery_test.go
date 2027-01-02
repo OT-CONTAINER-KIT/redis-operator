@@ -59,10 +59,16 @@ func TestEmbeddedSentinelRecoversSoleMasterWhenSentinelsMonitorRetiredAddress(t 
 		f := newRecoveryFixture(t)
 		setSentinelIP(f, oldIP)
 		f.Checker = keyCountsOf(map[string]int64{pod1: 0, pod0: 100, pod2: 0})
+		// Everything else would allow a promotion, so the refusal stands
+		// because the Sentinels still watch the address of the lost master.
+		f.info[pod0IP], f.info[masterIP], f.info[pod2IP] = replicaInfo(500), restartedMasterInfo(), replicaInfo(0)
+		promoter := &emptyMasterFixture{recoveryFixture: f}
+		f.promoter = promoter
 
 		require.Equal(t, time.Minute, f.reconcile(t))
 		require.Empty(t, f.writes)
 		require.Empty(t, f.configured)
+		require.Empty(t, promoter.promoted)
 	})
 }
 

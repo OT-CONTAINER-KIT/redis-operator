@@ -3,6 +3,7 @@ package redis
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -73,29 +74,36 @@ func GetRawPassword(ctx context.Context, k8s kubernetes.Interface, ns string, se
 }
 
 func (c *checker) GetMasterFromReplication(ctx context.Context, rr *rr.RedisReplication) (corev1.Pod, error) {
+	master, _, err := c.replicationMaster(ctx, rr)
+	return master, err
+}
+
+// replicationMaster returns the master of the replication and whether it was
+// chosen only for being the single pod that reports role:master.
+func (c *checker) replicationMaster(ctx context.Context, rr *rr.RedisReplication) (corev1.Pod, bool, error) {
 	sts, err := c.k8s.AppsV1().StatefulSets(rr.Namespace).Get(ctx, rr.GetStatefulSetName(), metav1.GetOptions{})
 	if err != nil {
-		return corev1.Pod{}, err
+		return corev1.Pod{}, false, err
 	}
 	pods, err := ownedPods(ctx, c.k8s, sts)
 	if err != nil {
-		return corev1.Pod{}, err
+		return corev1.Pod{}, false, err
 	}
 	password, err := c.GetPassword(ctx, rr.Namespace, rr.Spec.KubernetesConfig.ExistingPasswordSecret)
 	if err != nil {
-		return corev1.Pod{}, err
+		return corev1.Pod{}, false, err
 	}
 	return c.selectMasterPod(ctx, rr, pods, password, int(ptr.Deref(sts.Spec.Replicas, 1)))
 }
 
-func (c *checker) selectMasterPod(ctx context.Context, rr *rr.RedisReplication, pods []corev1.Pod, password string, expectedReplicas int) (corev1.Pod, error) {
+func (c *checker) selectMasterPod(ctx context.Context, rr *rr.RedisReplication, pods []corev1.Pod, password string, expectedReplicas int) (corev1.Pod, bool, error) {
 	allProbed := len(pods) == expectedReplicas
 	var soleMaster corev1.Pod
 	masterCount := 0
 	for _, pod := range pods {
 		master, attached, probed, err := c.probePodMasterStatus(ctx, rr, pod, password)
 		if err != nil {
-			return corev1.Pod{}, err
+			return corev1.Pod{}, false, err
 		}
 		if !probed {
 			allProbed = false
@@ -105,15 +113,35 @@ func (c *checker) selectMasterPod(ctx context.Context, rr *rr.RedisReplication, 
 			continue
 		}
 		if attached > 0 || expectedReplicas == 1 {
-			return pod, nil
+			return pod, false, nil
 		}
 		masterCount++
 		soleMaster = pod
 	}
 	if allProbed && masterCount == 1 {
-		return soleMaster, nil
+		return soleMaster, true, nil
 	}
-	return corev1.Pod{}, nil
+	return corev1.Pod{}, false, nil
+}
+
+// lostItsData reports whether master holds no keys while another pod holds
+// data or cannot be read: it restarted without the dataset its replicas keep.
+func (c *checker) lostItsData(ctx context.Context, rr *rr.RedisReplication, pods []corev1.Pod, master corev1.Pod) (bool, error) {
+	names := make([]string, 0, len(pods))
+	for _, pod := range pods {
+		names = append(names, pod.Name)
+	}
+	keyCounts, err := c.GetReplicationKeyCounts(ctx, rr, names)
+	if err != nil {
+		return false, err
+	}
+	if keys, ok := keyCounts[master.Name]; !ok || keys > 0 {
+		return false, nil
+	}
+	return slices.ContainsFunc(names, func(name string) bool {
+		keys, ok := keyCounts[name]
+		return !ok || keys > 0
+	}), nil
 }
 
 func (c *checker) probePodMasterStatus(ctx context.Context, rr *rr.RedisReplication, pod corev1.Pod, password string) (bool, int, bool, error) {

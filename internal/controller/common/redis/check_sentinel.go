@@ -380,7 +380,11 @@ func (c *checker) GetSentinelElectedMaster(ctx context.Context, rs *rsvb2.RedisS
 	if host := obs.joiningHost(); host != "" {
 		return c.verifyJoiningMaster(ctx, rr, pods, host)
 	}
-	return c.masterFromObservation(ctx, rr, pods, &obs)
+	master, err := c.masterFromObservation(ctx, rr, pods, &obs)
+	if err != nil || master.Name != "" || !obs.knowsReplica() {
+		return master, err
+	}
+	return c.masterUnlessLeftToFailover(ctx, rr, pods)
 }
 
 func (c *checker) masterFromObservation(ctx context.Context, rr *rrvb2.RedisReplication, pods []corev1.Pod, obs *SentinelObservation) (corev1.Pod, error) {
@@ -402,6 +406,37 @@ func (c *checker) masterFromObservation(ctx context.Context, rr *rrvb2.RedisRepl
 		return corev1.Pod{}, ErrElectedMasterUnverified
 	}
 	return pod, nil
+}
+
+// masterUnlessLeftToFailover is asked when the Sentinels name no verified
+// master but still know a replica. A sole master
+// that restarted without its data is then left alone: pointing the Sentinels at
+// it would make them forget the replicas they are about to fail over to.
+func (c *checker) masterUnlessLeftToFailover(ctx context.Context, rr *rrvb2.RedisReplication, pods []corev1.Pod) (corev1.Pod, error) {
+	master, sole, err := c.replicationMaster(ctx, rr)
+	if err != nil {
+		return corev1.Pod{}, fmt.Errorf("%w: %w", ErrElectedMasterUnverified, err)
+	}
+	if !sole {
+		return master, nil
+	}
+	lost, err := c.lostItsData(ctx, rr, pods, master)
+	if err != nil {
+		return corev1.Pod{}, fmt.Errorf("%w: %w", ErrElectedMasterUnverified, err)
+	}
+	if lost {
+		log.FromContext(ctx).Info("The only master holds no keys while another pod holds data or cannot be read, leaving the failover to Sentinel",
+			"master", master.Name)
+		return corev1.Pod{}, ErrSentinelUnconverged
+	}
+	return master, nil
+}
+
+func (obs *SentinelObservation) knowsReplica() bool {
+	return slices.ContainsFunc(obs.Reports, func(fields map[string]string) bool {
+		replicas, _ := strconv.Atoi(fields["num-slaves"])
+		return replicas > 0
+	})
 }
 
 // verifyJoiningMaster checks the address that the configured Sentinels agree
