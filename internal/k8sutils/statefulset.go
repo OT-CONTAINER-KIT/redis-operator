@@ -785,7 +785,8 @@ func indentShellBlock(block, indent string) string {
 
 // generateClusterPreStop generates the preStop script for Redis cluster mode.
 // It identifies the master node and triggers a failover to the best available
-// slave before shutdown.
+// slave before shutdown. The slave lines are split on commas, not colons,
+// because IPv6 addresses contain colons.
 //
 // CLUSTER FAILOVER only starts the handoff and returns before it completes, so
 // the hook then polls the local node until it has been demoted to a slave. This
@@ -808,12 +809,11 @@ func generateClusterPreStop(tlsArgs string, cfg PreStopConfig) string {
 ROLE=$(redis-cli -h $(hostname) -p ${REDIS_PORT} %s info replication | awk -F: '/role:master/ {print "master"}')
 
 if [ "$ROLE" = "master" ]; then
-    BEST_SLAVE=$(redis-cli -h $(hostname) -p ${REDIS_PORT} %s info replication | awk -F: '
+    BEST_SLAVE=$(redis-cli -h $(hostname) -p ${REDIS_PORT} %s info replication | awk -F, '
         BEGIN { maxOffset = -1; bestSlave = "" }
         /slave[0-9]+:ip/ {
-            split($2, a, ",");
-            split(a[1], ip_arr, "=");
-            split(a[4], offset_arr, "=");
+            split($1, ip_arr, "=");
+            split($4, offset_arr, "=");
             ip = ip_arr[2];
             offset = offset_arr[2] + 0;
             if (offset > maxOffset) {
